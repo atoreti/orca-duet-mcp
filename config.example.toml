@@ -1,0 +1,42 @@
+# orca-duet MCP settings.
+# Copy this file to ~/.config/orca-duet-mcp/config.toml (Windows: %USERPROFILE%\.config\orca-duet-mcp\config.toml)
+# or point to it with --config <path> or the ORCA_DUET_CONFIG environment variable.
+# Every key is optional. Each can also be set with an environment variable ORCA_DUET_<KEY IN CAPITALS>,
+# which wins over this file (for example ORCA_DUET_PORT=8800, ORCA_DUET_BOTS="Orchestrator,Research bot").
+# Save this file as UTF-8. Bot names may use any language.
+# Windows paths: use forward slashes ("D:/orca-duet/state") or single quotes ('D:\orca-duet\state').
+# A backslash inside double quotes is an escape, and the server stops with a TOML error.
+
+# The Orca bot that ask_orchestrator sends questions to. Must match a name from `orca bot list`,
+# written without the "bot:" in front (the server adds it).
+orchestrator = "Orchestrator"
+
+# Bots whose open items Claude may read (list_needs_you / show_item).
+# Leave empty to read only the orchestrator. The orchestrator is always included (listing it here too is fine).
+bots = []
+# bots = ["Orchestrator", "Research bot"]
+
+# Path to the orca CLI. Empty = look for `orca` on PATH, then (Windows) the default install folder
+# %LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe
+orca_exe = ""
+
+# Where the server listens. Keep 127.0.0.1 and let Tailscale Funnel forward to it.
+host = "127.0.0.1"
+port = 8791
+
+# Folder for the key, the call log and the list of sent question ids. Empty = ~/.config/orca-duet-mcp
+# This does not move the config file: it is still read from ~/.config/orca-duet-mcp/config.toml or --config.
+state_dir = ""
+
+# Line put at the top of every question, so the bot knows the message came from claude.ai.
+body_prefix = "Request from Duet (claude.ai):"
+
+# Door lock: after auth_fail_limit wrong keys within auth_fail_window_sec seconds,
+# every request (even with the right key) is refused with 429 for auth_lockout_sec seconds.
+# Requests that carry no key at all are refused with 401 but do not count.
+auth_fail_limit = 5
+auth_fail_window_sec = 60
+auth_lockout_sec = 300
+
+# At most this many questions sent per rolling hour. 0 turns sending off (read-only server).
+send_limit_per_hour = 20

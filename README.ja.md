@@ -1,0 +1,210 @@
+# orca-duet MCP(日本語)
+
+[English](README.md)(英語版が正本です。食い違う時は英語版に従ってください)
+
+claude.ai の Claude(Duet や、カスタムコネクタを足した会話)から、**自分の PC の Orca の BOT の判断待ちを読み、1つの BOT に問いを送る**ための小さな MCP サーバーです。PC から離れている時に使います。
+
+claude.ai には**カスタムコネクタ**として足します。claude.ai は Anthropic のクラウドから呼んでくるので、PC にインターネットから届く道が要ります。この説明では Tailscale Funnel を使います。
+
+> 状態: 版 0.1.0(出たばかりの版)。何を確かめ、何を確かめていないかは「確かめた範囲」の節にあります。
+> Tailscale の手順は公式の説明から書きました。claude.ai の画面の名前は、アプリと画面の言語で違います(「claude.ai にコネクタを足す」の節)。
+
+## できること(道具は5つ)
+
+| 道具 | すること | claude.ai の許可の推奨 |
+|---|---|---|
+| `list_needs_you` | 設定した BOT の、判断待ちと待ちの項目を一覧で読む | 常に許可 |
+| `show_item` | 項目1件の中身と最近の出来事を読む(BOT の名前と番号を渡す) | 常に許可 |
+| `ask_orchestrator` | 送り先に決めた BOT(設定の `orchestrator`)に問いを1件送る。本文の頭に1行(`body_prefix`)が付き、どこから来たかが分かる。題は100文字、本文は2000文字まで | **毎回確認** |
+| `wait_reply` | 送った問いへの返事を待つ。1回で最長45秒、5秒おきに受信箱を読む。1つの問いに8回(約6分)まで。読むだけ | 常に許可 |
+| `read_replies` | 前に送った問いへの返事を、問いごとにまとめて読む。待たない。読むだけ | 常に許可 |
+
+**できないこと**: 項目の書き換え・状態の変更・自動実行・BOT の作成・端末の作成・送り先に決めた BOT 以外への送信。打てる orca の命令は決まった4つの形(項目の一覧・項目1件・問いの送信・受信箱を読む)だけで、それ以外は orca を起動する前に断ります(`server.py` の `check_allowed`)。受信箱は既読にしない読み方(`orca orchestration inbox`)で読み、このサーバーが送った問いに結びつく手紙だけを返します。
+
+## 要る物
+
+- **Orca**(話したい BOT が1つ以上あること)。BOT の名前は `orca bot list` で分かります。
+- **Python 3.11 以上**(設定ファイルを読む `tomllib` のため)。
+- claude.ai から PC へ HTTPS で届く道。ここでは **Tailscale**(無料の Personal)の **Funnel** を使います。確かめた版: Tailscale 1.106.4(Windows)。それより前の版は未確認です。
+- カスタムコネクタが使える claude.ai の契約。
+- このリポジトリを取るための **Git**(使わない場合は GitHub の「Download ZIP」で取って展開します)。
+
+このサーバーは、使う人の PC の上で、その人の権限で動き、その人として `orca` の命令を打ちます(上の4つの形だけ)。ほかのソフトを入れる時と同じく、動かす前に `server.py`(約900行)を読んでください。
+
+## 入れ方
+
+```sh
+git clone https://github.com/atoreti/orca-duet-mcp.git
+cd orca-duet-mcp
+python -m venv .venv
+# Windows
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -c constraints.txt
+# macOS / Linux
+./.venv/bin/python -m pip install --upgrade pip
+./.venv/bin/python -m pip install -r requirements.txt -c constraints.txt
+```
+
+部品を入れる前に pip を上げてください。`python -m venv` は Python に付いてきた pip を写すので、古い Python では、既知の弱点がある古い pip で部品を入れることになります(新しく作った仮想環境を点検した時、pip 25.0.1 に6件ありました)。弱点は部品を入れる時の物で、動いているサーバーは pip を使いません。
+
+## 設定
+
+強い順に、**環境変数** > **設定ファイル** > 既定値 です。
+
+1. `config.example.toml` を `~/.config/orca-duet-mcp/config.toml`(Windows は `%USERPROFILE%\.config\orca-duet-mcp\config.toml`)に写します。別の場所なら `--config <パス>` か `ORCA_DUET_CONFIG=<パス>`。設定ファイルを探すのはこの3つの所だけです。`state_dir` を変えても設定ファイルの場所は変わらず、自分で決めた `state_dir` に置いた `config.toml` は読まれません。
+2. 少なくとも `orchestrator` を、`orca bot list` に出る自分の BOT の名前にします。頭の `bot:` は**付けません**(`orca bot list` は `"bot:Research bot"` のように出しますが、書くのは `"Research bot"`。`bot:` はサーバーが付けます)。読ませたいほかの BOT は `bots` に足します。送り先の BOT を `bots` に重ねて書いても、二重には数えません。名前は日本語でもかまいません。ファイルは UTF-8 で保存します。
+3. **Windows の道の書き方:** 斜線(`"D:/orca-duet/state"`)か一重の引用符(`'D:\orca-duet\state'`)で書きます。二重の引用符の中に逆斜線を書くと、別の意味の記号として読まれ、`Config error: cannot read ...` に続く `Unescaped '\' in a string` や `Invalid hex value` などで止まります。
+4. 使われる設定を確かめます(鍵は表示しません): `python server.py --show-config`。表示されるのは使われる値で、どの設定ファイルを読んだかは出ません。既定の場所にファイルが無い時は、知らせずに既定値で動きます。`orchestrator` が `Orchestrator` でなく自分の BOT の名前になっているかを見てください。
+
+**`--config <パス>` を使うなら、すべての命令に付けます**(起動・`--show-config`・`--new-key`)。付け忘れると既定の場所の設定で動き、`--new-key` は既定の場所の鍵を作り替えます。端末で `ORCA_DUET_CONFIG` を1回決めておけば、付け忘れを防げます。
+
+各項目と環境変数の名前は、英語版の表と `config.example.toml` の注釈にあります。主な物:
+
+- `orchestrator`(送り先の BOT)・`bots`(読む BOT。空なら送り先の BOT だけ)
+- `orca_exe`(orca の置き場所。空なら自動で探す)・`host` と `port`(既定 `127.0.0.1` と `8791`)
+- `state_dir`(鍵・記録・送った問いの控えの置き場。既定 `~/.config/orca-duet-mcp`)
+- `auth_fail_limit` など(違う鍵が続いた時の締め出し)・`send_limit_per_hour`(1時間に送れる数。0 で読むだけ)
+
+## 起動
+
+**Orca の中の端末のタブで起動します**(AI の会話のタブではありません)。orca は送り手の端末(`ORCA_TERMINAL_HANDLE`)が分からないと送れないため、ほかの場所で起動すると読む道具は動きますが `ask_orchestrator` は送れません。AI の会話の中で起動すると、そのエージェントの名で送ってしまうので、サーバーは起動を断ります。
+
+```sh
+cd orca-duet-mcp
+.\.venv\Scripts\python.exe server.py      # Windows
+./.venv/bin/python server.py              # macOS / Linux
+```
+
+自分の設定ファイルを使う時は、命令に `--config <パス>` を足します(「設定」の節)。
+
+`listening on http://127.0.0.1:8791/mcp` と出れば動いています。タブは開いたままにします。初めての起動で `state_dir` に鍵ができます(同じ行の `Key file: ...` に場所が出ます)。
+
+1つの番号で待てるのは1つのプログラムだけです。この番号(`port`)をほかの物(前に起動したこのサーバーなど)が使っている時は、先にそれを止めるか、`port` を変えます。そのままだと「アドレスが使われている」という意味のエラーで起動しません。
+
+## 止め方
+
+起動したタブで `Ctrl+C`(タブを閉じてもよい)。外に出すのも止めます(下の Funnel を止める命令)。
+
+手元の版は `python server.py --version` で分かります。
+
+## 外から届くようにする(Tailscale Funnel)
+
+1. <https://login.tailscale.com/start> でアカウントを作る(無料の Personal で足ります)。
+2. Tailscale を入れてログインする(Windows: `winget install --id Tailscale.Tailscale -e`)。`tailscale status` で確かめる。
+3. サーバーを起動したまま、`tailscale funnel --bg 8791` を打つ。初めての時は Funnel(と HTTPS の証明書)を有効にするリンクが出るので、開いて有効にし、同じ命令をもう一度打つ。
+4. `tailscale funnel status` に `https://<機器の名前>.<tailnet の名前>.ts.net/` の形の URL が出る。コネクタの URL は、その後ろに `mcp` を付けた物です。
+
+外に出すのをやめる: `tailscale funnel --https=443 off`(全部消すなら `tailscale funnel reset`)。
+
+## claude.ai にコネクタを足す
+
+画面の名前は、ウェブ・PC 用のアプリ・画面の言語で違い、時期によっても変わります。分かっている形は2つです。
+
+- Anthropic の説明にある形(画面では確かめていない): **設定 → コネクタ**(「カスタマイズ > コネクタ」の場合も)→ **カスタムコネクタを追加**。
+- Windows 用のアプリの日本語の画面で1回見た形(2026年12月): 横のメニューの **プラグイン** → **マイプラグイン** → コネクタのページ。ページにはコネクタの行があり、つなぐボタンは **連携/連携させる**、許可は **権限** のタブにあります。英語の画面は確かめていません。
+
+手順:
+
+1. 上のどちらかの所でコネクタの一覧を開き、カスタムコネクタを足す。
+2. 名前 `orca-duet`、URL は `/mcp` で終わる Funnel の URL。
+3. 鍵を API key として渡し、つなぐ(連携/連携させる のボタン)。鍵を入れる欄の場所は画面で違います。説明では **詳細設定** でサインインの方式を **API key** にします。claude.ai は鍵を `Authorization: Bearer <鍵>` として送ります。**URL の中に鍵を書かないでください**(サーバーが断ります)。鍵を画面に出さずに写す(鍵は `state_dir` の `key`。下は既定の場所の例): Windows の PowerShell なら `Get-Content "$env:USERPROFILE\.config\orca-duet-mcp\key" | Set-Clipboard`。
+
+   **写したら、すぐに貼ってください。** 間にスクリーンショットを撮ったり別の物を写したりすると、クリップボードの中身がそれに入れ替わり、違う物が鍵として貼られます(試しの時に1回これで失敗しました)。つながらない時は、鍵を写し直してすぐに貼ります。
+4. 道具ごとの許可を上の表のとおりにする。`ask_orchestrator` は「毎回確認」にして、送る前に中身を見ます。
+
+**足したコネクタの鍵を替える時**(`--new-key` の後など): **コネクタを削除し、カスタムコネクタの追加からやり直します**(上の手順1〜4を新しい鍵で)。「…」の印から切って「連携/連携させる」を押し直しても、鍵の欄が出ずにつながりません(Windows 用のアプリの日本語の画面で1回確かめた)。
+
+**鍵を替えたら、5分待ってから**(`auth_lockout_sec`。既定 300 秒)コネクタを削除して足し直します。古い鍵のままのコネクタは、1回頼まれただけで締め出しを起こし(「危うさ」の節)、締め出しの間は新しい鍵も断られるので、すぐに足し直すと失敗したように見えます。
+
+### claude.ai がつながらない時
+
+claude.ai の表示は理由を言いません。鍵が違った時の表示は「接続できませんでした。サーバー URL を確認し、サーバーが起動していることを確認してください」だけでした(Windows 用のアプリの日本語の画面で見た物)。`state_dir` の `calls.log` の最後の行を見てください。
+
+| `calls.log` の最後の行 | 意味 | すること |
+|---|---|---|
+| `"tool": "(auth)"` で `"note": "wrong_key"` | 鍵はサーバーに届いたが、正しい鍵でない | 鍵を写し直して、すぐに貼る(上のクリップボードの注意) |
+| `"tool": "(auth)"` で `"note": "no_key"` | 鍵の付いていない要求が来た | 試すたびに `no_key` なら、このコネクタに鍵が API key として入っているかを見る(`no_key` の行は、通りすがりの走査などほかの要求からも出る) |
+| `"tool": "(auth)"` で `"note": "locked"` | 違う鍵が続いて締め出している | `auth_lockout_sec` 秒(既定 300)待つか、サーバーを起動し直してから、もう一度つなぐ。直前の数秒に `wrong_key` が5行続いていたら、claude.ai が古い鍵で自分で試し直した印。待った後に、コネクタを削除して新しい鍵で足し直す |
+| 試した時刻の行が無い | 要求がサーバーまで届いていない | サーバーが動いているか、Funnel が有効か、URL が `/mcp` で終わるかを見る |
+
+`note` の値の一覧は「危うさ」の節の「残す物」にあります。
+
+## PC の外へ出る物
+
+| 何が | どこへ | 止め方 |
+|---|---|---|
+| 道具の結果: `bots` に書いた BOT の、開いている項目の題・問い・最近の出来事・説明と、このサーバーが送った問いへの返事(長い文は切る) | Claude が道具を呼んだ時に Anthropic(claude.ai)へ | `bots` から外す・サーバーを止める・コネクタを外す |
+| Claude が送り先の BOT に送る問い | PC の中だけ(claude.ai で Claude が書き、Orca にはこの PC の中で届く) | `send_limit_per_hour = 0`、または `ask_orchestrator` を「毎回確認」にして断る |
+| claude.ai からの要求とサーバーの答え | Tailscale の Funnel の中継を通って PC へ | `tailscale funnel --https=443 off` |
+| 鍵 | claude.ai のコネクタの設定に置かれる | `--new-key` で替える・コネクタを外す |
+
+サーバー自身は外へ接続しません。待つことと、PC の中の `orca` の命令を打つことだけをします。
+
+## 使うサービスと、使う人の責任
+
+このサーバーを使うことは、**Orca**・**Tailscale**(Funnel)・**claude.ai**(カスタムコネクタ)を使うことです。それぞれに利用規約と使い方の決まりがあり、勤め先にも、PC を外に開くことや仕事のデータを AI のサービスに送ることについての決まりがあるかもしれません。このプロジェクトは規約の当てはめを代わりに行いません。使う前に自分で確かめ、自分の責任で使ってください([LICENSE](LICENSE) の無保証の条項も見てください)。
+
+## 危うさ(外に出す前に読んでください)
+
+- **インターネットから PC への道を開きます。** Funnel の URL を知った人は誰でも扉を叩けます。道具を守るのは鍵1本だけです。要る時だけ外に出し、終わったら Funnel を止めてください。
+- **鍵1本で守ります。** 鍵は48バイトの乱数で、`Authorization: Bearer` の見出しでだけ受け付けます。URL に鍵らしき語があれば断ります。
+- **違う鍵が続くと締め出します。** `auth_fail_window_sec` 秒の間に `auth_fail_limit` 回違う鍵が来ると、`auth_lockout_sec` 秒の間、正しい鍵でも全部 429 で断ります。鍵を付けない要求は 401 で断りますが数えません(通りすがりの走査で締め出されないため)。誰かが当てずっぽうを続けると、本人も締め出され続けることがあります。その時は Funnel を止めるか URL を替えてください。**claude.ai は、鍵で断られると自分で試し直します。** 試しの時、同じ違う鍵を約5秒の間に5回送ってきました(2回とも同じ)。これは既定の `auth_fail_limit` と同じ数なので、コネクタの鍵が古いまま1回頼むだけで、`auth_lockout_sec`(既定5分)の締め出しになります。鍵を替えたら、締め出しが終わるのを待ってから、コネクタを削除して新しい鍵で足し直してください。
+- **送る回数に上限があります。** 1時間に `send_limit_per_hour` 件まで(0 で読むだけのサーバーになります)。
+- **鍵が漏れたと思ったら、すぐ替えてください:** `python server.py --new-key`。`--config <パス>` で起動しているなら、同じ `--config <パス>` を付けて打ちます(付けないと既定の場所の鍵を作り替えます)。サーバーを起動し直すと古い鍵は効かなくなります。そのあと claude.ai のコネクタを削除して、新しい鍵で足し直します(「足したコネクタの鍵を替える時」)。
+- **残す物**(`state_dir`。既定ではこのフォルダの外): 鍵、`calls.log`(要求1件に1行。時刻・道具の名前・成否と、失敗した時は短い理由の印 `note`。鍵と本文は残さない)、`sent.jsonl`(問いの id・送り手の端末・時刻だけ。題と本文は残さない)、`errors.log`(エラーの全文。PC の置き場を含むことがある)。
+
+  `calls.log` の `note` の値:
+
+  | `tool` | `note` | 意味 |
+  |---|---|---|
+  | `(auth)` | `no_key` | 鍵の付いていない要求。401 で断る。締め出しの数には入れない |
+  | `(auth)` | `wrong_key` | Bearer の鍵が正しくない。401、数に入れる |
+  | `(auth)` | `not_bearer` | `Authorization` の見出しが Bearer の形でない。401、数に入れる |
+  | `(auth)` | `key_in_url` | URL に鍵らしき語がある(見出しの鍵が正しくても)。401、数に入れる |
+  | `(auth)` | `locked` | 締め出しの最中なので 429 で断った |
+  | 道具の名前 | `refused` | 道具が入力を断った(知らない BOT・番号の形・送る数の上限など) |
+  | 道具の名前 | `timeout` | orca が時間内に答えなかった |
+  | 道具の名前 | ほかの語(エラーの種類の名前) | 思わぬエラー。全文は `errors.log` に |
+- **Claude に見せるエラーは短い文だけです。** 決まった文とエラーの番号だけを返し、例外の文は返しません。PC の置き場・アカウントの名前・命令の行は claude.ai に渡りません。全文は同じ番号で `errors.log` に残ります。
+- **Claude に見える物**: `bots` に書いた BOT の、開いている項目の題・問い・最近の出来事と、このサーバーが送った問いへの返事。claude.ai に見せたくない BOT は書かないでください。
+
+## 消し方(PC に残る物)
+
+1. サーバーを止め(`Ctrl+C`)、Funnel も止める: `tailscale funnel reset`。
+2. claude.ai で `orca-duet` のコネクタを外す(足した所。「claude.ai にコネクタを足す」の節)。
+3. `state_dir`(既定は `~/.config/orca-duet-mcp`、Windows は `%USERPROFILE%\.config\orca-duet-mcp`)を消す。鍵・`calls.log`・`errors.log`・`sent.jsonl` が入っています。既定の `state_dir` なら `config.toml`(作った場合)もここにあります。`state_dir` を変えた時や `--config` を使った時は、そのフォルダとその設定ファイルも消します。記録と控えは、呼ばれるたび・エラーのたび・送るたびに1行ずつ増え、自動では減りません。サーバーを止めている時なら消しても大丈夫です(前に送った問いを忘れるので、その返事は `read_replies` で見えなくなります)。
+4. このフォルダを消す(`.venv` も中にあります)。
+5. このためだけに Tailscale を入れた場合は、アプリの設定から消す。
+
+## 試験
+
+```sh
+python -m unittest test_server -v     # 単体の試験。orca は呼ばない
+python check_live.py                  # 試し用の番号 8792 と一時的な鍵で本物のサーバーを立て、読む道具を呼ぶ
+python check_live.py --send           # 本当に1件送る(Orca の端末のタブで打つ)
+```
+
+## 確かめた範囲
+
+確かめた(Windows 11・Python 3.12・Orca 1.4.291・mcp 1.30.0・uvicorn 0.55.0・版 0.1.0):
+
+- 単体の試験(`test_server.py`)。`ORCA_DUET_*` の環境変数に変わった値を置いた形でも。
+- 関門(締め出し・数え方・送る回数の上限・設定の読み込み・命令の関門)を1つずつわざと壊すと、試験が落ちる。
+- 新しい写しを、GitHub にログインしていない形で、新しい仮想環境に `requirements.txt` と `constraints.txt` で入れて、試験が通る(Git Bash と PowerShell の両方)。
+- 本物の Orca に `check_live.py`: 鍵なし・違う鍵・URL の鍵は 401、正しい鍵は 200、読む道具が本物の項目を返す。送信はしていない。
+- 本番の道(2026-12-06): claude.ai の Claude(Duet)→ Tailscale Funnel(1.106.4)→ Windows の PC → Orca。この README だけを見て設定した、この版で試した。`list_needs_you`・`show_item`・`ask_orchestrator`・`wait_reply` が動いた。
+- `ask_orchestrator` で送った後、言われなくても Claude が `wait_reply` を呼び、BOT の返事を会話に出した。2回試して2回とも。どちらも同じ Duet の会話の中で、1回目の前に Claude は試しの手順を道具の返り値で読んでいた。前のやりとりの無い会話では試していない。
+- Funnel の URL に対して: 鍵なし・違う鍵・URL の鍵は 401、正しい鍵は 200。違う鍵5回の後は 429(`Retry-After: 300`)で、5分後に 200 に戻った。同じ PC から打ったので、Tailscale の外の中継を通ったかは確かめていない。
+
+まだ確かめていない:
+
+- macOS と Linux(上の `pbcopy` と `./.venv/bin/python` の行も)。
+- 1.106.4 以外の Tailscale の版。
+- claude.ai からの `read_replies`(上の試しでは呼ばれなかった)。
+- GitHub からの取得(これを書いた時、リポジトリはまだ公開していない)。
+
+## ライセンス
+
+MIT。[LICENSE](LICENSE) を見てください。
+
+[MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)(MIT)と [Uvicorn](https://github.com/encode/uvicorn)(BSD-3-Clause)を使っています(`requirements.txt` で入ります)。

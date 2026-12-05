@@ -1,0 +1,15 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Never commit keys, logs or local settings.
+# (By default they live outside this folder in ~/.config/orca-duet-mcp/, but people may point state_dir here.)
+key
+*.key
+calls.log
+*.log
+sent.jsonl
+config.toml
+.env
