@@ -31,6 +31,9 @@ messages read, and only messages linked to questions this server sent are return
 
 ### What `ask_orchestrator` reports
 
+(From here to "How much is read" are the details of how the tools behave. When you set this up for the first
+time, you can go on to [Requirements](#requirements) and come back later.)
+
 Once orca has been started with a question, the result has a `status` with one of three values, and Claude is
 told what to do in `nextSteps`:
 
@@ -104,6 +107,8 @@ The server asks orca once per bot and once per item, and reads the one page orca
 - **Python 3.11 or newer** (for `tomllib`).
 - A way for claude.ai to reach your computer over HTTPS. This guide uses **Tailscale** (free Personal plan)
   with **Funnel**. Checked with Tailscale 1.106.4 on Windows; earlier versions have not been checked.
+  In Tailscale's words, a *tailnet* is the private network of your own devices; *Serve* passes requests
+  from inside the tailnet on to a program on this computer, and *Funnel* does the same for the whole internet.
 - A claude.ai plan that allows custom connectors.
 - **Git** to download this repository (or use GitHub's "Download ZIP" button and unpack it instead).
 
@@ -116,7 +121,7 @@ as you would with any software you install.
 ```sh
 git clone https://github.com/atoreti/orca-duet-mcp.git
 cd orca-duet-mcp
-python -m venv .venv
+python -m venv .venv        # no `python` command (often so on macOS and Linux)? Then: python3 -m venv .venv
 # Windows
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt -c constraints.txt
@@ -129,13 +134,36 @@ Upgrade pip before installing anything: `python -m venv` copies the pip that cam
 Python gives you an older pip with known vulnerabilities (a check of a fresh environment found six in pip 25.0.1).
 Those vulnerabilities concern installing packages; the running server does not use pip.
 
+**About the commands below that start with `python`.** `python server.py` with `--check`, `--show-config`,
+`--new-key` or `--version` uses only what comes with Python, so any `python` that is 3.11 or newer runs them.
+If your computer has no `python` command, or `python` is older than 3.11, run them with the Python of the
+virtual environment you just made: write `.\.venv\Scripts\python.exe` (Windows) or `./.venv/bin/python`
+(macOS / Linux) where the text says `python`, for example `./.venv/bin/python server.py --check`. The Python
+of the virtual environment runs every command. Starting the server and running the tests need the installed
+packages, so always use it for those.
+
 ## Configure
 
 Settings come from, in order of strength: **environment variables** > **config file** > built-in defaults.
 
+**From here on, type the commands in a terminal tab inside Orca** (not in an agent chat tab; [Start](#start)
+says why). In another terminal, the `sending` line of the check in step 4 says `OFF`.
+
 1. Copy `config.example.toml` to `~/.config/orca-duet-mcp/config.toml`
-   (Windows: `%USERPROFILE%\.config\orca-duet-mcp\config.toml`), or pass `--config <path>`,
-   or set `ORCA_DUET_CONFIG=<path>`.
+   (Windows: `%USERPROFILE%\.config\orca-duet-mcp\config.toml`). The first time, that folder is not there
+   yet, so make it first:
+
+   ```sh
+   # Windows (PowerShell)
+   New-Item -ItemType Directory -Force "$env:USERPROFILE\.config\orca-duet-mcp"
+   Copy-Item config.example.toml "$env:USERPROFILE\.config\orca-duet-mcp\config.toml"
+   # macOS / Linux
+   mkdir -p ~/.config/orca-duet-mcp
+   cp config.example.toml ~/.config/orca-duet-mcp/config.toml
+   ```
+
+   If you already have a `config.toml` there, copying replaces it: keep yours and do not copy.
+   For another place, pass `--config <path>` or set `ORCA_DUET_CONFIG=<path>`.
    The config file is looked for only there (or at `--config` / `ORCA_DUET_CONFIG`). Changing `state_dir`
    does not move it: a `config.toml` placed in your own `state_dir` is not read.
 2. Set at least `orchestrator` to the name of your bot as shown by `orca bot list`, **without** the `bot:`
@@ -248,31 +276,42 @@ server has no record of: a letter that names your question and some other one ma
 
 ## Stop
 
-Press `Ctrl+C` in the tab (or close the tab). Then also close the way in
+Press `Ctrl+C` in the tab (or close the tab). Once you have exposed it, also close the way in
 ([Stop exposing it](#stop-exposing-it)): stopping the server does not stop Funnel.
+If you are in the middle of setting it up for the first time, do not stop it; go on to the next section.
 
 `python server.py --version` prints the version you have.
 
 ## Make it reachable (Tailscale Funnel)
 
+**Read [Security: read this before you expose it](#security-read-this-before-you-expose-it) first.** The
+commands of this section open a way in from the internet to your computer.
+
 1. Create a Tailscale account at <https://login.tailscale.com/start> (the free Personal plan is enough).
 2. Install Tailscale (Windows: `winget install --id Tailscale.Tailscale -e`) and log in. Check with `tailscale status`.
-3. **Look at `tailscale serve status` first.** Funnel is switched on for a whole port: everything
+3. **Look at `tailscale serve status` first.** On a computer where Tailscale serves nothing it prints
+   `No serve config`. Funnel is switched on for a whole port: everything
    Tailscale serves on port 443 of this computer becomes reachable from the internet, also a path that was
    "tailnet only" until now. If anything listed under port 443 has to stay private, stop here. The command
    below puts this server at the path `/` of port 443 and replaces an entry for `/` that is already there.
-   Then, with the server running, expose its port:
+   Then, with the server running, expose its port from another terminal tab:
 
 ```sh
 tailscale funnel --bg 8791
 ```
 
+   **What this command opens stays open when you stop the server and when you restart the computer, until
+   you run the command that closes it** ([Stop exposing it](#stop-exposing-it)).
    The first time, Tailscale prints a link to enable Funnel (and HTTPS certificates) for your tailnet.
    Open it, enable, and run the command again.
-4. `tailscale funnel status` shows a URL like `https://<machine>.<tailnet>.ts.net/`.
-   The connector URL is that URL plus `mcp`, for example `https://my-pc.example-tailnet.ts.net/mcp`.
+4. `tailscale funnel status` shows an address like `https://<machine>.<tailnet>.ts.net`.
+   The connector URL is that address plus `/mcp`, for example `https://my-pc.example-tailnet.ts.net/mcp`
+   (it ends in `.ts.net/mcp`; do not double the `/`).
 
 ### Stop exposing it
+
+(This is for when you are done using it or want to remove it. In the middle of a first setup, skip it and go
+on to [Add it to claude.ai](#add-it-to-claudeai-as-a-custom-connector).)
 
 Look first at what is there:
 
@@ -335,12 +374,32 @@ Steps:
    Copy the key without printing it (the key file is `key` in your `state_dir`; the lines below use the default place):
    - Windows PowerShell: `Get-Content "$env:USERPROFILE\.config\orca-duet-mcp\key" | Set-Clipboard`
    - macOS: `pbcopy < ~/.config/orca-duet-mcp/key`
+   - Linux: the tool depends on your desktop, and you may have to install it. With X11:
+     `xclip -selection clipboard < ~/.config/orca-duet-mcp/key`; with Wayland: `wl-copy < ~/.config/orca-duet-mcp/key`
 
    **Paste right after copying.** If you take a screenshot or copy anything else in between, the clipboard
    now holds that instead, and claude.ai gets a wrong key (this happened once while testing). If connecting
    fails, copy the key again and paste it at once.
 4. Set tool permissions as in the table above. Keep `ask_orchestrator` on **ask every time** so you see each
    question before it reaches Orca. Keep `wait_reply` on always allow, or every wait will ask you.
+
+### Try it (the first things to ask)
+
+Once the connector is connected, ask in a claude.ai chat in plain words. There is no fixed wording (the lines
+below are examples); Claude chooses the tool.
+
+1. **Read.** Ask "Show me what needs me in Orca" (`list_needs_you`). When a list comes back, also an empty
+   one, the way to your computer works. For one item, name the bot and the item number: "Open item 12 of
+   Research bot" (`show_item`).
+2. **Send.** Ask, for example, "Ask my orchestrator bot whether this can go ahead" (`ask_orchestrator`). With **ask every time**,
+   claude.ai shows the subject and the body first: read them, then allow. After sending, Claude waits for
+   the reply (`wait_reply`, about 6 minutes at most). If it does not, ask "wait for the reply"; later, ask
+   "did my earlier question get a reply?" (`read_replies`).
+3. **Answer an item that needs you.** This tool cannot choose one of the item's answers and cannot change
+   its state. Answer in Orca on your computer, or tell your orchestrator bot in words with
+   `ask_orchestrator` (what the bot does with those words is up to the bot).
+
+If no list comes back or nothing connects, see [If claude.ai cannot connect](#if-claudeai-cannot-connect).
 
 ### Replacing the key
 
@@ -679,7 +738,8 @@ Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, 
 
 Not checked yet:
 
-- macOS and Linux (including the `pbcopy` and `./.venv/bin/python` lines above). The workflow in
+- macOS and Linux (including the `pbcopy`, `xclip`, `wl-copy`, `mkdir -p`, `python3` and `./.venv/bin/python`
+  lines above). The workflow in
   `.github/workflows/tests.yml` is written to run the tests there, but it has not run yet; even when it passes,
   it shows only that the Python side works, not the connection to a real Orca.
 - Python 3.11, 3.13 and 3.14 (the same workflow covers them).
@@ -690,7 +750,7 @@ Not checked yet:
 - Turning Funnel off. The commands in "Stop exposing it" (`tailscale funnel --https=443 --set-path=/ off`,
   that `off` without a path takes every path of the port and asks only when there are several, that `off`
   does not look at the destination, that adding an entry replaces one at the same path, that Funnel is on for a whole
-  port, and what `reset` clears) were taken from Tailscale's documentation and from the source of version 1.106.4; they were not run
+  port, what `reset` clears, and the `No serve config` line of an empty status) were taken from Tailscale's documentation and from the source of version 1.106.4; they were not run
   for this version. The form of the status line and that `tailscale funnel status` and
   `tailscale serve status` list the same entry were seen on one computer.
 - The steps in "Replacing the key" as a whole, against claude.ai. That a running server keeps the old key and
@@ -703,7 +763,8 @@ Not checked yet:
 - `--check` on macOS and Linux. With a `host` other than `127.0.0.1` it was run with an address no computer
   has (`192.0.2.1`), where it must fail without connecting; a second address of the same computer and a real
   other computer were not tried.
-- `read_replies` through claude.ai (it was not called during the test above).
+- `read_replies` through claude.ai (it was not called during the test above). The example wordings in
+  "Try it" were not tried in exactly those words.
 - Cloning from GitHub (the repository was not public when this was written).
 
 ## Why the numbers

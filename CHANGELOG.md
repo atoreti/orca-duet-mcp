@@ -166,6 +166,13 @@ virtual environment), start the server. Your key, config file and sent list are 
 
 ### Documentation
 
+- Both READMEs, for a first setup: which `python` the commands mean (`--check`, `--show-config`, `--new-key`
+  and `--version` need only Python itself; the Python of the virtual environment runs everything), the folder
+  of the config file is made before the file is copied, the commands are typed in a terminal tab inside Orca,
+  copying the key on macOS and Linux, the connector URL written out (`https://<machine>.<tailnet>.ts.net/mcp`;
+  the old wording could lead to a URL without the `/`), what opening the way in does (said before the
+  command, after a pointer to "Security"), and a new section "Try it" with the first things to ask. The
+  Japanese README now has the settings table and a table of the words it uses.
 - New section "Stop exposing it" in both READMEs: stopping the server does not close the way in from the
   internet, because `tailscale funnel --bg` keeps running across restarts of the computer. It tells you to
   look at `tailscale funnel status` first and, only when the line of this tool is there (path `/` and

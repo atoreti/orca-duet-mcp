@@ -9,6 +9,18 @@ claude.ai には**カスタムコネクタ**として足します。claude.ai �
 > 状態: 版 0.1.1(出たばかりの版)。何を確かめ、何を確かめていないかは「確かめた範囲」の節に、0.1.0 から変わった所は [CHANGELOG.md](CHANGELOG.md)(英語)にあります。
 > Tailscale の手順は公式の説明から書きました。claude.ai の画面の名前は、アプリと画面の言語で違います(「claude.ai にコネクタを足す」の節)。
 
+### この説明で使う言葉
+
+| 言葉 | 意味 |
+|---|---|
+| MCP サーバー・カスタムコネクタ | MCP(Model Context Protocol)は、Claude などの AI に道具を足すための決まりです。その決まりで道具を出すプログラムが MCP サーバーで、それを claude.ai に登録した物がカスタムコネクタです |
+| tailnet | Tailscale でつないだ、自分の機器だけの非公開の網 |
+| Serve・Funnel | どちらも、Tailscale が PC の中のプログラムへ取り次ぐ仕組みです。Serve は tailnet の中からだけ届き、Funnel はインターネットからも届きます |
+| 番号 | 多くはポート番号(`8791` や `443`)。項目の話の中では、項目の番号です |
+| 道 | Funnel の話では URL のパス(`/` や `/mcp`)。「外への道」は、インターネットから PC へ届く通り道です。設定ファイルの話では、ファイルの置き場(パス)です |
+| 見出し | HTTP ヘッダー(`Authorization` など) |
+| 住所 | アドレス(ホスト名か IP アドレス) |
+
 ## できること(道具は5つ)
 
 | 道具 | すること | claude.ai の許可の推奨 |
@@ -22,6 +34,8 @@ claude.ai には**カスタムコネクタ**として足します。claude.ai �
 **できないこと**: 項目の書き換え・状態の変更・自動実行・BOT の作成・端末の作成・送り先に決めた BOT 以外への送信。打てる orca の命令は決まった4つの形(項目の一覧・項目1件・問いの送信・受信箱を読む)だけで、それ以外は orca を起動する前に断ります(`server.py` の `check_allowed`)。受信箱は既読にしない読み方(`orca orchestration inbox`)で読み、このサーバーが送った問いに結びつく手紙だけを返します。
 
 ### `ask_orchestrator` が返す結果
+
+(ここから「読む量の限り」までは、細かい動きの説明です。初めて入れる時は、先に「要る物」の節へ進み、後で読んでもかまいません。)
 
 orca に問いを渡した後の結果は、`status` の3つの値のどれかになります。Claude がすることは結果の `nextSteps` に書いて返します。
 
@@ -77,7 +91,7 @@ Orca の答えがこの版の知らない形だった時(Orca の更新の後な
 ```sh
 git clone https://github.com/atoreti/orca-duet-mcp.git
 cd orca-duet-mcp
-python -m venv .venv
+python -m venv .venv        # `python` という命令が無い PC(macOS・Linux に多い)では python3 -m venv .venv
 # Windows
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt -c constraints.txt
@@ -88,11 +102,26 @@ python -m venv .venv
 
 部品を入れる前に pip を上げてください。`python -m venv` は Python に付いてきた pip を写すので、古い Python では、既知の弱点がある古い pip で部品を入れることになります(新しく作った仮想環境を点検した時、pip 25.0.1 に6件ありました)。弱点は部品を入れる時の物で、動いているサーバーは pip を使いません。
 
+**この先の `python` で始まる命令について。** `python server.py` に `--check`・`--show-config`・`--new-key`・`--version` を付けた命令は、Python に付いてくる部品だけで動くので、Python 3.11 以上の `python` ならそのまま打てます。`python` という命令が無い PC や、`python` が 3.11 より古い版を指す PC では、いま作った仮想環境の Python で打ちます(`python` を、Windows は `.\.venv\Scripts\python.exe`、macOS / Linux は `./.venv/bin/python` に読み替える。例: `./.venv/bin/python server.py --check`)。仮想環境の Python なら、どの命令も動きます。サーバーの起動と試験は、入れた部品を使うので、必ず仮想環境の Python で打ちます。
+
 ## 設定
 
 強い順に、**環境変数** > **設定ファイル** > 既定値 です。
 
-1. `config.example.toml` を `~/.config/orca-duet-mcp/config.toml`(Windows は `%USERPROFILE%\.config\orca-duet-mcp\config.toml`)に写します。別の場所なら `--config <パス>` か `ORCA_DUET_CONFIG=<パス>`。設定ファイルを探すのはこの3つの所だけです。`state_dir` を変えても設定ファイルの場所は変わらず、自分で決めた `state_dir` に置いた `config.toml` は読まれません。
+**ここから先の命令は、Orca の中の端末のタブで打ちます**(AI の会話のタブではありません。理由は「起動」の節)。ほかの端末で点検(手順4)を打つと、`sending` の行が `OFF` と出ます。
+
+1. `config.example.toml` を `~/.config/orca-duet-mcp/config.toml`(Windows は `%USERPROFILE%\.config\orca-duet-mcp\config.toml`)に写します。初めての時は、写す先のフォルダがまだ無いので、先に作ります。
+
+   ```sh
+   # Windows(PowerShell)
+   New-Item -ItemType Directory -Force "$env:USERPROFILE\.config\orca-duet-mcp"
+   Copy-Item config.example.toml "$env:USERPROFILE\.config\orca-duet-mcp\config.toml"
+   # macOS / Linux
+   mkdir -p ~/.config/orca-duet-mcp
+   cp config.example.toml ~/.config/orca-duet-mcp/config.toml
+   ```
+
+   前に作った `config.toml` がある時は、写すと上書きされます。写さずに、それを使ってください。別の場所なら `--config <パス>` か `ORCA_DUET_CONFIG=<パス>`。設定ファイルを探すのはこの3つの所だけです。`state_dir` を変えても設定ファイルの場所は変わらず、自分で決めた `state_dir` に置いた `config.toml` は読まれません。
 2. 少なくとも `orchestrator` を、`orca bot list` に出る自分の BOT の名前にします。頭の `bot:` は**付けません**(`orca bot list` は `"bot:Research bot"` のように出しますが、書くのは `"Research bot"`。`bot:` はサーバーが付けます)。`bot:` で始まる名前(大文字と小文字のどの組み合わせでも)を書くと、サーバーは `Config error` で止まります。読ませたいほかの BOT は `bots` に足します。送り先の BOT を `bots` に重ねて書いても、二重には数えません。名前は日本語でもかまいません。ファイルは UTF-8 で保存します。
 3. **Windows の道の書き方:** 斜線(`"D:/orca-duet/state"`)か一重の引用符(`'D:\orca-duet\state'`)で書きます。二重の引用符の中に逆斜線を書くと、別の意味の記号として読まれ、`Config error: cannot read ...` に続く `Unescaped '\' in a string` や `Invalid hex value` などで止まります。
 4. 起動の前に点検します(鍵は表示しません): `python server.py --check`。点ごとに1行出し、何も起動しません。
@@ -114,12 +143,18 @@ python -m venv .venv
 
 **`--config <パス>` を使うなら、すべての命令に付けます**(起動・`--check`・`--show-config`・`--new-key`)。付け忘れると既定の場所の設定で動き、`--new-key` は既定の場所の鍵を作り替えます。端末で `ORCA_DUET_CONFIG` を1回決めておけば、付け忘れを防げます。
 
-各項目と環境変数の名前は、英語版の表と `config.example.toml` の注釈にあります。主な物:
+設定の項目は次のとおりです(`config.example.toml` の注釈にも同じ説明があります)。
 
-- `orchestrator`(送り先の BOT)・`bots`(読む BOT。空なら送り先の BOT だけ)
-- `orca_exe`(orca の置き場所。空なら自動で探す)・`host` と `port`(既定 `127.0.0.1` と `8791`)。`host` に書けるのはホスト名か IP アドレスだけです(`http://`・利用者名・番号・パスは付けない)。ほかの物を書くと `Config error` で止まり、書いた値は画面に出しません。下線 `_` の入った名前は断るので、IP アドレスか、その PC の下線の無い別の名前に書き直してください。名前の末尾のドット1つは書けます
-- `state_dir`(鍵・記録・送った問いの控えの置き場。既定 `~/.config/orca-duet-mcp`)。ほかの物が入っていないフォルダにしてください(既定の場所はそうなっています)。サーバーは、前からある `key` を読み、前からある記録のファイルに書き足します
-- `auth_fail_limit` など(鍵の失敗が続いた時の締め出し)・`send_limit_per_hour`(1時間に送れる数。0 で読むだけ)
+| 項目 | 既定値 | 環境変数 | 意味 |
+|---|---|---|---|
+| `orchestrator` | `Orchestrator` | `ORCA_DUET_ORCHESTRATOR` | `ask_orchestrator` の送り先の BOT |
+| `bots` | `[]`(送り先の BOT だけ) | `ORCA_DUET_BOTS`(コンマで区切る) | Claude が読める BOT |
+| `orca_exe` | 自動(PATH の `orca`、次に `%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`) | `ORCA_DUET_ORCA_EXE` | orca の命令の置き場所 |
+| `host` / `port` | `127.0.0.1` / `8791` | `ORCA_DUET_HOST` / `ORCA_DUET_PORT` | サーバーが待ち受ける所。`host` に書けるのはホスト名か IP アドレスだけです(`http://`・利用者名・番号・パスは付けない)。ほかの物を書くと `Config error` で止まり、書いた値は画面に出しません。下線 `_` の入った名前は断るので、IP アドレスか、その PC の下線の無い別の名前に書き直してください。名前の末尾のドット1つは書けます |
+| `state_dir` | `~/.config/orca-duet-mcp` | `ORCA_DUET_STATE_DIR` | 鍵・記録・送った問いの控えの置き場。ほかの物が入っていないフォルダにしてください(既定の場所はそうなっています)。サーバーは、前からある `key` を読み、前からある記録のファイルに書き足します |
+| `body_prefix` | `Request from Duet (claude.ai):` | `ORCA_DUET_BODY_PREFIX` | 送る問いの本文の頭に付く1行 |
+| `auth_fail_limit` / `auth_fail_window_sec` / `auth_lockout_sec` | `5` / `60` / `300` | `ORCA_DUET_AUTH_...` | 鍵の失敗が続いた時の締め出し(「危うさ」の節)。既定では、60秒の間に失敗が5回で、300秒締め出します |
+| `send_limit_per_hour` | `20` | `ORCA_DUET_SEND_LIMIT_PER_HOUR` | 直前の1時間に送れる問いの数。`0` で読むだけ |
 
 ## 起動
 
@@ -154,18 +189,22 @@ orca-duet MCP 0.1.1: listening on http://127.0.0.1:8791/mcp (Ctrl+C to stop).
 
 ## 止め方
 
-起動したタブで `Ctrl+C`(タブを閉じてもよい)。外への道も閉じます(「外への道を閉じる」の節)。サーバーを止めただけでは、Funnel は止まりません。
+起動したタブで `Ctrl+C`(タブを閉じてもよい)。外へ出した後なら、外への道も閉じます(「外への道を閉じる」の節)。サーバーを止めただけでは、Funnel は止まりません。初めて設定している途中なら、止めずに次の節へ進みます。
 
 手元の版は `python server.py --version` で分かります。
 
 ## 外から届くようにする(Tailscale Funnel)
 
+**先に「危うさ(外に出す前に読んでください)」の節を読んでください。** この節の命令は、インターネットから PC へ届く道を開きます。
+
 1. <https://login.tailscale.com/start> でアカウントを作る(無料の Personal で足ります)。
 2. Tailscale を入れてログインする(Windows: `winget install --id Tailscale.Tailscale -e`)。`tailscale status` で確かめる。
-3. **先に `tailscale serve status` を見る。** Funnel は番号ごとに入ります。この PC の 443 番で Tailscale が出している物は、今まで tailnet の中だけ(tailnet only)だった道も含めて、全部がインターネットから届くようになります。443 番の下に外へ出したくない物が1つでもあれば、ここで止めてください。次の命令は、このサーバーを 443 番の道 `/` に置き、すでにある `/` の1件を置き換えます。見た後、サーバーを起動したまま、`tailscale funnel --bg 8791` を打つ。初めての時は Funnel(と HTTPS の証明書)を有効にするリンクが出るので、開いて有効にし、同じ命令をもう一度打つ。
-4. `tailscale funnel status` に `https://<機器の名前>.<tailnet の名前>.ts.net/` の形の URL が出る。コネクタの URL は、その後ろに `mcp` を付けた物です。
+3. **先に `tailscale serve status` を見る。** Tailscale で何も出していない PC では `No serve config` と出ます。Funnel は番号(ポート番号)ごとに入ります。この PC の 443 番で Tailscale が出している物は、今まで tailnet の中だけ(tailnet only)だった道も含めて、全部がインターネットから届くようになります。443 番の下に外へ出したくない物が1つでもあれば、ここで止めてください。次の命令は、このサーバーを 443 番の道 `/` に置き、すでにある `/` の1件を置き換えます。見た後、サーバーを起動したまま、別の端末のタブで `tailscale funnel --bg 8791` を打つ。**この命令で開いた道は、サーバーを止めても、PC を起動し直しても、閉じる命令を打つまで開いたままです**(「外への道を閉じる」の節)。初めての時は Funnel(と HTTPS の証明書)を有効にするリンクが出るので、開いて有効にし、同じ命令をもう一度打つ。
+4. `tailscale funnel status` に `https://<機器の名前>.<tailnet の名前>.ts.net` の形の住所が出る。コネクタの URL は、その後ろに `/mcp` を付けた `https://<機器の名前>.<tailnet の名前>.ts.net/mcp` です(末尾が `.ts.net/mcp` になる。`/` を重ねない)。
 
 ### 外への道を閉じる
+
+(使い終わった時と、やめる時の手順です。初めて設定している途中なら、ここを飛ばして「claude.ai にコネクタを足す」の節へ進みます。)
 
 先に、今ある物を見ます。
 
@@ -205,10 +244,23 @@ tailscale funnel status      # 127.0.0.1:8791 で終わる行が消えている�
 
 1. 上のどちらかの所でコネクタの一覧を開き、カスタムコネクタを足す。
 2. 名前 `orca-duet`、URL は `/mcp` で終わる Funnel の URL。
-3. 鍵を API key として渡し、つなぐ(連携/連携させる のボタン)。鍵を入れる欄の場所は画面で違います。説明では **詳細設定** でサインインの方式を **API key** にします。claude.ai は鍵を `Authorization: Bearer <鍵>` として送ります。**URL の中に鍵を書かないでください**(サーバーが断ります)。鍵を画面に出さずに写す(鍵は `state_dir` の `key`。下は既定の場所の例): Windows の PowerShell なら `Get-Content "$env:USERPROFILE\.config\orca-duet-mcp\key" | Set-Clipboard`。
+3. 鍵を API key として渡し、つなぐ(連携/連携させる のボタン)。鍵を入れる欄の場所は画面で違います。説明では **詳細設定** でサインインの方式を **API key** にします。claude.ai は鍵を `Authorization: Bearer <鍵>` として送ります。**URL の中に鍵を書かないでください**(サーバーが断ります)。鍵を画面に出さずに写す(鍵は `state_dir` の `key`。下は既定の場所の例):
+   - Windows の PowerShell: `Get-Content "$env:USERPROFILE\.config\orca-duet-mcp\key" | Set-Clipboard`
+   - macOS: `pbcopy < ~/.config/orca-duet-mcp/key`
+   - Linux: 画面の仕組みで道具が違い、入っていなければ入れます。X11 なら `xclip -selection clipboard < ~/.config/orca-duet-mcp/key`、Wayland なら `wl-copy < ~/.config/orca-duet-mcp/key`
 
    **写したら、すぐに貼ってください。** 間にスクリーンショットを撮ったり別の物を写したりすると、クリップボードの中身がそれに入れ替わり、違う物が鍵として貼られます(試しの時に1回これで失敗しました)。つながらない時は、鍵を写し直してすぐに貼ります。
 4. 道具ごとの許可を上の表のとおりにする。`ask_orchestrator` は「毎回確認」にして、送る前に中身を見ます。
+
+### 使ってみる(最初に試すこと)
+
+コネクタをつないだら、claude.ai の会話で、ふつうの言葉で頼みます。決まった言い方はありません(下は例です)。どの道具を使うかは Claude が選びます。
+
+1. **読む。** 「Orca の判断待ちを見せて」と頼みます(`list_needs_you`)。一覧が返れば(空の一覧でも)、PC まで届いています。1件を詳しく見る時は「Research bot の 12 番を開いて」のように BOT の名前と項目の番号で頼みます(`show_item`)。
+2. **送る。** 「送り先の BOT に『この件は進めてよいか』と聞いて」のように頼みます(`ask_orchestrator`)。「毎回確認」にしてあれば、送る前に確認が出るので、題と本文を読んでから許可します。送った後は、Claude が返事を待ちます(`wait_reply`。約6分まで)。待たない時は「返事を待って」、後で見る時は「さっきの問いの返事は来た?」と頼みます(`read_replies`)。
+3. **判断待ちの項目に答える。** この道具は、項目の選択肢を選ぶ事も、状態を変える事もできません。答えは PC の Orca で入れるか、`ask_orchestrator` で送り先の BOT に文で伝えます(届いた文をどう扱うかは、その BOT しだいです)。
+
+一覧が返らない・つながらない時は、「claude.ai がつながらない時」の節を見てください。
 
 ### 鍵の替え方
 
@@ -394,17 +446,17 @@ python check_live.py --send           # 本当に1件送る(Orca の端末のタ
 
 まだ確かめていない:
 
-- macOS と Linux(上の `pbcopy` と `./.venv/bin/python` の行も)。`.github/workflows/tests.yml` はそこで試験を回すように書いてありますが、まだ1回も動かしていません。通っても分かるのは Python の部分だけで、本物の Orca とのつなぎは分かりません。
+- macOS と Linux(上の `pbcopy`・`xclip`・`wl-copy`・`mkdir -p`・`python3` と `./.venv/bin/python` の行も)。`.github/workflows/tests.yml` はそこで試験を回すように書いてありますが、まだ1回も動かしていません。通っても分かるのは Python の部分だけで、本物の Orca とのつなぎは分かりません。
 - Python 3.11・3.13・3.14(同じ定義が回す範囲)。
 - 版 0.1.1 での本番の道(claude.ai → Funnel → Orca)。
 - 版 0.1.1 での本物の Orca への送信(送信の試験は偽の orca だけ)と、判断待ちの状態にある本物の項目とその問い。
 - 1.106.4 以外の Tailscale の版。
-- Funnel を止める操作。「外への道を閉じる」の節の命令(`tailscale funnel --https=443 --set-path=/ off`、道を書かない `off` がその番号の道を全部選び、確かめてくるのは道が2本以上の時だけであること、`off` が行き先を見ないこと、足す命令が同じ道の1件を置き換えること、Funnel が番号ごとに入ること、`reset` が消す範囲)は、Tailscale の公式の説明と 1.106.4 のソースから取りました。この版では打っていません。状態の行の形と、`tailscale funnel status` と `tailscale serve status` が同じ1件を表示することは、1台の PC で見ました。
+- Funnel を止める操作。「外への道を閉じる」の節の命令(`tailscale funnel --https=443 --set-path=/ off`、道を書かない `off` がその番号の道を全部選び、確かめてくるのは道が2本以上の時だけであること、`off` が行き先を見ないこと、足す命令が同じ道の1件を置き換えること、Funnel が番号ごとに入ること、`reset` が消す範囲)と、何も出していない時の `No serve config` の表示は、Tailscale の公式の説明と 1.106.4 のソースから取りました。この版では打っていません。状態の行の形と、`tailscale funnel status` と `tailscale serve status` が同じ1件を表示することは、1台の PC で見ました。
 - 「鍵の替え方」の手順の通し(claude.ai を相手に)。動いているサーバーが古い鍵を持ち続け、起動し直すと新しい鍵だけを受け付けることは、試験で確かめています。コネクタの削除と足し直しは 0.1.0 の時に行い、この版ではやり直していません。
 - 正しくない鍵の新しい数え方を、claude.ai を相手に確かめること。claude.ai が同じ鍵をくり返すことは 0.1.0 の時に見ました。そういうコネクタが締め出しを起こさなくなったことは、自分で打った要求でしか確かめていません。
 - claude.ai からの要求に `Origin` の見出しが付くか、付くなら何か。0.1.1 は `calls.log` に記録しますが、本番の道の記録はまだ誰も見ていません。
 - macOS と Linux での `--check`。`host` を `127.0.0.1` 以外にした時の `--check` は、どの PC も持たない住所(`192.0.2.1`)で、つながずに失敗する事だけを確かめました。同じ PC の別の住所と、本物の別の PC では試していません。
-- claude.ai からの `read_replies`(上の試しでは呼ばれなかった)。
+- claude.ai からの `read_replies`(上の試しでは呼ばれなかった)。「使ってみる」の節の頼み方の例は、その言い方そのものでは試していません。
 - GitHub からの取得(これを書いた時、リポジトリはまだ公開していない)。
 
 ## ライセンス

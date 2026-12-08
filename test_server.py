@@ -2922,6 +2922,173 @@ class CheckDocsTest(unittest.TestCase):
         self.assertNotIn("Warning: listening on", src)
 
 
+class FirstReadDocsTest(unittest.TestCase):
+    """What a reader who sets this up for the first time needs from the two READMEs, held against the code
+    where there is code to hold it against."""
+
+    HERE = Path(__file__).resolve().parent
+    _section = RemovalDocsTest._section
+    ONE_OFF = ("--check", "--show-config", "--new-key", "--version")
+
+    def _rows(self, name):
+        """The settings table: per row, the code words of the key, the default and the variable column."""
+        import re
+        rows = []
+        for ln in (self.HERE / name).read_text(encoding="utf-8").split("\n"):
+            cells = [c.strip() for c in ln.split("|")]
+            if len(cells) == 6 and cells[3].startswith("`ORCA_DUET_"):
+                rows.append(tuple(tuple(re.findall(r"`([^`]*)`", c)) for c in cells[1:4]))
+        return rows
+
+    def test_the_settings_table_is_the_same_in_both_languages_and_as_the_code(self):
+        rows = self._rows("README.md")
+        self.assertEqual(self._rows("README.ja.md"), rows)
+        defaults = server.Config()
+        seen = []
+        for names, values, variables in rows:
+            seen += names
+            for i, name in enumerate(names):
+                with self.subTest(setting=name):
+                    if len(variables) == len(names):
+                        self.assertEqual(variables[i], server.ENV_PREFIX + name.upper())
+                    else:       # one shortened name for the three settings of the lock
+                        self.assertEqual(variables, ("ORCA_DUET_AUTH_...",))
+                        self.assertTrue(name.startswith("auth_"))
+                    if name == "bots":
+                        self.assertEqual((values, defaults.bots), (("[]",), []))
+                    elif name == "state_dir":
+                        self.assertEqual(Path(values[0]).parts[-2:], server.default_state_dir().parts[-2:])
+                    elif name != "orca_exe":
+                        self.assertEqual(values[i], str(getattr(defaults, name)))
+        self.assertEqual(sorted(seen), sorted(server._FIELDS))      # no setting is left out, none is made up
+        ja = self._section("README.ja.md", "## 設定")
+        self.assertIn("60秒の間に失敗が5回で、300秒締め出します", ja)
+        self.assertEqual((defaults.auth_fail_window_sec, defaults.auth_fail_limit, defaults.auth_lockout_sec),
+                         (60, 5, 300))
+
+    def test_the_commands_the_readme_calls_free_of_the_packages_run_without_them(self):
+        """Both READMEs say that the four one-off commands need only what comes with Python. Run with the
+        installed packages made unimportable, a folder of their own, no orca and a port nobody uses."""
+        says = {"README.md": ("uses only what comes with Python", "The Python\nof the virtual environment runs every command",
+                              "python3 -m venv .venv", "`./.venv/bin/python server.py --check`"),
+                "README.ja.md": ("Python に付いてくる部品だけで動く", "仮想環境の Python なら、どの命令も動きます",
+                                 "python3 -m venv .venv", "`./.venv/bin/python server.py --check`")}
+        for name, (only, venv, python3, example) in says.items():
+            whole = (self.HERE / name).read_text(encoding="utf-8")     # (its block has `# Windows` lines: no _section)
+            start, end = {"README.md": ("\n## Install\n", "\n## Configure\n"),
+                          "README.ja.md": ("\n## 入れ方\n", "\n## 設定\n")}[name]
+            text = whole[whole.index(start):whole.index(end)]
+            with self.subTest(doc=name):
+                for ph in (only, venv, python3, example, *("`" + o + "`" for o in self.ONE_OFF)):
+                    self.assertIn(ph, text)
+        import socket
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        folder = Path(tempfile.mkdtemp(prefix="one-off-", dir=_TMP))
+        env = {k: v for k, v in os.environ.items() if not k.startswith(server.ENV_PREFIX)}
+        env.update(ORCA_DUET_STATE_DIR=str(folder), ORCA_DUET_CONFIG=str(folder / "none.toml"),
+                   ORCA_DUET_PORT=str(port), ORCA_DUET_ORCA_EXE=str(folder / "no-orca"), PYTHONIOENCODING="utf-8")
+        (folder / "none.toml").write_bytes(b"")
+        code = ("import runpy, sys\n"
+                "sys.modules['mcp'] = sys.modules['uvicorn'] = None      # `import mcp` now fails\n"
+                "sys.argv = ['server.py', sys.argv[1]]\n"
+                "runpy.run_path('server.py', run_name='__main__')\n")
+        for option in self.ONE_OFF:
+            with self.subTest(option=option):
+                r = subprocess.run([sys.executable, "-c", code, option], cwd=self.HERE, env=env, capture_output=True,
+                                   encoding="utf-8", errors="replace", timeout=60)
+                out = r.stdout + r.stderr
+                self.assertNotIn("No module named", out)
+                self.assertNotIn("Traceback", out)
+                self.assertIn(r.returncode, (0, 1) if option == "--check" else (0,), out)      # 1: no orca here
+        self.assertTrue((folder / "key").is_file())                 # --new-key did its work
+        r = subprocess.run([sys.executable, "-c", "import sys; sys.modules['mcp'] = None\nimport mcp"],
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+        self.assertIn("ModuleNotFoundError", r.stderr)               # the way the packages were hidden does hide them
+
+    def test_the_folder_of_the_config_file_is_made_before_the_file_is_copied_and_orca_is_named_first(self):
+        says = {"README.md": ("## Configure", "**From here on, type the commands in a terminal tab inside Orca**",
+                              "copying replaces it: keep yours and do not copy"),
+                "README.ja.md": ("## 設定", "**ここから先の命令は、Orca の中の端末のタブで打ちます**",
+                                 "写すと上書きされます。写さずに、それを使ってください")}
+        pairs = (('New-Item -ItemType Directory -Force "$env:USERPROFILE\\.config\\orca-duet-mcp"',
+                  'Copy-Item config.example.toml "$env:USERPROFILE\\.config\\orca-duet-mcp\\config.toml"'),
+                 ("mkdir -p ~/.config/orca-duet-mcp", "cp config.example.toml ~/.config/orca-duet-mcp/config.toml"))
+        self.assertEqual(server.default_state_dir().parts[-2:], (".config", "orca-duet-mcp"))
+        for name, (heading, orca_tab, keep) in says.items():
+            text = self._section(name, heading)
+            with self.subTest(doc=name):
+                self.assertLess(text.index(orca_tab), text.index("\n1. "))
+                self.assertIn(keep, text)
+                for make, copy in pairs:
+                    self.assertLess(text.index("\n1. "), text.index(make))
+                    self.assertLess(text.index(make), text.index(copy))
+                    self.assertLess(text.index(copy), text.index("\n2. "))
+
+    def test_the_way_in_is_opened_knowing_what_it_does_and_the_connector_url_ends_in_mcp(self):
+        says = {"README.md": ("## Make it reachable",
+                              "**Read [Security: read this before you expose it](#security-read-this-before-you-expose-it) first.**",
+                              ("`No serve config`", "from another terminal tab", "an address like `https://<machine>.<tailnet>.ts.net`.",
+                               "that address plus `/mcp`", "`https://my-pc.example-tailnet.ts.net/mcp`",
+                               "stays open when you stop the server and when you restart the computer"),
+                              ("ts.net/`", "plus `mcp`"), "## Security: read this before you expose it"),
+                "README.ja.md": ("## 外から届くようにする", "**先に「危うさ(外に出す前に読んでください)」の節を読んでください。**",
+                                 ("`No serve config`", "別の端末のタブで", "`https://<機器の名前>.<tailnet の名前>.ts.net` の形の住所",
+                                  "その後ろに `/mcp` を付けた", "`https://<機器の名前>.<tailnet の名前>.ts.net/mcp`",
+                                  "サーバーを止めても、PC を起動し直しても、閉じる命令を打つまで開いたままです"),
+                                 ("ts.net/`", "その後ろに `mcp`"), "## 危うさ(外に出す前に読んでください)")}
+        for name, (heading, first, phrases, gone, target) in says.items():
+            text = self._section(name, heading)
+            steps = text[:text.index("\n### ")]                     # up to "Stop exposing it"
+            with self.subTest(doc=name):
+                self._section(name, target)                         # the section the reader is sent to is there
+                self.assertLess(steps.index(first), steps.index("\n1. "))
+                for ph in phrases:
+                    self.assertIn(ph, steps)
+                for ph in gone:                                     # the form that led to "...ts.netmcp"
+                    self.assertNotIn(ph, steps)
+                self.assertEqual(steps.count(".ts.net/mcp"), 2)     # the form, and what its end looks like
+
+    def test_the_key_can_be_copied_on_each_system_and_the_first_things_to_ask_are_given(self):
+        says = {"README.md": ("## Add it to claude.ai", "### Try it", "### Replacing the key",
+                              ("also an empty\n   one", "cannot choose one of the item's answers and cannot change\n   its state",
+                               "If it does not, ask \"wait for the reply\"")),
+                "README.ja.md": ("## claude.ai にコネクタを足す", "### 使ってみる", "### 鍵の替え方",
+                                 ("(空の一覧でも)", "項目の選択肢を選ぶ事も、状態を変える事もできません", "待たない時は「返事を待って」"))}
+        for name, (heading, try_it, key, phrases) in says.items():
+            text = self._section(name, heading)
+            with self.subTest(doc=name):
+                for cmd in ('Get-Content "$env:USERPROFILE\\.config\\orca-duet-mcp\\key" | Set-Clipboard',
+                            "pbcopy < ~/.config/orca-duet-mcp/key", "xclip -selection clipboard < ~/.config/orca-duet-mcp/key",
+                            "wl-copy < ~/.config/orca-duet-mcp/key"):
+                    self.assertLess(text.index(cmd), text.index("\n" + try_it))
+                self.assertLess(text.index("\n" + try_it), text.index("\n" + key))      # right after the steps
+                first = self._section(name, try_it)
+                for ph in (*phrases, *("`" + t + "`" for t in ("list_needs_you", "show_item", "ask_orchestrator",
+                                                             "wait_reply", "read_replies"))):
+                    self.assertIn(ph, first)
+        made = Path(tempfile.mkdtemp(prefix="copy-", dir=_TMP)) / "key"
+        server._write_new(made, "k" * 64)
+        self.assertEqual(made.read_bytes(), b"k" * 64)              # no newline after the key: `<` copies the key only
+
+    def test_the_japanese_readme_says_what_its_own_words_mean_and_where_a_first_reader_may_skip(self):
+        ja = (self.HERE / "README.ja.md").read_text(encoding="utf-8")
+        words = ja[ja.index("### この説明で使う言葉"):ja.index("## できること")]
+        for row in ("| MCP サーバー・カスタムコネクタ |", "| tailnet |", "| Serve・Funnel |", "| 番号 | 多くはポート番号",
+                    "| 道 | Funnel の話では URL のパス", "| 見出し | HTTP ヘッダー", "| 住所 | アドレス"):
+            self.assertIn(row, words)
+        en = (self.HERE / "README.md").read_text(encoding="utf-8")
+        self.assertIn("a *tailnet* is the private network of your own devices", self._section("README.md", "## Requirements"))
+        for text, phrases in ((ja, ("初めて入れる時は、先に「要る物」の節へ進み", "初めて設定している途中なら、止めずに次の節へ進みます",
+                                    "ここを飛ばして「claude.ai にコネクタを足す」の節へ進みます")),
+                              (en, ("you can go on to [Requirements](#requirements) and come back later",
+                                    "do not stop it; go on to the next section",
+                                    "skip it and go\non to [Add it to claude.ai](#add-it-to-claudeai-as-a-custom-connector)"))):
+            for ph in phrases:
+                self.assertIn(ph, text)
+
+
 class OriginOfFilesTest(_Base):
     """What the READMEs give as the way to tell this tool's files, and the reason they give for looking,
     checked against what the code really writes."""
