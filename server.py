@@ -19,12 +19,14 @@ import contextvars
 import dataclasses
 import datetime as _dt
 import hmac
+import http.client
 import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -160,6 +162,11 @@ class Config:
         for name in [self.orchestrator, *self.bots]:
             if not isinstance(name, str) or not name.strip():
                 raise ConfigError("bot names must be non-empty strings")
+            if name.strip().lower().startswith("bot:"):
+                # orca addresses a bot as "bot:<name>", and this server adds that itself. With the prefix in
+                # the settings, lists come back empty or as another bot's, and sends go to "bot:bot:<name>".
+                raise ConfigError(f"invalid bot name: {name!r}. Write the plain name of the bot without "
+                                  f"\"bot:\" in front (for example \"Orchestrator\", not \"bot:Orchestrator\")")
             if name != name.strip() or name.startswith("-") or _CTRL_RE.search(name) or len(name) > BOT_NAME_MAX:
                 raise ConfigError(f"invalid bot name: {name!r} (no leading '-', no control characters, "
                                   f"no surrounding spaces, at most {BOT_NAME_MAX} characters)")
@@ -220,6 +227,24 @@ def load_config(path: str | os.PathLike | None = None, env: dict | None = None) 
     if "bots" in values and not isinstance(values["bots"], list):
         raise ConfigError("bots must be a list of names")
     return Config(**values)
+
+
+def settings_source(path: str | os.PathLike | None = None, env: dict | None = None) -> str:
+    """One line that says where load_config() takes the settings from: the config file (or that there is
+    none) and the names of the ORCA_DUET_* variables that set a value. Never a value."""
+    env = os.environ if env is None else env
+    explicit = path or env.get(ENV_PREFIX + "CONFIG")
+    cfg_path = Path(explicit).expanduser() if explicit else default_config_path()
+    from_env = sorted(ENV_PREFIX + name.upper() for name in _FIELDS if env.get(ENV_PREFIX + name.upper()) is not None)
+    if cfg_path.exists():
+        line = f"read from {cfg_path}"
+        if from_env:
+            line += f"; these environment variables replace what the file says: {', '.join(from_env)}"
+        return line
+    line = f"no config file ({cfg_path} does not exist)"
+    if from_env:
+        return line + f"; built-in defaults, except what these environment variables set: {', '.join(from_env)}"
+    return line + "; using the built-in defaults"
 
 
 CFG = Config()
@@ -1086,6 +1111,14 @@ def cannot_send_reason() -> str:
     return ""
 
 
+def sending_line() -> str:
+    """Whether ask_orchestrator can send, for the screen of the server."""
+    why = cannot_send_reason()
+    if why:
+        return f"OFF ({why}). The read tools work."
+    return f"on (ask_orchestrator can send, at most {CFG.send_limit_per_hour} per hour)"
+
+
 def _send_untracked(qid: str, why: str, note: str) -> "_Out":
     """orca accepted the question, but the reply cannot be followed from here. Not a failure: never ask to resend."""
     orch = CFG.orchestrator
@@ -1397,6 +1430,132 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+def serve(app) -> int:
+    """Listen until stopped. The "listening" line is printed only once the port is really open, so the line
+    cannot appear and the start still fail (for example when another program holds the port)."""
+    import uvicorn
+
+    class _Server(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started:
+                print(f"orca-duet MCP {__version__}: listening on http://{CFG.host}:{CFG.port}/mcp "
+                      f"(Ctrl+C to stop).", flush=True)
+
+    srv = _Server(uvicorn.Config(app, host=CFG.host, port=CFG.port, log_level="warning"))
+    try:
+        srv.run()
+    except SystemExit:
+        # uvicorn ends the process itself when it cannot open the port.
+        if srv.started:
+            raise
+        print(f"Could not start: port {CFG.port} on {CFG.host} could not be opened (see the line above). "
+              f"If another copy of this server is already running there, use that one or stop it first. "
+              f"Otherwise choose another port (port in config.toml or {ENV_PREFIX}PORT). "
+              f"`python server.py --check` tells which of the two it is.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def port_state() -> tuple[str, str]:
+    """What is at the configured host and port, without starting anything:
+    ("free", ""), ("ours", "") when something that answers like this server already listens there,
+    ("other", why) when the port cannot be opened and what holds it does not answer like this server.
+
+    To tell "ours", one request without any key is sent to that port of this computer. A server of this kind
+    answers 401 (or 429 while its door is locked) with a fixed body; the request is not counted for its lock."""
+    host = CFG.host
+    try:
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM) as probe:
+            if os.name != "nt":
+                # Same as the real start (asyncio sets this on POSIX): a port that was closed a moment ago is free.
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((host, CFG.port))
+        return "free", ""
+    except OSError as e:
+        why = type(e).__name__
+    ask = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    try:
+        conn = http.client.HTTPConnection(ask, CFG.port, timeout=5)
+        try:
+            conn.request("POST", "/mcp", body=b"{}", headers={"content-type": "application/json"})
+            r = conn.getresponse()
+            body = r.read(200)
+        finally:
+            conn.close()
+        if r.status == 401 and body == b'{"error":"unauthorized"}' and r.getheader("www-authenticate") == "Bearer":
+            return "ours", ""
+        if r.status == 429 and body == b'{"error":"too_many_failed_attempts"}':
+            return "ours", ""
+        return "other", f"it answered {r.status}, not like this server"
+    except (OSError, http.client.HTTPException):
+        return "other", f"it could not be opened ({why}) and nothing answered there"
+
+
+def run_check(source: str) -> int:
+    """--check: look at what the server needs, one line each, without starting it.
+
+    Reads only. The only orca command it runs is the list of each configured bot, built by build_list() and
+    passed through check_allowed() like every call of the server; it prints how many open items came back and
+    nothing of them. It does not make a key, does not send, and does not change anything in Orca."""
+    bad = 0
+
+    def line(mark: str, text: str) -> None:
+        print(f"{mark:<5}{text}", flush=True)
+
+    line("ok", f"settings: {source}")
+    orca_found = CFG.orca_path.exists() or bool(shutil.which(str(CFG.orca_path)))
+    if orca_found:
+        line("ok", f"orca command: {CFG.orca_path}")
+    else:
+        line("FAIL", f"orca command not found: {CFG.orca_path} (set orca_exe in config.toml or {ENV_PREFIX}ORCA_EXE)")
+        bad += 1
+    if os.environ.get("ORCA_AGENT_SESSION_ID"):
+        line("FAIL", "this terminal belongs to an agent session; the server refuses to start here. "
+                     "Open a plain terminal tab in Orca")
+        bad += 1
+    for bot in CFG.bot_list:
+        if not orca_found:
+            line("skip", f"bot \"{bot}\": not asked (no orca command)")
+            continue
+        try:
+            n = len(_list_items(run_orca(build_list(bot)), bot))
+            line("ok", f"bot \"{bot}\": its list could be read ({_count(n, 'open item')})")
+        except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
+            line("FAIL", f"bot \"{bot}\": {public_error('check', e)}")
+            bad += 1
+    try:
+        has_key = CFG.key_file.stat().st_size > 0
+    except OSError:
+        has_key = False
+    if has_key:
+        line("ok", f"key file: {CFG.key_file} exists (its contents are not shown)")
+    else:
+        line("note", f"key file: none yet at {CFG.key_file}; it is made when the server starts")
+    why = cannot_send_reason()
+    if why:
+        line("note", f"sending: OFF if the server is started in this terminal ({why}). The read tools work")
+    else:
+        line("ok", f"sending: on if the server is started in this terminal (at most "
+                   f"{CFG.send_limit_per_hour} per hour)")
+    if not _is_loopback(CFG.host):
+        line("note", f"host: {CFG.host} is not only this computer. The key is the only protection")
+    state, detail = port_state()
+    if state == "free":
+        line("ok", f"port {CFG.port} on {CFG.host}: free")
+    elif state == "ours":
+        line("ok", f"port {CFG.port} on {CFG.host}: in use by a server that answers like this one, so it is "
+                   f"probably already running (this check sent it one request without a key; that is one "
+                   f"no_key line in its calls.log)")
+    else:
+        line("FAIL", f"port {CFG.port} on {CFG.host}: {detail}. Stop what uses it, or choose another port "
+                     f"(port in config.toml or {ENV_PREFIX}PORT)")
+        bad += 1
+    print("Check finished: nothing to fix." if not bad else f"Check finished: {_count(bad, 'thing')} to fix (FAIL).",
+          flush=True)
+    return 1 if bad else 0
+
+
 def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):
         if hasattr(s, "reconfigure"):
@@ -1409,12 +1568,17 @@ def main(argv=None) -> int:
                     help="write a new key file and exit. A server that is running keeps the old key until it "
                          "is stopped and started again")
     ap.add_argument("--show-config", action="store_true", help="print the settings in use (never the key) and exit")
+    ap.add_argument("--check", action="store_true",
+                    help="check the settings, the orca command, the list of each bot, the key file and the port, "
+                         "print one line each and exit: 0 = nothing to fix, 1 = something to fix, 2 = the "
+                         "settings could not be read. Reads only: nothing is sent and the server is not started")
     ns = ap.parse_args(argv)
     try:
         configure(load_config(ns.config))
     except ConfigError as e:
         print(f"Config error: {e}", file=sys.stderr)
         return 2
+    source = settings_source(ns.config)
     if ns.show_config:
         shown = dataclasses.asdict(CFG) | {"bots (in use)": list(CFG.bot_list), "orca_exe (in use)": str(CFG.orca_path),
                                            "state_dir (in use)": str(CFG.state_path)}
@@ -1428,6 +1592,8 @@ def main(argv=None) -> int:
         print("A server that is running still accepts the OLD key. Stop it and start it again to make the new "
               "key the only one. Then delete the connector in claude.ai and add it again with the new key.")
         return 0
+    if ns.check:
+        return run_check(source)
     if not CFG.orca_path.exists() and not shutil.which(str(CFG.orca_path)):
         print(f"orca CLI not found: {CFG.orca_path} (set orca_exe in config.toml or {ENV_PREFIX}ORCA_EXE)",
               file=sys.stderr)
@@ -1448,11 +1614,12 @@ def main(argv=None) -> int:
         print(f"Warning: listening on {CFG.host}, not only on this computer. The key is the only protection.",
               file=sys.stderr)
     key = ensure_key()
-    import uvicorn
-    print(f"orca-duet MCP {__version__}: listening on http://{CFG.host}:{CFG.port}/mcp (Ctrl+C to stop). "
-          f"Bots: {_bots_hint()}. Key file: {CFG.key_file}")
-    uvicorn.run(build_app(key), host=CFG.host, port=CFG.port, log_level="warning")
-    return 0
+    # What this start uses, before the port is opened. The "listening" line comes from serve(), after it.
+    print(f"orca-duet MCP {__version__}\n"
+          f"Settings: {source}\n"
+          f"Sending: {sending_line()}\n"
+          f"Bots: {_bots_hint()}. Key file: {CFG.key_file}", flush=True)
+    return serve(build_app(key))
 
 
 if __name__ == "__main__":

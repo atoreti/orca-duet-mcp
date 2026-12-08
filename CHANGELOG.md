@@ -19,9 +19,26 @@ virtual environment), start the server. Your key, config file and sent list are 
   every pinned package for known vulnerabilities (`pip-audit`) on each change and once a week.
 - Dependabot settings that watch the pinned packages and the workflow's actions.
 - `SECURITY.md` (how to report a weak point) and this changelog.
+- `python server.py --check`: looks at the settings, the orca command, the list of each configured bot, the
+  key file and the port, prints one line each and ends with exit code 0 (nothing to fix), 1 (something to fix)
+  or 2 (the settings could not be read). It only reads, does not make a key and does not start the server.
+  A port that is in use by a server of this kind is reported as "probably already running", not as an error.
 
 ### Changed
 
+- **A bot name that starts with `bot:` is now refused when the settings are read** (in any mix of capitals,
+  in `orchestrator` and in `bots`). Before, such a name was accepted and then nothing worked: lists failed and
+  sends went to `bot:bot:<name>`. **If your config has `bot:` in front of a name, remove it**; the server now
+  stops with a `Config error` that says so.
+- The start prints where the settings come from (`Settings: read from <file>`, or that there is no config
+  file and the built-in defaults are used, plus the names of the `ORCA_DUET_*` variables that set something)
+  and whether sending is on (`Sending: on ...` / `Sending: OFF (<reason>)`).
+- **The `listening on ...` line is printed only after the port is open.** Before, it was printed first, also
+  when the start then failed because the port was in use. A start that cannot open the port now ends with
+  `Could not start: port ... could not be opened` and exit code 1.
+  The line itself moved: `Bots:` and `Key file:` are now on their own line above it.
+  **If a script of yours waits for the text `listening on`, it still works; one that reads the bots or the key
+  file from that same line has to read the line above.**
 - **`show_item` opens only items that need you or are waiting**, the same two states `list_needs_you` lists.
   Before, any item of a configured bot could be opened by its number, including finished ones, although the
   README said that only open items leave your computer. Items that are done, in progress, planned or in any

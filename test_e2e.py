@@ -63,6 +63,12 @@ def base_scenario():
     }
 
 
+def server_version() -> str:
+    """The version string in server.py, read without importing it."""
+    import re
+    return re.search(r'^__version__ = "([^"]+)"', (HERE / "server.py").read_text(encoding="utf-8"), re.M).group(1)
+
+
 def free_port() -> int:
     while True:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -641,6 +647,137 @@ class SendTest(_Live):
         self.assertEqual([r["body"] for r in mine["replies"]], ["Still running."])
 
 
+class StartScreenTest(_Live):
+    """What the real server prints when it starts, and in which order."""
+
+    def test_settings_and_sending_come_first_and_listening_comes_last(self):
+        printed = self.srv.output()
+        lines = [ln for ln in printed.splitlines() if ln.strip()]
+        self.assertEqual(lines[0], f"orca-duet MCP {server_version()}")
+        self.assertTrue(lines[1].startswith(f"Settings: read from {self.srv.config}; these environment variables"))
+        self.assertIn("ORCA_DUET_PORT", lines[1])
+        self.assertNotIn(str(self.srv.port), lines[1])                 # names of variables, not their values
+        self.assertEqual(lines[2], "Sending: on (ask_orchestrator can send, at most 20 per hour)")
+        self.assertTrue(lines[3].startswith(f"Bots: {LEAD}, {HELPER}, {GHOST}. Key file: {self.srv.state}"))
+        listening = (f"orca-duet MCP {server_version()}: listening on "
+                     f"http://127.0.0.1:{self.srv.port}/mcp (Ctrl+C to stop).")
+        self.assertIn(listening, lines)
+        self.assertGreater(lines.index(listening), 3)                  # after everything above
+        self.assertEqual(printed.count("listening on"), 1)
+        self.assertNotIn(self.srv.key, printed)
+
+
+class PortInUseTest(unittest.TestCase):
+    """When the port cannot be opened, the server must not say that it is listening."""
+
+    def test_start_on_a_port_held_by_something_else_fails_without_the_listening_line(self):
+        ls = LiveServer()
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as other:
+                other.bind(("127.0.0.1", ls.port))
+                other.listen(1)
+                p = subprocess.run([sys.executable, str(HERE / "server.py")], env=ls.env, cwd=ls.fake,
+                                   capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertNotIn("listening on", p.stdout + p.stderr)
+            self.assertIn("Settings: read from", p.stdout)             # it got as far as the start screen
+            self.assertIn(f"Could not start: port {ls.port} on 127.0.0.1 could not be opened", p.stderr)
+            self.assertIn("--check", p.stderr)
+            self.assertNotIn("Traceback", p.stdout + p.stderr)
+        finally:
+            ls.stop()
+
+    def test_second_copy_fails_the_same_way_and_the_first_one_goes_on(self):
+        ls = LiveServer().start()
+        try:
+            p = subprocess.run([sys.executable, str(HERE / "server.py")], env=ls.env, cwd=ls.fake,
+                               capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertNotIn("listening on", p.stdout + p.stderr)
+            self.assertIn("Could not start: port", p.stderr)
+            self.assertEqual(http_status(ls.url, {"authorization": "Bearer " + ls.key}), 200)
+            self.assertEqual(ls.output().count("listening on"), 1)
+        finally:
+            ls.stop()
+
+
+class CheckCommandTest(unittest.TestCase):
+    """python server.py --check as a real process, with the fake orca."""
+
+    def _check(self, ls, *extra, env=None):
+        p = subprocess.run([sys.executable, str(HERE / "server.py"), "--check", *extra], env=ls.env | (env or {}),
+                           cwd=ls.fake, capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+        return p.returncode, p.stdout, p.stderr
+
+    def test_before_the_first_start_nothing_to_fix_and_nothing_is_made(self):
+        ls = LiveServer()
+        try:
+            sc = base_scenario()
+            sc["bots"][GHOST] = []
+            ls.set_scenario(sc)
+            code, out, err = self._check(ls)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn(f'ok   bot "{LEAD}": its list could be read (2 open items)', out)
+            self.assertIn(f'ok   bot "{HELPER}": its list could be read (0 open items)', out)
+            self.assertIn(f"ok   port {ls.port} on 127.0.0.1: free", out)
+            self.assertIn("note key file: none yet", out)
+            self.assertIn("Check finished: nothing to fix.", out)
+            self.assertFalse(ls.state.exists())                         # no key, no log, not even the folder
+            self.assertEqual([j["argv"] for j in ls.journal()], [list_args(LEAD), list_args(HELPER), list_args(GHOST)])
+            for hidden in ("Choose the release date", "Friday or Monday", "Waiting for the test run"):
+                self.assertNotIn(hidden, out + err)                     # nothing of the items
+        finally:
+            ls.stop()
+
+    def test_bot_that_orca_does_not_know_is_a_failure(self):
+        ls = LiveServer()                                               # Ghost is configured, the fake Orca has no such bot
+        try:
+            code, out, err = self._check(ls)
+            self.assertEqual(code, 1, out + err)
+            self.assertIn(f'FAIL bot "{GHOST}": ', out)
+            self.assertIn("invalid_argument", out)
+            self.assertIn(f'ok   bot "{LEAD}"', out)
+            self.assertIn("Check finished: 1 thing to fix (FAIL).", out)
+        finally:
+            ls.stop()
+
+    def test_while_the_server_runs_the_port_in_use_is_not_an_error(self):
+        ls = LiveServer().start()
+        try:
+            sc = base_scenario()
+            sc["bots"][GHOST] = []
+            ls.set_scenario(sc)
+            before = len(ls.call_lines())
+            code, out, err = self._check(ls)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn(f"ok   port {ls.port} on 127.0.0.1: in use by a server that answers like this one", out)
+            self.assertIn("ok   key file: ", out)
+            self.assertNotIn(ls.key, out + err)
+            new = ls.call_lines()[before:]
+            self.assertEqual([(c["tool"], c.get("note")) for c in new], [("(auth)", "no_key")])   # the one request
+            self.assertEqual(http_status(ls.url, {"authorization": "Bearer " + ls.key}), 200)     # still open
+        finally:
+            ls.stop()
+
+    def test_bot_prefix_in_the_settings_ends_with_2(self):
+        ls = LiveServer()
+        try:
+            code, out, err = self._check(ls, env={"ORCA_DUET_ORCHESTRATOR": "bot:" + LEAD})
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn('Config error: invalid bot name', err)
+            self.assertIn('without "bot:" in front', err)
+            self.assertEqual(ls.journal(), [])
+        finally:
+            ls.stop()
+
+    def test_server_itself_refuses_to_start_with_the_prefix(self):
+        ls = LiveServer(env={"ORCA_DUET_BOTS": f"{LEAD},BOT:{HELPER}"})
+        with self.assertRaises(RuntimeError) as cm:
+            ls.start()
+        self.assertIn("server exited early (exit code 2)", str(cm.exception))
+        self.assertIn('without "bot:" in front', str(cm.exception))
+
+
 class OutsideOrcaTerminalTest(_Live):
     """Started outside an Orca terminal: the server starts, reading works, the send tool stays listed
     and refuses with the reason before orca is run."""
@@ -648,6 +785,8 @@ class OutsideOrcaTerminalTest(_Live):
 
     def test_starts_and_says_so(self):
         self.assertIn("ask_orchestrator will refuse to send", self.srv.output())
+        self.assertIn("Sending: OFF (this server was not started in a terminal tab inside Orca). "
+                      "The read tools work.", self.srv.output())
 
     def test_send_tool_is_listed_with_the_reason(self):
         async def listing(s):

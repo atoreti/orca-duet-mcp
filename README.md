@@ -103,7 +103,7 @@ The server asks orca once per bot and once per item, and reads the one page orca
 - **Git** to download this repository (or use GitHub's "Download ZIP" button and unpack it instead).
 
 This server runs on your computer with your user's permissions and can run the `orca` command as you
-(limited to the four command shapes above). Read `server.py` (about 900 lines) before you run it,
+(limited to the four command shapes above). Read `server.py` (about 1,600 lines) before you run it,
 as you would with any software you install.
 
 ## Install
@@ -135,22 +135,41 @@ Settings come from, in order of strength: **environment variables** > **config f
    does not move it: a `config.toml` placed in your own `state_dir` is not read.
 2. Set at least `orchestrator` to the name of your bot as shown by `orca bot list`, **without** the `bot:`
    in front (`orca bot list` prints `"bot:Research bot"`; write `"Research bot"`, the server adds `bot:` itself).
+   A name that starts with `bot:` (in any mix of capitals) stops the server with a `Config error`.
    Add other bots you want Claude to read to `bots`. Listing the orchestrator in `bots` as well is fine
    (it is not counted twice).
    Names may use any language; save the file as UTF-8.
 3. **Windows paths in the file:** write them with forward slashes (`"D:/orca-duet/state"`) or in single
    quotes (`'D:\orca-duet\state'`). A backslash inside double quotes is read as an escape and the
    server stops with a `Config error: cannot read ...` message such as `Unescaped '\' in a string` or `Invalid hex value`.
-4. Check what the server will use (the key is never printed):
+4. Check before you start (the key is never printed):
 
 ```sh
-python server.py --show-config
+python server.py --check
 ```
 
-   This prints the values in use, not which file was read. If no file is found at the default place, the
-   built-in defaults are used without a warning, so check that `orchestrator` shows your bot's name, not `Orchestrator`.
+   It prints one line per point and starts nothing:
 
-**If you use `--config <path>`, add it to every command:** starting the server, `--show-config` and `--new-key`.
+   | Line | What is looked at |
+   |---|---|
+   | `settings` | Which config file was read, or that there is none, and the names (not the values) of the `ORCA_DUET_*` variables that set something |
+   | `orca command` | Whether the orca CLI is found |
+   | `bot "<name>"` | Whether the list of that bot can be read, with the number of open items. Nothing of the items is printed. A wrong bot name shows here |
+   | `key file` | Whether a key exists. The check does not make one and does not show it |
+   | `sending` | Whether `ask_orchestrator` could send if the server were started in this terminal |
+   | `port` | Free, or in use by a server that answers like this one (then it is probably already running, and that is not an error), or in use by something else |
+
+   Lines start with `ok`, `note` (works, but look at it), `skip` or `FAIL`. The command ends with exit code 0
+   when there is nothing to fix, 1 when a line says `FAIL`, 2 when the settings could not be read.
+   It only reads: the one orca command it runs is the list of each configured bot, the same command
+   `list_needs_you` runs. To tell whether a port in use is this server, it sends one request without a key to
+   that port of your own computer (a running server writes one `no_key` line to its `calls.log` for it).
+   When the list of a bot cannot be read, the full error goes to `errors.log`, as for a tool call; otherwise
+   the check writes nothing.
+
+   `python server.py --show-config` prints every value in use as JSON.
+
+**If you use `--config <path>`, add it to every command:** starting the server, `--check`, `--show-config` and `--new-key`.
 Without it the server uses the default place, and `--new-key` would replace the key there instead of yours.
 Setting `ORCA_DUET_CONFIG` once in the terminal avoids this.
 
@@ -170,7 +189,8 @@ Setting `ORCA_DUET_CONFIG` once in the terminal avoids this.
 **Start it in a terminal tab inside Orca** (not in an agent chat tab). orca needs to know which terminal is
 sending (`ORCA_TERMINAL_HANDLE`). Started elsewhere, the server still starts and the read tools work;
 `ask_orchestrator` stays in the tool list, but it refuses every call with the reason, before orca is run,
-and its description tells Claude so. The start-up output has a `Note:` line when this is the case.
+and its description tells Claude so. The start-up output says `Sending: OFF (...)` with the reason and has a
+`Note:` line when this is the case.
 Started inside an agent session, the server refuses to start, because messages would go out in that agent's name.
 
 ```sh
@@ -181,11 +201,27 @@ cd orca-duet-mcp
 
 With your own config file, add `--config <path>` to the command (see Configure).
 
-When it prints `listening on http://127.0.0.1:8791/mcp`, it is running. Keep the tab open.
-The first start creates the key file in `state_dir` (the line also shows where: `Key file: ...`).
+The start prints what it uses, for example:
+
+```text
+orca-duet MCP 0.1.1
+Settings: read from /home/you/.config/orca-duet-mcp/config.toml
+Sending: on (ask_orchestrator can send, at most 20 per hour)
+Bots: Orchestrator. Key file: /home/you/.config/orca-duet-mcp/key
+orca-duet MCP 0.1.1: listening on http://127.0.0.1:8791/mcp (Ctrl+C to stop).
+```
+
+- `Settings:` says which config file was read. Without a file it says
+  `no config file (... does not exist); using the built-in defaults`, so a file in the wrong place shows at once.
+  When `ORCA_DUET_*` variables set something, their names are listed (not their values).
+- `Sending:` says `on`, or `OFF (...)` with the reason (not started in an Orca terminal, or `send_limit_per_hour = 0`).
+- **The `listening on ...` line is printed only after the port is open.** When you see it, the server is
+  running; keep the tab open. If the port cannot be opened, that line does not appear, the start ends with
+  `Could not start: port ... could not be opened`, and the exit code is 1.
+- The first start creates the key file in `state_dir` (`Key file: ...` shows where).
 
 Only one program can listen on a port. If another copy of this server (or anything else) already uses `port`,
-stop it first or choose another `port`; otherwise the start fails with an "address already in use" style error.
+stop it first or choose another `port`. `python server.py --check` says which of the two holds the port.
 
 Replies from the orchestrator arrive in the inbox of the Orca terminal that sent the question. The server
 remembers each sent question id and that terminal (`sent.jsonl`, no subject or body), so replies can still be
@@ -529,6 +565,16 @@ Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
   no folding, folding of every key, keeping the key instead of a keyed digest, no bound, no forgetting, counting
   requests without a key, a line per refusal, keeping the full or a foreign header, ...): every variant made
   the tests fail.
+- `python server.py --check` against a real Orca 1.4.299 (read only, a temporary config, a port of its own):
+  the lists of five bots could be read and it ended with exit code 0; with `bot:` in front of a name it ended
+  with exit code 2. It was run from an agent session, where it rightly reports that the server would refuse
+  to start; exit code 0 was reached with that one variable removed. A plain terminal tab in Orca was not used.
+- The start screen, a start on a port that is in use, and `--check`, against the real server process
+  (`StartScreenTest`, `PortInUseTest`, `CheckCommandTest` in `test_e2e.py`).
+- The refusal of `bot:` names, the "listening" line after the port is open, the settings line and `--check`,
+  each broken on purpose (26 variants: accepting the prefix, saying "listening" before the port is open,
+  making or showing a key, taking any program on the port for this server, asking orca for more than the
+  list, printing items, showing the values of variables, ...): every variant made the tests fail.
 - `pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-09.
 
 Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, Orca 1.4.291, mcp 1.30.0, uvicorn 0.55.0):
@@ -569,6 +615,7 @@ Not checked yet:
   with 0.1.0; that such a connector no longer locks the door is tested with our own requests only.
 - Whether requests from claude.ai carry an `Origin` header, and which. 0.1.1 records it in `calls.log`; no
   record from the real route has been looked at yet.
+- `--check` on macOS and Linux, and with a `host` other than `127.0.0.1`.
 - `read_replies` through claude.ai (it was not called during the test above).
 - Cloning from GitHub (the repository was not public when this was written).
 

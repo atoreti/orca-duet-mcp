@@ -1051,12 +1051,12 @@ class SendToolListingTest(_Base):
         self.assertNotIn("At most 0 sends", tools["ask_orchestrator"])
 
     def test_start_is_allowed_outside_an_orca_terminal(self):
-        """main() goes on to listen (uvicorn is stubbed out here) and only prints a note."""
+        """main() goes on to listen (serve() is stubbed out here) and only prints a note."""
         env = {"ORCA_DUET_ORCA_EXE": sys.executable, "ORCA_DUET_STATE_DIR": str(Path(_TMP) / "state"),
                "ORCA_DUET_CONFIG": str(_EMPTY_CONFIG), "ORCA_DUET_PORT": "8799"}
         import io
         err = io.StringIO()
-        with mock.patch.dict(os.environ, env), mock.patch("uvicorn.run") as run, \
+        with mock.patch.dict(os.environ, env), mock.patch.object(server, "serve", return_value=0) as run, \
                 mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", io.StringIO()):
             os.environ.pop("ORCA_TERMINAL_HANDLE", None)
             os.environ.pop("ORCA_AGENT_SESSION_ID", None)
@@ -1591,6 +1591,399 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self._good().status_code, 429)
 
 
+class BotPrefixTest(unittest.TestCase):
+    """A bot name with "bot:" in front is refused when the settings are read (any spelling of the prefix)."""
+
+    def test_prefix_is_refused_in_any_case_and_in_both_settings(self):
+        for bad in ("bot:Lead", "BOT:Lead", "Bot:Lead", "bOt:Lead", "bot: Lead", "bot:"):
+            for kw in ({"orchestrator": bad}, {"orchestrator": "Lead", "bots": ["Lead", bad]}):
+                with self.subTest(bad=bad, kw=sorted(kw)), self.assertRaises(server.ConfigError) as cm:
+                    server.Config(**kw)
+                self.assertIn('without "bot:" in front', str(cm.exception))
+                self.assertIn("not \"bot:Orchestrator\"", str(cm.exception))
+
+    def test_prefix_from_the_file_and_from_the_environment(self):
+        p = Path(tempfile.mkdtemp(prefix="orca-duet-cfg-")) / "config.toml"
+        p.write_text('orchestrator = "bot:Lead"\n', encoding="utf-8")
+        with self.assertRaises(server.ConfigError):
+            server.load_config(p, env={})
+        with self.assertRaises(server.ConfigError):
+            server.load_config(env={"ORCA_DUET_CONFIG": str(_EMPTY_CONFIG), "ORCA_DUET_BOTS": "Lead, Bot:Helper"})
+        with mock.patch.dict(os.environ, {"ORCA_DUET_ORCHESTRATOR": "BOT:Lead"}), \
+                mock.patch.object(sys, "stderr", __import__("io").StringIO()) as err:
+            try:
+                self.assertEqual(server.main(["--check"]), 2)
+            finally:
+                server.configure(test_config())
+        self.assertIn("Config error", err.getvalue())
+        self.assertIn('without "bot:" in front', err.getvalue())
+
+    def test_names_that_only_contain_the_word_are_fine(self):
+        c = server.Config(orchestrator="Robot:Lead", bots=["Robot:Lead", "my bot: helper", "bot", "botanist", "b:ot:x"])
+        self.assertEqual(c.bot_list[0], "Robot:Lead")
+        self.assertEqual(server.Config(orchestrator="Lead").bot_list, ("Lead",))
+
+
+class SettingsSourceTest(unittest.TestCase):
+    """The start says where the settings come from: the file or that there is none, and the names (never the
+    values) of the environment variables that set something."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="orca-duet-cfg-"))
+        self.file = self.dir / "config.toml"
+
+    def test_file_only(self):
+        self.file.write_text('port = 9001\n', encoding="utf-8")
+        line = server.settings_source(self.file, env={})
+        self.assertEqual(line, f"read from {self.file}")
+
+    def test_file_named_by_the_environment_and_values_set_there(self):
+        self.file.write_text('port = 9001\n', encoding="utf-8")
+        env = {"ORCA_DUET_CONFIG": str(self.file), "ORCA_DUET_PORT": "9002",
+               "ORCA_DUET_BODY_PREFIX": "value-marker", "ORCA_DUET_SOMETHING_ELSE": "x", "OTHER": "y"}
+        line = server.settings_source(env=env)
+        self.assertTrue(line.startswith(f"read from {self.file}; these environment variables replace"))
+        self.assertTrue(line.endswith(": ORCA_DUET_BODY_PREFIX, ORCA_DUET_PORT"))
+        for hidden in ("value-marker", "9002", "SOMETHING_ELSE", "OTHER", "ORCA_DUET_CONFIG"):
+            self.assertNotIn(hidden, line)
+
+    def test_no_file_no_variables_says_defaults(self):
+        line = server.settings_source(self.file, env={})
+        self.assertEqual(line, f"no config file ({self.file} does not exist); using the built-in defaults")
+
+    def test_no_file_but_variables_does_not_claim_plain_defaults(self):
+        line = server.settings_source(self.file, env={"ORCA_DUET_SEND_LIMIT_PER_HOUR": "0", "ORCA_DUET_STATE_DIR": "z"})
+        self.assertNotIn("using the built-in defaults", line)
+        self.assertIn("built-in defaults, except what these environment variables set: "
+                      "ORCA_DUET_SEND_LIMIT_PER_HOUR, ORCA_DUET_STATE_DIR", line)
+
+    def test_empty_variable_counts_because_load_config_takes_it(self):
+        """load_config() takes a variable that is set to nothing as a value, so the line must name it too."""
+        line = server.settings_source(self.file, env={"ORCA_DUET_ORCA_EXE": ""})
+        self.assertIn("ORCA_DUET_ORCA_EXE", line)
+        self.assertEqual(server.load_config(env={"ORCA_DUET_CONFIG": str(_EMPTY_CONFIG), "ORCA_DUET_ORCA_EXE": ""}).orca_exe, "")
+
+    def test_same_file_as_load_config_reads(self):
+        """The line and the loader cannot disagree about the file: --config wins over the variable."""
+        self.file.write_text('port = 9001\n', encoding="utf-8")
+        other = self.dir / "other.toml"
+        other.write_text('port = 9005\n', encoding="utf-8")
+        env = {"ORCA_DUET_CONFIG": str(other)}
+        self.assertEqual(server.load_config(self.file, env=env).port, 9001)
+        self.assertIn(str(self.file), server.settings_source(self.file, env=env))
+        self.assertNotIn("other.toml", server.settings_source(self.file, env=env))
+
+
+class StartScreenTest(_Base):
+    """What main() prints before it listens: the settings in use and whether sending is on."""
+
+    def _start(self, env, argv=()):
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        base = {"ORCA_DUET_ORCA_EXE": sys.executable, "ORCA_DUET_STATE_DIR": str(Path(_TMP) / "state"),
+                "ORCA_DUET_CONFIG": str(_EMPTY_CONFIG), "ORCA_DUET_PORT": "8799"}
+        with mock.patch.dict(os.environ, base | env), mock.patch.object(server, "serve", return_value=0) as serve, \
+                mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", out):
+            for k in ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID"):
+                if k not in env:
+                    os.environ.pop(k, None)
+            try:
+                code = server.main(list(argv))
+            finally:
+                server.configure(test_config())
+        return code, out.getvalue(), err.getvalue(), serve
+
+    def test_start_in_an_orca_terminal_says_sending_is_on(self):
+        code, out, err, serve = self._start({"ORCA_TERMINAL_HANDLE": H1})
+        self.assertEqual(code, 0)
+        serve.assert_called_once()
+        lines = out.splitlines()
+        self.assertEqual(lines[0], f"orca-duet MCP {server.__version__}")
+        self.assertTrue(lines[1].startswith(f"Settings: read from {_EMPTY_CONFIG}; these environment variables"))
+        for name in ("ORCA_DUET_ORCA_EXE", "ORCA_DUET_PORT", "ORCA_DUET_STATE_DIR"):
+            self.assertIn(name, lines[1])
+        self.assertNotIn("8799", lines[1])
+        self.assertEqual(lines[2], "Sending: on (ask_orchestrator can send, at most 20 per hour)")
+        self.assertTrue(lines[3].startswith("Bots: Orchestrator. Key file: "))
+        self.assertNotIn("listening on", out)   # that line belongs to serve(), after the port is open
+
+    def test_start_outside_orca_says_sending_is_off_and_why(self):
+        code, out, err, _ = self._start({})
+        self.assertEqual(code, 0)
+        self.assertIn("Sending: OFF (this server was not started in a terminal tab inside Orca). "
+                      "The read tools work.", out)
+
+    def test_start_with_sending_turned_off_says_so(self):
+        code, out, err, _ = self._start({"ORCA_TERMINAL_HANDLE": H1, "ORCA_DUET_SEND_LIMIT_PER_HOUR": "0"})
+        self.assertIn("Sending: OFF (sending is turned off on this server (send_limit_per_hour = 0)).", out)
+        self.assertIn("ORCA_DUET_SEND_LIMIT_PER_HOUR", out)
+
+    def test_the_key_is_never_printed(self):
+        code, out, err, _ = self._start({"ORCA_TERMINAL_HANDLE": H1})
+        key = (Path(_TMP) / "state" / "key").read_text(encoding="utf-8").strip()
+        self.assertGreater(len(key), 40)
+        self.assertNotIn(key, out + err)
+
+
+class _Answer:
+    """A tiny HTTP server on a free port of this computer that gives one fixed answer to every POST."""
+
+    def __init__(self, status, body, headers=()):
+        import http.server
+        import threading
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(handler):
+                self.requests.append({k.lower(): v for k, v in handler.headers.items()})
+                handler.rfile.read(int(handler.headers.get("content-length") or 0))
+                handler.send_response(status)
+                for k, v in headers:
+                    handler.send_header(k, v)
+                handler.send_header("content-length", str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
+
+            def log_message(handler, *a):
+                pass
+        self.requests = []
+        self.httpd = http.server.HTTPServer(("127.0.0.1", 0), H)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(5)
+
+
+def _free_port():
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class PortStateTest(_Base):
+    """--check tells a free port, a port held by a server of this kind, and a port held by something else."""
+
+    def _state(self, port):
+        server.configure(test_config(port=port))
+        return server.port_state()
+
+    def test_free_port(self):
+        self.assertEqual(self._state(_free_port()), ("free", ""))
+
+    def test_port_held_by_a_server_that_answers_like_this_one(self):
+        a = _Answer(401, b'{"error":"unauthorized"}', [("www-authenticate", "Bearer")])
+        try:
+            self.assertEqual(self._state(a.port), ("ours", ""))
+            self.assertEqual(len(a.requests), 1)                    # one request,
+            self.assertNotIn("authorization", a.requests[0])        # without any key (not counted for a lock),
+            self.assertNotIn("origin", a.requests[0])
+        finally:
+            a.close()
+
+    def test_port_held_by_a_locked_server_of_this_kind(self):
+        a = _Answer(429, b'{"error":"too_many_failed_attempts"}', [("retry-after", "120")])
+        try:
+            self.assertEqual(self._state(a.port), ("ours", ""))
+        finally:
+            a.close()
+
+    def test_the_real_door_is_recognized(self):
+        """The answers port_state() looks for are the ones BearerGate gives."""
+        from starlette.testclient import TestClient
+        quiet = server.DoorNotices(emit=lambda line: None)
+        c = TestClient(server.BearerGate(lambda *a: None, "k" * 64, server.AuthLimiter(1, 60, 300), quiet))
+        r = c.post("/mcp")
+        self.assertEqual((r.status_code, r.content, r.headers["www-authenticate"]),
+                         (401, b'{"error":"unauthorized"}', "Bearer"))
+        c.post("/mcp", headers={"Authorization": "Bearer no"})
+        r = c.post("/mcp")
+        self.assertEqual((r.status_code, r.content), (429, b'{"error":"too_many_failed_attempts"}'))
+
+    def test_port_held_by_something_else(self):
+        for status, body, headers in ((200, b"hello", []), (401, b"Unauthorized", [("www-authenticate", "Basic")]),
+                                      (401, b'{"error":"unauthorized"}', []), (429, b"slow down", []),
+                                      (404, b'{"error":"unauthorized"}', [("www-authenticate", "Bearer")])):
+            a = _Answer(status, body, headers)
+            try:
+                state, why = self._state(a.port)
+                with self.subTest(status=status, body=body):
+                    self.assertEqual(state, "other")
+                    self.assertIn(f"it answered {status}, not like this server", why)
+            finally:
+                a.close()
+
+    def test_port_that_cannot_be_opened_and_where_nothing_answers(self):
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            state, why = self._state(port)   # bound but not listening: cannot be opened, nothing answers
+        self.assertEqual(state, "other")
+        self.assertIn("nothing answered there", why)
+
+
+class CheckCommandTest(_Base):
+    """python server.py --check: reads only, one line per point, exit code 0 / 1 / 2."""
+
+    ITEM_TEXT = "title-marker of an open item"
+
+    def setUp(self):
+        super().setUp()
+        self.state = Path(tempfile.mkdtemp(prefix="orca-duet-test-check-"))
+        self.port = _free_port()
+        self.env = {"ORCA_DUET_CONFIG": str(_EMPTY_CONFIG), "ORCA_DUET_STATE_DIR": str(self.state),
+                    "ORCA_DUET_PORT": str(self.port), "ORCA_DUET_ORCA_EXE": sys.executable,
+                    "ORCA_DUET_BOTS": f"{ORCH},{BOT_B}", "ORCA_DUET_ORCHESTRATOR": ORCH,
+                    "ORCA_TERMINAL_HANDLE": H1}
+
+    def _items(self, bot, n=2):
+        return {"botName": bot, "items": [
+            {"number": i + 1, "owner": {"name": bot}, "status": "waiting", "title": self.ITEM_TEXT,
+             "doneMeans": "", "question": None, "wait": None, "lastActivityAt": 1} for i in range(n)]}
+
+    def _check(self, env=None, run_orca=None, argv=("--check",)):
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        asked = []
+
+        def fake(args):
+            server.check_allowed(args)              # the same gate as the real run_orca
+            asked.append(args)
+            return (run_orca or (lambda a: self._items(a[4])))(args)
+        wanted = self.env | (env or {})             # a value of None means: not set at all
+        with mock.patch.dict(os.environ, {k: v for k, v in wanted.items() if v is not None}), \
+                mock.patch.object(server, "run_orca", fake), \
+                mock.patch.object(server, "serve") as serve, mock.patch("subprocess.run") as sub, \
+                mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", out):
+            for k in ["ORCA_AGENT_SESSION_ID"] + [k for k, v in wanted.items() if v is None]:
+                if wanted.get(k) is None:
+                    os.environ.pop(k, None)
+            try:
+                code = server.main(list(argv))
+            finally:
+                server.configure(test_config())
+        serve.assert_not_called()                   # the check never starts the server
+        sub.assert_not_called()                     # and runs nothing except through run_orca
+        return code, out.getvalue(), err.getvalue(), asked
+
+    def test_all_fine(self):
+        code, out, err, asked = self._check()
+        self.assertEqual(code, 0, out + err)
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("ok   settings: read from "))
+        self.assertIn(f"ok   bot \"{ORCH}\": its list could be read (2 open items)", lines)
+        self.assertIn(f"ok   bot \"{BOT_B}\": its list could be read (2 open items)", lines)
+        self.assertIn("ok   sending: on if the server is started in this terminal (at most 20 per hour)", lines)
+        self.assertIn(f"ok   port {self.port} on 127.0.0.1: free", lines)
+        self.assertEqual(lines[-1], "Check finished: nothing to fix.")
+        self.assertNotIn("FAIL", out)
+
+    def test_it_asks_orca_only_for_the_list_of_each_configured_bot(self):
+        code, out, err, asked = self._check()
+        self.assertEqual(asked, [["bot", "item", "list", "--bot", b, "--status", "needs-you,waiting", "--json"]
+                                 for b in (ORCH, BOT_B)])
+
+    def test_nothing_of_the_items_is_printed(self):
+        code, out, err, _ = self._check()
+        self.assertNotIn("marker", out + err)
+        self.assertNotIn(self.ITEM_TEXT, out + err)
+
+    def test_it_makes_no_key_and_says_that_the_start_will(self):
+        code, out, err, _ = self._check()
+        self.assertEqual(code, 0)
+        self.assertFalse((self.state / "key").exists())
+        self.assertIn(f"note key file: none yet at {self.state / 'key'}; it is made when the server starts",
+                      out.splitlines())
+
+    def test_existing_key_is_reported_but_not_shown(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "key").write_text("key-contents-marker" * 4, encoding="utf-8")
+        code, out, err, _ = self._check()
+        self.assertEqual(code, 0)
+        self.assertIn("exists (its contents are not shown)", out)
+        self.assertNotIn("key-contents-marker", out + err)
+        self.assertEqual((self.state / "key").read_text(encoding="utf-8"), "key-contents-marker" * 4)
+
+    def test_one_bot_that_cannot_be_read_fails_the_check_and_the_others_are_still_checked(self):
+        def orca(args):
+            if args[4] == ORCH:
+                raise server.OrcaError("orca did not accept the request (invalid_argument)",
+                                       "detail-marker with a path", kind="error")
+            return self._items(args[4], 0)
+        code, out, err, asked = self._check(run_orca=orca)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(asked), 2)
+        self.assertRegex(out, rf'FAIL bot "{ORCH}": orca did not accept the request \(invalid_argument\) \[error id')
+        self.assertIn(f"ok   bot \"{BOT_B}\": its list could be read (0 open items)", out)
+        self.assertNotIn("detail-marker", out + err)
+        self.assertEqual(out.splitlines()[-1], "Check finished: 1 thing to fix (FAIL).")
+
+    def test_a_list_with_another_bots_item_fails_the_check(self):
+        def orca(args):
+            r = self._items(args[4], 1)
+            if args[4] == BOT_B:
+                r["items"][0]["owner"]["name"] = ORCH
+            return r
+        code, out, err, _ = self._check(run_orca=orca)
+        self.assertEqual(code, 1)
+        self.assertIn(f'FAIL bot "{BOT_B}": ', out)
+        self.assertIn(f"ok   bot \"{ORCH}\"", out)
+
+    def test_missing_orca_command_fails_and_no_bot_is_asked(self):
+        missing = str(self.state / "no-such-orca.exe")
+        code, out, err, asked = self._check(env={"ORCA_DUET_ORCA_EXE": missing})
+        self.assertEqual(code, 1)
+        self.assertEqual(asked, [])
+        self.assertIn("FAIL orca command not found: ", out)
+        self.assertIn(f'skip bot "{ORCH}": not asked (no orca command)', out)
+
+    def test_sending_off_is_a_note_not_a_failure(self):
+        code, out, err, _ = self._check(env={"ORCA_TERMINAL_HANDLE": None})
+        self.assertEqual(code, 0)
+        self.assertIn("note sending: OFF if the server is started in this terminal "
+                      "(this server was not started in a terminal tab inside Orca). The read tools work", out)
+        code, out, err, _ = self._check(env={"ORCA_DUET_SEND_LIMIT_PER_HOUR": "0"})
+        self.assertEqual(code, 0)
+        self.assertIn("send_limit_per_hour = 0", out)
+
+    def test_agent_session_is_a_failure_because_the_start_would_refuse(self):
+        code, out, err, _ = self._check(env={"ORCA_AGENT_SESSION_ID": "agent"})
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL this terminal belongs to an agent session", out)
+
+    def test_port_in_use_by_this_kind_of_server_is_not_a_failure(self):
+        a = _Answer(401, b'{"error":"unauthorized"}', [("www-authenticate", "Bearer")])
+        try:
+            code, out, err, _ = self._check(env={"ORCA_DUET_PORT": str(a.port)})
+        finally:
+            a.close()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"ok   port {a.port} on 127.0.0.1: in use by a server that answers like this one", out)
+        self.assertIn("probably already running", out)
+
+    def test_port_in_use_by_something_else_is_a_failure(self):
+        a = _Answer(200, b"another program")
+        try:
+            code, out, err, _ = self._check(env={"ORCA_DUET_PORT": str(a.port)})
+        finally:
+            a.close()
+        self.assertEqual(code, 1)
+        self.assertIn(f"FAIL port {a.port} on 127.0.0.1: it answered 200, not like this server", out)
+
+    def test_settings_that_cannot_be_read_end_with_2_before_anything_is_checked(self):
+        code, out, err, asked = self._check(env={"ORCA_DUET_PORT": "not-a-number"})
+        self.assertEqual((code, out, asked), (2, "", []))
+        self.assertIn("Config error", err)
+
+    def test_check_does_not_write_the_call_log_or_the_sent_list(self):
+        code, out, err, _ = self._check()
+        self.assertEqual(sorted(p.name for p in self.state.glob("*")) if self.state.exists() else [], [])
+
+
 class KeyReplacementTest(unittest.TestCase):
     """--new-key only writes a new key file. A door that was built with the old key keeps the old key;
     only a server that starts again takes the new one. The command says so."""
@@ -1615,7 +2008,7 @@ class KeyReplacementTest(unittest.TestCase):
         import io
         out = io.StringIO()
         with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, "stdout", out), \
-                mock.patch("uvicorn.run") as run:
+                mock.patch.object(server, "serve") as run:
             self.assertEqual(server.main(["--new-key"]), 0)
         run.assert_not_called()  # it writes the file and exits; it does not start a server
         return out.getvalue()
@@ -1723,6 +2116,16 @@ class RemovalDocsTest(unittest.TestCase):
                 with self.subTest(doc=name, line=ln[:60]):
                     self.assertTrue(any(w in ln for w in warn[name]), ln)
                     self.assertFalse(ln.lstrip().startswith("tailscale"), ln)  # never as a command to copy
+
+    def test_the_size_of_server_py_in_the_readmes_is_about_right(self):
+        """Both READMEs ask the reader to read server.py and say how long it is."""
+        import re
+        lines = len((self.HERE / "server.py").read_text(encoding="utf-8").splitlines())
+        for name, pattern in (("README.md", r"`server\.py` \(about ([\d,]+) lines\)"), ("README.ja.md", r"約(\d+)行")):
+            m = re.search(pattern, (self.HERE / name).read_text(encoding="utf-8"))
+            self.assertIsNotNone(m, name)
+            said = int(m.group(1).replace(",", ""))
+            self.assertLess(abs(said - lines), lines * 0.15, f"{name} says {said}, server.py has {lines} lines")
 
     def test_no_command_that_deletes_files_is_offered(self):
         """The files are named; the reader deletes them. A copied delete command with a wrong folder is worse."""
