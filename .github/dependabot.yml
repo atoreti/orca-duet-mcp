@@ -1,0 +1,15 @@
+# Watches the pinned versions and opens a pull request when a newer one exists.
+# requirements.txt and constraints.txt must be changed together (see "Updating the pinned packages" in the README);
+# the tests in .github/workflows/tests.yml run on every such pull request.
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

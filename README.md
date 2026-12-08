@@ -9,8 +9,8 @@ on your own computer, while you are away from it.
 It is added to claude.ai as a **custom connector**. claude.ai calls it from Anthropic's cloud, so your
 computer needs a way to be reached from the internet. This README uses Tailscale Funnel for that.
 
-> Status: version 0.1.0, an early release. See [What has been tested](#what-has-been-tested) for exactly what was
-> checked and what was not. The Tailscale steps below were written from its public documentation. For claude.ai,
+> Status: version 0.1.1, an early release. See [What has been tested](#what-has-been-tested) for exactly what was
+> checked and what was not, and [CHANGELOG.md](CHANGELOG.md) for what changed since 0.1.0. The Tailscale steps below were written from its public documentation. For claude.ai,
 > screen names differ between apps and languages; see [Add it to claude.ai](#add-it-to-claudeai-as-a-custom-connector).
 
 ## What it can do (five tools)
@@ -287,18 +287,46 @@ python server.py --new-key
 
 ## Tests
 
+Run these with the Python of the virtual environment (`.\.venv\Scripts\python.exe` or `./.venv/bin/python`);
+the tests need the installed packages.
+
 ```sh
+python -m unittest -v                 # every test below (about a minute)
 python -m unittest test_server -v     # unit tests, never run orca
-python check_live.py                  # starts the real server on port 8792 with a temporary key and calls the read tools
+python -m unittest test_e2e -v        # end to end: the real server process, HTTP, the key and an MCP client, with a fake orca
+python check_live.py                  # against your real Orca: starts the server on port 8792 with a temporary key, calls the read tools
 python check_live.py --send           # also sends one real test question (run it in an Orca terminal tab)
 ```
 
-`check_live.py --seed <msg_id>@<term_handle>` puts an earlier question into the sent list first, so
-`read_replies` and `wait_reply` can be checked without sending anything new.
+- The end-to-end tests start `server.py` on a free port of this computer (never 8791) with a temporary
+  key, config file and state folder. orca is replaced by `fake_orca.py`, so they need no Orca and send nothing.
+- `check_live.py` prints one `PASS` / `FAIL` / `SKIP` line per check and ends with exit code 0 when all passed
+  (1 = a check failed, 2 = it could not start). It prints counts, item numbers and status words, never item text.
+  It reads your config the same way the server does (`--config <path>` or `ORCA_DUET_CONFIG`); `--port <n>`
+  chooses another test port.
+- `check_live.py --seed <msg_id>@<term_handle>` puts an earlier question into the sent list first, so
+  `read_replies` and `wait_reply` can be checked without sending anything new.
+- `.github/workflows/tests.yml` runs the unit and end-to-end tests on Windows, macOS and Linux with Python 3.11
+  to 3.14, and checks every pinned package for known vulnerabilities with `pip-audit`.
+
+### Updating the pinned packages
+
+`requirements.txt` pins the two packages the server imports; `constraints.txt` pins every package those bring
+in. Change the two files together: install the new versions into a fresh virtual environment, run every test,
+then write the versions that passed (`python -m pip freeze`) into `constraints.txt`. Keep the `pywin32` line,
+which only Windows installs. A Dependabot pull request may change only one of the two files; finish it by hand
+this way.
+
+To report a weak point, see [SECURITY.md](SECURITY.md).
 
 ## What has been tested
 
-Checked (Windows 11, Python 3.12, Orca 1.4.291, mcp 1.30.0, uvicorn 0.55.0, version 0.1.0):
+Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
+
+- Unit tests (`test_server.py`) and end-to-end tests with a fake orca (`test_e2e.py`).
+- `pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-09.
+
+Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, Orca 1.4.291, mcp 1.30.0, uvicorn 0.55.0):
 
 - Unit tests (`test_server.py`), also with `ORCA_DUET_*` variables set to unusual values.
 - Each safeguard broken on purpose makes the unit tests fail (lockout, counting rules, send cap, config loading, command gate).
@@ -317,7 +345,11 @@ Checked (Windows 11, Python 3.12, Orca 1.4.291, mcp 1.30.0, uvicorn 0.55.0, vers
 
 Not checked yet:
 
-- macOS and Linux (including the `pbcopy` and `./.venv/bin/python` lines above).
+- macOS and Linux (including the `pbcopy` and `./.venv/bin/python` lines above). The workflow in
+  `.github/workflows/tests.yml` is written to run the tests there, but it has not run yet; even when it passes,
+  it shows only that the Python side works, not the connection to a real Orca.
+- Python 3.11, 3.13 and 3.14 (the same workflow covers them).
+- The real path (claude.ai → Funnel → Orca) with version 0.1.1.
 - Tailscale versions other than 1.106.4.
 - `read_replies` through claude.ai (it was not called during the test above).
 - Cloning from GitHub (the repository was not public when this was written).

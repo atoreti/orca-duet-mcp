@@ -1,0 +1,422 @@
+"""End-to-end tests: the real server process, real HTTP, a real MCP client, and a fake orca.
+
+Each test class starts `server.py` as its own process on a free port of this computer (never 8791, the
+default port, so a server you are really running is left alone). The key, the logs and the config file
+live in a temporary folder. orca is replaced by fake_orca.py, so nothing reaches a real Orca.
+
+Run: python -m unittest test_e2e -v        (or `python -m unittest -v` for every test)
+"""
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import fake_orca
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_PORT = 8791
+HANDLE = "term_11111111-2222-3333-4444-555555555555"
+LEAD, HELPER, GHOST = "Lead", "Helper", "Ghost"     # Ghost is configured but the fake Orca has no such bot
+PREFIX = "Request from Duet (claude.ai):"
+TOOLS = ["ask_orchestrator", "list_needs_you", "read_replies", "show_item", "wait_reply"]
+SECRET_PATH = "/fake-secret-folder/inner/orca"
+
+INIT = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+    "protocolVersion": "2025-06-18", "capabilities": {},
+    "clientInfo": {"name": "e2e", "version": "0"}}}).encode()
+
+
+def item(number, bot, status, title, **kw):
+    base = {"number": number, "owner": {"botId": f"bot_{bot.lower()}", "name": bot}, "title": title,
+            "status": status, "doneMeans": "the owner has decided", "question": None, "wait": None,
+            "description": f"description of item {number}", "lastActivityAt": 1700000000000 + number}
+    base.update(kw)
+    return base
+
+
+def event(eid, text, kind="commented", actor="bot"):
+    return {"id": eid, "kind": kind, "actor": {"kind": actor}, "data": {"text": text}, "at": 1700000000000}
+
+
+def base_scenario():
+    return {
+        "bots": {
+            LEAD: [
+                item(1, LEAD, "needs-you", "Choose the release date",
+                     question={"text": "Friday or Monday?", "decisions": ["Friday", "Monday"]}),
+                item(2, LEAD, "waiting", "Waiting for the test run"),
+                item(3, LEAD, "done", "Finished long ago"),
+                item(4, LEAD, "in-progress", "Being worked on"),
+            ],
+            HELPER: [],
+        },
+        "events": {"1": [event("e1", "first note"), event("e2", "second note", actor="owner")]},
+    }
+
+
+def free_port() -> int:
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port != DEFAULT_PORT:
+            return port
+
+
+def clean_env() -> dict:
+    """The environment of the person (or agent) running the tests must not leak into the server:
+    no Orca identity, no ORCA_DUET_* settings."""
+    return {k: v for k, v in os.environ.items()
+            if not k.upper().startswith(("ORCA_", "CLAUDE_CODE_"))}
+
+
+def is_listening(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+def http_status(url, headers=None):
+    req = urllib.request.Request(url, data=INIT, method="POST", headers={
+        "content-type": "application/json", "accept": "application/json, text/event-stream", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except (urllib.error.URLError, OSError):
+        return None  # not listening (yet)
+
+
+class LiveServer:
+    """One server.py process with its own temporary state, config file and fake Orca."""
+
+    def __init__(self, *, in_orca_terminal: bool = True, config: str = "", env: dict | None = None):
+        self.tmp = Path(tempfile.mkdtemp(prefix="orca-duet-e2e-"))
+        self.state = self.tmp / "state"
+        self.fake = self.tmp / "fake-orca"
+        self.fake.mkdir()
+        fake_orca.install(self.fake)
+        self.port = free_port()
+        self.url = f"http://127.0.0.1:{self.port}/mcp"
+        self.config = self.tmp / "config.toml"
+        self.config.write_text(
+            f'orchestrator = "{LEAD}"\nbots = ["{LEAD}", "{HELPER}", "{GHOST}"]\nauth_fail_limit = 1000\n' + config,
+            encoding="utf-8", newline="\n")
+        self.env = clean_env() | {
+            "ORCA_DUET_CONFIG": str(self.config), "ORCA_DUET_STATE_DIR": str(self.state),
+            "ORCA_DUET_PORT": str(self.port), "ORCA_DUET_ORCA_EXE": sys.executable,
+            "FAKE_ORCA_DIR": str(self.fake), "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        if in_orca_terminal:
+            self.env["ORCA_TERMINAL_HANDLE"] = HANDLE
+        self.env.update(env or {})
+        self.set_scenario(base_scenario())
+        self.proc = None
+        self.key = ""
+
+    # -- the fake Orca
+    def set_scenario(self, scenario: dict) -> None:
+        (self.fake / "scenario.json").write_text(json.dumps(scenario), encoding="utf-8", newline="\n")
+
+    def journal(self) -> list:
+        p = self.fake / "journal.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()]
+
+    def outbox(self) -> dict:
+        p = self.fake / "outbox.json"
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {"sent": [], "replies": []}
+
+    # -- the server process
+    def start(self):
+        self.out = (self.tmp / "server-output.txt").open("w+", encoding="utf-8")
+        # cwd = the folder with the `bot` and `orchestration` launchers (see fake_orca.py)
+        self.proc = subprocess.Popen([sys.executable, str(HERE / "server.py")], env=self.env, cwd=self.fake,
+                                     stdout=self.out, stderr=subprocess.STDOUT)
+        key_file = self.state / "key"
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError("server exited early:\n" + self.output())
+            if key_file.exists() and is_listening(self.port) and http_status(self.url) == 401:
+                self.key = key_file.read_text(encoding="utf-8").strip()
+                return self
+            time.sleep(0.2)
+        self.stop()
+        raise RuntimeError("server did not start listening:\n" + self.output())
+
+    def output(self) -> str:
+        self.out.flush()
+        return (self.tmp / "server-output.txt").read_text(encoding="utf-8", errors="replace")
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=15)
+        if getattr(self, "out", None):
+            self.out.close()
+
+    def log_text(self) -> str:
+        return "".join(p.read_text(encoding="utf-8") for p in self.state.glob("*.log"))
+
+    # -- an MCP client
+    def mcp(self, fn):
+        """Open a real MCP session over HTTP with the key and run `await fn(session)`."""
+        import httpx
+        from mcp import ClientSession
+        from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+
+        async def go():
+            async with create_mcp_http_client(headers={"Authorization": f"Bearer {self.key}"},
+                                              timeout=httpx.Timeout(30, read=120)) as http:
+                async with streamable_http_client(self.url, http_client=http) as (r, w, _):
+                    async with ClientSession(r, w) as s:
+                        await s.initialize()
+                        return await fn(s)
+        return asyncio.run(go())
+
+    def call(self, tool: str, **args) -> str:
+        async def one(s):
+            res = await s.call_tool(tool, args)
+            assert len(res.content) == 1, res.content
+            return res.content[0].text
+        return self.mcp(one)
+
+
+class _Live(unittest.TestCase):
+    in_orca_terminal = True
+    config = ""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = LiveServer(in_orca_terminal=cls.in_orca_terminal, config=cls.config).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+
+    def setUp(self):
+        self.srv.set_scenario(base_scenario())
+        self._seen = len(self.srv.journal())
+
+    def calls(self) -> list:
+        """What the fake orca was asked since this test began (argument lists)."""
+        return [j["argv"] for j in self.srv.journal()[self._seen:]]
+
+
+LIST = ["bot", "item", "list", "--bot", None, "--status", "needs-you,waiting", "--json"]
+
+
+def list_args(bot):
+    return [bot if a is None else a for a in LIST]
+
+
+class DoorTest(_Live):
+    """HTTP and the key."""
+
+    def test_statuses(self):
+        u, k = self.srv.url, self.srv.key
+        self.assertEqual(http_status(u), 401)
+        self.assertEqual(http_status(u, {"Authorization": "Bearer " + "x" * 64}), 401)
+        self.assertEqual(http_status(u, {"Authorization": "Basic " + k}), 401)
+        self.assertEqual(http_status(u + "?key=" + k), 401)
+        self.assertEqual(http_status(u + "?token=" + k, {"Authorization": "Bearer " + k}), 401)
+        self.assertEqual(http_status(u, {"Authorization": "Bearer " + k}), 200)
+        self.assertEqual(self.calls(), [])                      # the door alone never runs orca
+
+    def test_key_is_not_written_to_logs_or_output(self):
+        http_status(self.srv.url, {"Authorization": "Bearer " + "y" * 64})
+        self.srv.call("list_needs_you")
+        self.assertGreater(len(self.srv.key), 40)
+        for text in (self.srv.log_text(), self.srv.output()):
+            self.assertNotIn(self.srv.key, text)
+            self.assertNotIn("y" * 64, text)
+
+
+class ToolsTest(_Live):
+    """Tool registration and the read tools, through MCP."""
+
+    def test_five_tools_are_registered(self):
+        async def listing(s):
+            return (await s.list_tools()).tools
+        tools = {t.name: t for t in self.srv.mcp(listing)}
+        self.assertEqual(sorted(tools), TOOLS)
+        for t in tools.values():
+            self.assertTrue(t.description.strip())
+        self.assertEqual(sorted(tools["show_item"].inputSchema["required"]), ["bot", "number"])
+        self.assertEqual(sorted(tools["ask_orchestrator"].inputSchema["required"]), ["body", "subject"])
+        self.assertEqual(tools["wait_reply"].inputSchema["required"], ["question_id"])
+        self.assertEqual(tools["list_needs_you"].inputSchema.get("required", []), [])
+        self.assertIn(LEAD, tools["ask_orchestrator"].description)
+        self.assertEqual(self.calls(), [])                      # listing tools never runs orca
+
+    def test_list_needs_you(self):
+        out = json.loads(self.srv.call("list_needs_you"))
+        self.assertEqual(sorted(out), sorted([LEAD, HELPER, GHOST]))
+        self.assertEqual([(i["number"], i["status"], i["bot"]) for i in out[LEAD]],
+                         [(1, "needs-you", LEAD), (2, "waiting", LEAD)])
+        self.assertEqual(out[LEAD][0]["title"], "Choose the release date")
+        self.assertEqual(out[LEAD][0]["question"], {"text": "Friday or Monday?", "decisions": ["Friday", "Monday"]})
+        self.assertEqual(out[HELPER], [])                       # a bot with nothing open is an empty list
+        self.assertIn("error", out[GHOST])                      # one failing bot does not hide the others
+        self.assertIn("invalid_argument", out[GHOST]["error"])
+        self.assertEqual(self.calls(), [list_args(LEAD), list_args(HELPER), list_args(GHOST)])
+
+    def test_show_item(self):
+        out = json.loads(self.srv.call("show_item", bot=LEAD, number=1))
+        self.assertEqual(out["item"]["number"], 1)
+        self.assertEqual(out["item"]["description"], "description of item 1")
+        self.assertEqual([(e["id"], e["actor"], e["text"]) for e in out["recentEvents"]],
+                         [("e1", "bot", "first note"), ("e2", "owner", "second note")])
+        self.assertEqual(self.calls(), [["bot", "item", "show", "1", "--json"]])
+
+    def test_show_item_refusals(self):
+        self.assertTrue(self.srv.call("show_item", bot=HELPER, number=1).startswith("Refused:"))
+        self.assertTrue(self.srv.call("show_item", bot="Someone else", number=1).startswith("Refused:"))
+        self.assertEqual(self.calls(), [["bot", "item", "show", "1", "--json"]])   # the unknown bot never ran orca
+
+    def test_orca_error_text_stays_on_this_computer(self):
+        sc = base_scenario()
+        sc["raw_output"] = json.dumps({"ok": False, "error": {"code": "boom", "message": "cannot open " + SECRET_PATH}})
+        sc["raw_exit"] = 1
+        self.srv.set_scenario(sc)
+        for out in (self.srv.call("show_item", bot=LEAD, number=1), self.srv.call("list_needs_you")):
+            self.assertIn("error id", out)
+            self.assertIn("boom", out)
+            self.assertNotIn("fake-secret-folder", out)
+        self.assertIn("fake-secret-folder", (self.srv.state / "errors.log").read_text(encoding="utf-8"))
+
+    def test_unreadable_orca_output(self):
+        sc = base_scenario()
+        sc["raw_output"] = "Traceback (most recent call last): " + SECRET_PATH
+        self.srv.set_scenario(sc)
+        out = self.srv.call("show_item", bot=LEAD, number=1)
+        self.assertTrue(out.startswith("Failed:"))
+        self.assertNotIn("fake-secret-folder", out)
+
+
+class SendTest(_Live):
+    """Sending a question and getting the reply back, through MCP."""
+
+    def test_ask_wait_and_read(self):
+        sc = base_scenario()
+        sc["send"] = {"reply": "Friday is fine."}
+        sc["inbox"] = {"messages": [
+            {"id": "msg_unrelated01", "to_handle": HANDLE, "thread_id": "msg_somethingelse", "subject": "other",
+             "body": "an unrelated letter", "payload": None, "created_at": "2026-01-01T00:00:00Z"}]}
+        self.srv.set_scenario(sc)
+
+        asked = json.loads(self.srv.call("ask_orchestrator", subject="About item 1", body="Please pick Friday."))
+        self.assertIs(asked["sent"], True)
+        self.assertEqual(asked["to"], f"bot:{LEAD}")
+        qid = asked["questionId"]
+        self.assertTrue(qid.startswith("msg_"))
+        self.assertIn("wait_reply", asked["nextSteps"])
+
+        send = ["orchestration", "send", "--to", f"bot:{LEAD}", "--type", "question",
+                "--subject", "About item 1", "--body", f"{PREFIX}\nPlease pick Friday.", "--json"]
+        self.assertEqual(self.calls(), [send])
+        last = self.srv.journal()[-1]
+        self.assertEqual(last["handle"], HANDLE)                # sent in the name of the terminal ...
+        self.assertEqual(last["agent_identity"], [])            # ... never in the name of an agent session
+
+        waited = json.loads(self.srv.call("wait_reply", question_id=qid))
+        self.assertEqual(waited["status"], "replied")
+        self.assertEqual([r["body"] for r in waited["replies"]], ["Friday is fine."])
+        self.assertEqual(waited["replies"][0]["from"], LEAD)
+
+        read = self.srv.call("read_replies")
+        self.assertIn("Friday is fine.", read)
+        self.assertNotIn("an unrelated letter", read)           # only letters linked to our questions
+        inbox = ["orchestration", "inbox", "--terminal", HANDLE, "--limit", "100", "--full", "--json"]
+        self.assertEqual(self.calls(), [send, inbox, inbox])
+
+        # the sent list and the logs hold ids only, never the text
+        stored = (self.srv.state / "sent.jsonl").read_text(encoding="utf-8") + self.srv.log_text()
+        self.assertIn(qid, stored)
+        for text in ("About item 1", "Please pick Friday.", "Friday is fine."):
+            self.assertNotIn(text, stored)
+
+    def test_bad_input_is_refused_before_orca(self):
+        for subject, body in (("--type handoff", "x"), ("s" * 101, "x"), ("ok", "b" * 2001), ("  ", "x")):
+            self.assertTrue(self.srv.call("ask_orchestrator", subject=subject, body=body).startswith("Refused:"))
+        self.assertTrue(self.srv.call("wait_reply", question_id="msg_neversent01").startswith("Refused:"))
+        self.assertEqual(self.calls(), [])
+
+
+class SendLimitTest(_Live):
+    config = "send_limit_per_hour = 2\n"
+
+    def test_limit_stops_the_third_send(self):
+        results = [self.srv.call("ask_orchestrator", subject="s", body=f"b{n}") for n in range(3)]
+        self.assertTrue(all(json.loads(r)["sent"] for r in results[:2]))
+        self.assertTrue(results[2].startswith("Refused:"))
+        self.assertIn("send limit", results[2])
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(len(self.srv.outbox()["sent"]), 2)
+
+
+class CheckLiveTest(unittest.TestCase):
+    """check_live.py reports pass or fail with its exit code, and never prints item text."""
+
+    def _run(self, scenario, *extra):
+        ls = LiveServer()                       # used for its folders, config and fake Orca; check_live starts the server
+        ls.set_scenario(scenario)
+        env = {k: v for k, v in ls.env.items() if k not in ("ORCA_DUET_PORT", "ORCA_DUET_STATE_DIR")}
+        p = subprocess.run([sys.executable, str(HERE / "check_live.py"), "--config", str(ls.config),
+                            "--port", str(ls.port), *extra], env=env, cwd=ls.fake,
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=180)
+        return p, ls
+
+    def test_passes_and_prints_no_item_text(self):
+        sc = base_scenario()
+        sc["bots"][GHOST] = []
+        p, ls = self._run(sc)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("RESULT: PASS", p.stdout)
+        for text in ("Choose the release date", "Friday or Monday?", "first note", "description of item"):
+            self.assertNotIn(text, p.stdout + p.stderr)
+        self.assertFalse(ls.outbox()["sent"])                   # nothing is sent without --send
+
+    def test_no_open_items_still_passes(self):
+        p, _ = self._run({"bots": {LEAD: [], HELPER: [], GHOST: []}})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_fails_when_a_bot_cannot_be_read(self):
+        p, _ = self._run(base_scenario())       # the fake Orca has no bot named Ghost
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("FAIL", p.stdout)
+        self.assertIn("RESULT: FAIL", p.stdout)
+
+    def test_fails_when_orca_is_broken(self):
+        p, _ = self._run({"raw_output": "not json"})
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+
+    def test_send(self):
+        sc = base_scenario()
+        sc["bots"][GHOST] = []
+        sc["send"] = {"reply": "It arrived."}
+        p, ls = self._run(sc, "--send")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(ls.outbox()["sent"]), 1)
+        self.assertNotIn("It arrived.", p.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -39,9 +39,12 @@ Also look for internal notes readers cannot follow (task ids, decision numbers, 
 ## 4. Tests and a clean install
 
 ```sh
-python -m unittest test_server -v
-python check_live.py          # optional, needs Orca running
+python -m unittest -v         # unit tests and end-to-end tests (fake orca)
+python check_live.py          # optional, needs Orca running; exit code 0 = all checks passed
 ```
+
+After pushing, look at the result of `.github/workflows/tests.yml` (three operating systems, every supported
+Python version, `pip-audit`).
 
 Install the committed state the way a stranger would: clone into an empty folder with no Git or GitHub login
 (for example `GIT_CONFIG_GLOBAL` pointing to an empty file, `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`,
@@ -53,7 +56,14 @@ After publishing, repeat this against the GitHub URL and check that the page ope
 Every "tested" statement in the README must match something that was actually run.
 Steps nobody has run are listed under "Not checked yet".
 
-## 6. License
+## 6. Changelog and security contact
+
+- `CHANGELOG.md` has an entry for the version being published, with its date, and every change in behaviour
+  is listed under "Changed".
+- `SECURITY.md` names a private way to report a vulnerability that really works (open it while logged out).
+  The line "not set up yet" must be gone.
+
+## 7. License
 
 `LICENSE` is MIT. Copyright holder: atoreti.
 

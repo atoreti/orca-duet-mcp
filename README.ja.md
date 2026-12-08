@@ -6,7 +6,7 @@ claude.ai の Claude(Duet や、カスタムコネクタを足した会話)か�
 
 claude.ai には**カスタムコネクタ**として足します。claude.ai は Anthropic のクラウドから呼んでくるので、PC にインターネットから届く道が要ります。この説明では Tailscale Funnel を使います。
 
-> 状態: 版 0.1.0(出たばかりの版)。何を確かめ、何を確かめていないかは「確かめた範囲」の節にあります。
+> 状態: 版 0.1.1(出たばかりの版)。何を確かめ、何を確かめていないかは「確かめた範囲」の節に、0.1.0 から変わった所は [CHANGELOG.md](CHANGELOG.md)(英語)にあります。
 > Tailscale の手順は公式の説明から書きました。claude.ai の画面の名前は、アプリと画面の言語で違います(「claude.ai にコネクタを足す」の節)。
 
 ## できること(道具は5つ)
@@ -178,15 +178,30 @@ claude.ai の表示は理由を言いません。鍵が違った時の表示は�
 
 ## 試験
 
+仮想環境の Python(`.\.venv\Scripts\python.exe` か `./.venv/bin/python`)で打ちます。試験は入れた部品を使います。
+
 ```sh
+python -m unittest -v                 # 下の試験を全部(約1分)
 python -m unittest test_server -v     # 単体の試験。orca は呼ばない
-python check_live.py                  # 試し用の番号 8792 と一時的な鍵で本物のサーバーを立て、読む道具を呼ぶ
+python -m unittest test_e2e -v        # 通しの試験。本物のサーバー・HTTP・鍵・MCP の客を、偽の orca で通す
+python check_live.py                  # 自分の本物の Orca で試す。試し用の番号 8792 と一時的な鍵でサーバーを立て、読む道具を呼ぶ
 python check_live.py --send           # 本当に1件送る(Orca の端末のタブで打つ)
 ```
 
+- 通しの試験は、この PC の空いている番号(8791 は使いません)で `server.py` を起動し、鍵・設定ファイル・置き場は一時のフォルダに作ります。orca の代わりに `fake_orca.py` が答えるので、Orca は要らず、何も送りません。
+- `check_live.py` は、確かめごとに `PASS`・`FAIL`・`SKIP` を1行ずつ出し、全部通れば終了コード 0 で終わります(1 は失敗あり、2 は始められなかった)。出すのは件数・項目の番号・状態の語だけで、項目の文は出しません。設定はサーバーと同じ読み方(`--config <パス>` か `ORCA_DUET_CONFIG`)で、`--port <番号>` で試しの番号を変えられます。
+- `check_live.py --seed <msg_id>@<term_handle>` は、前に送った問いを控えに入れてから始めます。新しく送らずに `read_replies` と `wait_reply` を確かめられます。
+- `.github/workflows/tests.yml` は、単体と通しの試験を Windows・macOS・Linux と Python 3.11〜3.14 で回し、固定した部品に既知の弱点が無いかを `pip-audit` で点検します。
+- 固定した部品の版の上げ方は、英語版の「Updating the pinned packages」にあります。弱点を見つけた時の知らせ方は [SECURITY.md](SECURITY.md)(英語)にあります。
+
 ## 確かめた範囲
 
-確かめた(Windows 11・Python 3.12・Orca 1.4.291・mcp 1.30.0・uvicorn 0.55.0・版 0.1.0):
+版 0.1.1 で確かめた(Windows 11・Python 3.12・mcp 1.30.0・uvicorn 0.55.0):
+
+- 単体の試験(`test_server.py`)と、偽の orca を使う通しの試験(`test_e2e.py`)。
+- `constraints.txt` への `pip-audit`: 2026-12-09 の時点で既知の弱点なし。
+
+版 0.1.0 で確かめ、0.1.1 ではやり直していない(Windows 11・Python 3.12・Orca 1.4.291・mcp 1.30.0・uvicorn 0.55.0):
 
 - 単体の試験(`test_server.py`)。`ORCA_DUET_*` の環境変数に変わった値を置いた形でも。
 - 関門(締め出し・数え方・送る回数の上限・設定の読み込み・命令の関門)を1つずつわざと壊すと、試験が落ちる。
@@ -198,7 +213,9 @@ python check_live.py --send           # 本当に1件送る(Orca の端末のタ
 
 まだ確かめていない:
 
-- macOS と Linux(上の `pbcopy` と `./.venv/bin/python` の行も)。
+- macOS と Linux(上の `pbcopy` と `./.venv/bin/python` の行も)。`.github/workflows/tests.yml` はそこで試験を回すように書いてありますが、まだ1回も動かしていません。通っても分かるのは Python の部分だけで、本物の Orca とのつなぎは分かりません。
+- Python 3.11・3.13・3.14(同じ定義が回す範囲)。
+- 版 0.1.1 での本番の道(claude.ai → Funnel → Orca)。
 - 1.106.4 以外の Tailscale の版。
 - claude.ai からの `read_replies`(上の試しでは呼ばれなかった)。
 - GitHub からの取得(これを書いた時、リポジトリはまだ公開していない)。

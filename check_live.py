@@ -1,17 +1,22 @@
 """Start the real server on a test port and talk to it as an HTTP and MCP client (on this computer only).
 
+A developer's check. It prints one PASS / FAIL / SKIP line per check and ends with exit code 0 when every
+check passed, 1 when any failed, 2 when the check could not be set up.
+
 - Uses a temporary folder for the key and log (your real state folder is not touched). The key is never printed.
+- Item titles, questions, events and replies are never printed: only counts, numbers and status words.
 - Uses your bot names from your config (--config, ORCA_DUET_CONFIG or ~/.config/orca-duet-mcp/config.toml).
 - By default it only calls the read tools. With --send it really sends one question to the orchestrator
   (run it in an Orca terminal tab for that). With --seed MSG_ID@TERM_HANDLE it puts an earlier question
   into the sent list first, so read_replies / wait_reply can be checked without sending anything new.
 
-Run: python check_live.py [--config PATH] [--send] [--seed MSG_ID@TERM_HANDLE]
+Run: python check_live.py [--config PATH] [--port N] [--send] [--seed MSG_ID@TERM_HANDLE]
 """
 import argparse
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,11 +29,33 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import server  # noqa: E402
 
-PORT = 8792
-URL = f"http://127.0.0.1:{PORT}/mcp"
+DEFAULT_PORT = 8792
+TOOLS = ["ask_orchestrator", "list_needs_you", "read_replies", "show_item", "wait_reply"]
 INIT = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
     "protocolVersion": "2025-06-18", "capabilities": {},
     "clientInfo": {"name": "check", "version": "0"}}}).encode()
+
+
+class Report:
+    def __init__(self):
+        self.failed = 0
+        self.total = 0
+
+    def add(self, name: str, ok, detail: str = "") -> None:
+        """ok: True = PASS, False = FAIL, None = SKIP (not counted)."""
+        word = "SKIP" if ok is None else ("PASS" if ok else "FAIL")
+        if ok is not None:
+            self.total += 1
+            self.failed += 0 if ok else 1
+        print(f"[{word}] {name}" + (f": {detail}" if detail else ""), flush=True)
+
+
+def is_listening(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+            return True
+    except OSError:
+        return False
 
 
 def http_status(url, headers):
@@ -39,103 +66,189 @@ def http_status(url, headers):
             return r.status
     except urllib.error.HTTPError as e:
         return e.code
-    except urllib.error.URLError:
-        return None  # not listening yet
+    except (urllib.error.URLError, OSError):
+        return None  # not listening (yet)
 
 
-async def mcp_calls(key, cfg, send, seed_ids=()):
+def _json(text):
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+
+def _kind(text: str) -> str:
+    """What a non-JSON tool result is, without printing it."""
+    for word in ("Refused", "Failed"):
+        if isinstance(text, str) and text.startswith(word + ":"):
+            return word.lower()
+    return "text that is not JSON" + (" (cut because it is too long)" if "too long, cut here" in str(text) else "")
+
+
+async def mcp_checks(url, key, cfg, send, seed_ids, rep: Report) -> None:
+    import httpx
     from mcp import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
-    out = {}
-    async with streamablehttp_client(URL, headers={"Authorization": f"Bearer {key}"}) as (r, w, _):
-        async with ClientSession(r, w) as s:
-            await s.initialize()
-            out["tools"] = sorted(t.name for t in (await s.list_tools()).tools)
-            res = await s.call_tool("list_needs_you", {})
-            out["list_needs_you"] = res.content[0].text
-            res = await s.call_tool("show_item", {"bot": cfg.orchestrator, "number": 1})
-            out["show_item"] = res.content[0].text
-            res = await s.call_tool("show_item", {"bot": "not-a-configured-bot", "number": 1})
-            out["show_item_unknown_bot"] = res.content[0].text
-            res = await s.call_tool("ask_orchestrator", {"subject": "--type handoff", "body": "x"})
-            out["ask_refused"] = res.content[0].text
-            res = await s.call_tool("read_replies", {})
-            out["read_replies"] = res.content[0].text
-            for q in seed_ids:
-                t0 = time.monotonic()
-                res = await s.call_tool("wait_reply", {"question_id": q})
-                out.setdefault("wait_reply", []).append((q, round(time.monotonic() - t0, 1), res.content[0].text))
-            if send:
-                res = await s.call_tool("ask_orchestrator", {
-                    "subject": "orca-duet MCP test",
-                    "body": "This is a test. Please do nothing except reply that it arrived."})
-                out["ask_orchestrator"] = res.content[0].text
-    return out
+    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+
+    async with create_mcp_http_client(headers={"Authorization": f"Bearer {key}"},
+                                      timeout=httpx.Timeout(30, read=120)) as http:
+        async with streamable_http_client(url, http_client=http) as (r, w, _):
+            async with ClientSession(r, w) as s:
+                await s.initialize()
+                await _tool_checks(s, cfg, send, seed_ids, rep)
 
 
-def main():
-    sys.stdout.reconfigure(encoding="utf-8")
-    ap = argparse.ArgumentParser()
+async def _tool_checks(s, cfg, send, seed_ids, rep: Report) -> None:
+    async def call(tool, args):
+        return (await s.call_tool(tool, args)).content[0].text
+
+    tools = sorted(t.name for t in (await s.list_tools()).tools)
+    rep.add("tools registered", tools == TOOLS, ", ".join(tools))
+
+    listed = _json(await call("list_needs_you", {}))
+    first = None
+    if not isinstance(listed, dict):
+        rep.add("list_needs_you", False, "the result is not a JSON object")
+    else:
+        for n, bot in enumerate(cfg.bot_list, 1):
+            items = listed.get(bot)
+            label = f"list_needs_you, bot {n} of {len(cfg.bot_list)}"
+            if isinstance(items, list):
+                words = sorted({str(i.get("status")) for i in items if isinstance(i, dict)})
+                rep.add(label, True, f"{len(items)} open item(s)" + (f" ({', '.join(words)})" if words else ""))
+                if first is None and items and isinstance(items[0], dict):
+                    first = (bot, items[0].get("number"))
+            else:
+                err = items.get("error") if isinstance(items, dict) else None
+                rep.add(label, False, str(err) if err else "no list came back for this bot")
+
+    if first is None:
+        rep.add("show_item", None, "no open item to show")
+    else:
+        text = await call("show_item", {"bot": first[0], "number": first[1]})
+        shown = _json(text)
+        ok = (isinstance(shown, dict) and isinstance(shown.get("item"), dict)
+              and shown["item"].get("number") == first[1] and isinstance(shown.get("recentEvents"), list))
+        rep.add("show_item", ok, (f"item {first[1]}, status {shown['item'].get('status')}, "
+                                  f"{len(shown['recentEvents'])} recent event(s)") if ok else _kind(text))
+
+    text = await call("show_item", {"bot": "not-a-configured-bot", "number": 1})
+    rep.add("show_item refuses a bot that is not configured", _kind(text) == "refused")
+    text = await call("ask_orchestrator", {"subject": "--type handoff", "body": "x"})
+    rep.add("ask_orchestrator refuses a bad subject", _kind(text) == "refused")
+
+    text = await call("read_replies", {})
+    read = _json(text)
+    ok = isinstance(read, dict) and isinstance(read.get("questions"), list)
+    rep.add("read_replies", ok, (f"{len(read['questions'])} earlier question(s)"
+                                 + (", with inbox errors" if read.get("errors") else "")) if ok else _kind(text))
+
+    for q in seed_ids:
+        t0 = time.monotonic()
+        text = await call("wait_reply", {"question_id": q})
+        waited = _json(text)
+        ok = isinstance(waited, dict) and isinstance(waited.get("status"), str)
+        rep.add("wait_reply for a seeded question", ok,
+                f"status \"{waited['status']}\" after {time.monotonic() - t0:.1f} s" if ok else _kind(text))
+
+    if send:
+        text = await call("ask_orchestrator", {
+            "subject": "orca-duet MCP test",
+            "body": "This is a test. Please do nothing except reply that it arrived."})
+        asked = _json(text)
+        ok = isinstance(asked, dict) and asked.get("sent") is True and bool(asked.get("questionId"))
+        rep.add("ask_orchestrator sends one test question", ok,
+                f"question id {asked['questionId']}" if ok else
+                (f"sent={asked.get('sent')!r}, question id present: {bool(asked.get('questionId'))}"
+                 if isinstance(asked, dict) else _kind(text)))
+
+
+def main() -> int:
+    for s in (sys.stdout, sys.stderr):
+        if hasattr(s, "reconfigure"):
+            s.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser(description="Developer check against a real Orca. Exit code 0 = all passed.")
     ap.add_argument("--config")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT,
+                    help=f"test port on this computer (default {DEFAULT_PORT}); must be free")
     ap.add_argument("--send", action="store_true")
     ap.add_argument("--seed", metavar="MSG_ID@TERM_HANDLE", action="append",
                     help="put an earlier question into the sent list before starting")
     ns = ap.parse_args()
-    cfg = server.load_config(ns.config)
+    try:
+        cfg = server.load_config(ns.config)
+    except server.ConfigError as e:
+        print(f"Config error: {e}", file=sys.stderr)
+        return 2
+    url = f"http://127.0.0.1:{ns.port}/mcp"
+    if is_listening(ns.port):
+        print(f"Port {ns.port} is already in use on this computer. Choose another one with --port.", file=sys.stderr)
+        return 2
     state = tempfile.mkdtemp(prefix="orca-duet-live-")
-    env = dict(os.environ, ORCA_DUET_STATE_DIR=state, ORCA_DUET_PORT=str(PORT), PYTHONIOENCODING="utf-8")
+    env = dict(os.environ, ORCA_DUET_STATE_DIR=state, ORCA_DUET_PORT=str(ns.port), ORCA_DUET_HOST="127.0.0.1",
+               PYTHONIOENCODING="utf-8")
     if ns.config:
         env["ORCA_DUET_CONFIG"] = ns.config
     if not ns.send:
         # Read-only run: do not pass any Orca identity (can then run from inside an agent session too).
         env = {k: v for k, v in env.items() if not k.upper().startswith("ORCA_") or k.startswith("ORCA_DUET_")}
     seeds = [x.split("@", 1) for x in (ns.seed or [])]
+    if any(len(x) != 2 for x in seeds):
+        print("--seed needs the form MSG_ID@TERM_HANDLE", file=sys.stderr)
+        return 2
     if seeds:
         (Path(state) / "sent.jsonl").write_text(
             "".join(json.dumps({"id": m, "handle": h, "at": "seed"}) + "\n" for m, h in seeds),
             encoding="utf-8", newline="\n")
-    proc = subprocess.Popen([sys.executable, str(HERE / "server.py")], env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    try:
-        key_file = Path(state) / "key"
-        for _ in range(60):
-            if key_file.exists() and http_status(URL, {}) == 401:
-                break
-            if proc.poll() is not None:
-                print(proc.stdout.read().decode("utf-8", "replace"))
-                raise SystemExit("server exited early")
-            time.sleep(0.5)
-        key = key_file.read_text(encoding="utf-8").strip()
-        checks = {
-            "no key": http_status(URL, {}),
-            "wrong key": http_status(URL, {"Authorization": "Bearer " + "x" * 64}),
-            "key in URL": http_status(URL + "?key=" + key, {}),
-            "right key (initialize)": http_status(URL, {"Authorization": "Bearer " + key}),
-        }
-        for k, v in checks.items():
-            print(f"[HTTP] {k}: {v}")
-        out = asyncio.run(mcp_calls(key, cfg, ns.send, [m for m, _ in seeds]))
-        print("[MCP] tools:", out["tools"])
-        lst = json.loads(out["list_needs_you"])
-        for bot, items in lst.items():
-            if isinstance(items, list):
-                print(f"[MCP] list_needs_you {bot}: {[(i['number'], i['status'], i['title']) for i in items]}")
+    rep = Report()
+    out_path = Path(state) / "server-output.txt"
+    with out_path.open("w", encoding="utf-8") as out:
+        proc = subprocess.Popen([sys.executable, str(HERE / "server.py")], env=env, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            key_file = Path(state) / "key"
+            for _ in range(120):
+                if key_file.exists() and is_listening(ns.port) and http_status(url, {}) == 401:
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.5)
             else:
-                print(f"[MCP] list_needs_you {bot}: {items}")
-        print("[MCP] show_item:", out["show_item"][:300])
-        print("[MCP] show_item, unknown bot:", out["show_item_unknown_bot"])
-        print("[MCP] ask_orchestrator refused:", out["ask_refused"])
-        if ns.send:
-            print("[MCP] ask_orchestrator:", out["ask_orchestrator"])
-        print("[MCP] read_replies:", out["read_replies"])
-        for q, sec, text in out.get("wait_reply", []):
-            print(f"[MCP] wait_reply {q} ({sec} s):", text)
-        print("[log]")
-        print((Path(state) / "calls.log").read_text(encoding="utf-8"))
-    finally:
-        proc.terminate()
-        proc.wait(timeout=10)
+                proc.terminate()
+            if proc.poll() is not None or not key_file.exists():
+                proc.wait(timeout=10)
+                out.flush()
+                print("The server did not start. Its output:", file=sys.stderr)
+                print(out_path.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
+                return 2
+            key = key_file.read_text(encoding="utf-8").strip()
+            for name, headers, target, want in (
+                    ("no key", {}, url, 401),
+                    ("wrong key", {"Authorization": "Bearer " + "x" * 64}, url, 401),
+                    ("key in the URL", {}, url + "?key=" + key, 401),
+                    ("right key", {"Authorization": "Bearer " + key}, url, 200)):
+                got = http_status(target, headers)
+                rep.add(f"HTTP, {name}", got == want, f"{got} (expected {want})")
+            try:
+                asyncio.run(mcp_checks(url, key, cfg, ns.send, [m for m, _ in seeds], rep))
+            except Exception as e:  # noqa: BLE001  (a broken connection must end as FAIL, not as a traceback)
+                rep.add("MCP session", False, f"stopped with {type(e).__name__}")
+            logs = "".join(p.read_text(encoding="utf-8", errors="replace") for p in Path(state).glob("*.log"))
+            out.flush()
+            logs += out_path.read_text(encoding="utf-8", errors="replace")
+            rep.add("the key is not in the logs or the server's output", key not in logs)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+    if rep.failed:
+        print(f"RESULT: FAIL ({rep.failed} of {rep.total} checks failed)")
+        return 1
+    print(f"RESULT: PASS ({rep.total} checks)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

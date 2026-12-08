@@ -33,7 +33,7 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     tomllib = None
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 SUBJECT_MAX = 100
 BODY_MAX = 2000
