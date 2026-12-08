@@ -85,6 +85,24 @@ virtual environment), start the server. Your key, config file and sent list are 
   `wait_reply` passes only with `replied`, `not yet` or `stopped waiting`. The door lock of the checked server
   is set to a high limit, so a strict `auth_fail_limit` of your own no longer makes the check with the right key
   fail.
+- `--new-key` now says that a server that is running keeps the old key until it is stopped and started again,
+  and that the connector has to be deleted and added again. What the command does did not change.
+
+### Documentation
+
+- New section "Stop exposing it" in both READMEs: stopping the server does not close the way in from the
+  internet, because `tailscale funnel --bg` keeps running across restarts of the computer. It gives the command
+  that removes only what this tool added (`tailscale funnel --https=443 off`) and says why
+  `tailscale funnel reset` is not the command to use (it clears every Serve and Funnel entry of the computer).
+  **If you stopped using this server but never turned Funnel off, do it now.**
+- "Replacing the key" is rewritten: the server has to be stopped and started for a new key to count, and the
+  steps differ when the key may have leaked (close the way in first, then replace, then look at `calls.log`)
+  and for a routine replacement (delete the connector first).
+- "Uninstall" now starts with turning Funnel off and lists every file the server writes (`key`, `calls.log`,
+  `errors.log`, `sent.jsonl`, and `config.toml` if you made one) instead of telling you to delete the whole
+  folder. A test compares this list with the code.
+- The Tailscale commands in these sections were taken from Tailscale's documentation and the source of
+  version 1.106.4. They were not run for this version (see "What has been tested").
 
 ## 0.1.0 (2026-12-06)
 

@@ -1259,7 +1259,9 @@ def main(argv=None) -> int:
     ap.add_argument("--version", action="version", version=f"orca-duet-mcp {__version__}")
     ap.add_argument("--config", help=f"path to config.toml (default: {default_config_path()}, "
                                      f"or ${ENV_PREFIX}CONFIG)")
-    ap.add_argument("--new-key", action="store_true", help="make a new key and exit (the old key stops working)")
+    ap.add_argument("--new-key", action="store_true",
+                    help="write a new key file and exit. A server that is running keeps the old key until it "
+                         "is stopped and started again")
     ap.add_argument("--show-config", action="store_true", help="print the settings in use (never the key) and exit")
     ns = ap.parse_args(argv)
     try:
@@ -1275,6 +1277,10 @@ def main(argv=None) -> int:
     if ns.new_key:
         ensure_key(rotate=True)
         print(f"Made a new key: {CFG.key_file} (contents not shown)")
+        # The key is read once, when the server starts. Saying so here, because a new key file alone does
+        # not lock anyone out.
+        print("A server that is running still accepts the OLD key. Stop it and start it again to make the new "
+              "key the only one. Then delete the connector in claude.ai and add it again with the new key.")
         return 0
     if not CFG.orca_path.exists() and not shutil.which(str(CFG.orca_path)):
         print(f"orca CLI not found: {CFG.orca_path} (set orca_exe in config.toml or {ENV_PREFIX}ORCA_EXE)",

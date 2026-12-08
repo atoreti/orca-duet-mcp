@@ -195,7 +195,8 @@ from another terminal, or two of your questions at once, is not returned (a line
 
 ## Stop
 
-Press `Ctrl+C` in the tab (or close the tab). Then also stop Funnel (below) so nothing is exposed.
+Press `Ctrl+C` in the tab (or close the tab). Then also close the way in
+([Stop exposing it](#stop-exposing-it)): stopping the server does not stop Funnel.
 
 `python server.py --version` prints the version you have.
 
@@ -214,7 +215,25 @@ tailscale funnel --bg 8791
 4. `tailscale funnel status` shows a URL like `https://<machine>.<tailnet>.ts.net/`.
    The connector URL is that URL plus `mcp`, for example `https://my-pc.example-tailnet.ts.net/mcp`.
 
-To stop exposing it: `tailscale funnel --https=443 off` (or `tailscale funnel reset` to remove everything).
+### Stop exposing it
+
+```sh
+tailscale funnel --https=443 off
+tailscale funnel status      # must no longer show a line that ends in 127.0.0.1:8791
+```
+
+- **Stopping the server does not close the way in.** `tailscale funnel --bg 8791` keeps running in the
+  background: it survives closing the terminal, restarting Tailscale and restarting the computer (Tailscale's
+  documentation, "Effects of rebooting and restarting"). Until you turn it off, your public address keeps
+  pointing at port 8791 of this computer, and whatever listens there later is reachable from the internet.
+- `off` removes what Tailscale serves on port 443 of this computer. That is the one entry
+  `tailscale funnel --bg 8791` made (it shows as `/ proxy http://127.0.0.1:8791` in `tailscale funnel status`
+  and in `tailscale serve status`; both list the same entry).
+- If you serve other paths on port 443 yourself, Tailscale asks before it removes them all. Answer no and name
+  only this entry: `tailscale funnel --https=443 --set-path=/ off`.
+- **`tailscale funnel reset` is not the way to stop this server.** It clears the whole Serve and Funnel
+  configuration of the computer, also entries you made for other things. Use it only when nothing else on this
+  computer uses Serve or Funnel.
 
 ## Add it to claude.ai as a custom connector
 
@@ -245,14 +264,41 @@ Steps:
 4. Set tool permissions as in the table above. Keep `ask_orchestrator` on **ask every time** so you see each
    question before it reaches Orca. Keep `wait_reply` on always allow, or every wait will ask you.
 
-**To replace the key of a connector you already added** (for example after `--new-key`): **delete the connector and
-add it again** as a new custom connector with the new key (steps 1 to 4 above). Disconnecting it from its "..." menu
-and pressing Connect (連携/連携させる) again does not ask for a key, so it does not connect (checked once in the
-Japanese desktop app).
+### Replacing the key
 
-**After replacing the key, wait 5 minutes** (`auth_lockout_sec`, default 300 seconds) before you delete and re-add the
-connector. A connector that still holds the old key locks the door after a single request (see Security), and
-while the door is locked even the new key is refused, so re-adding it at once looks like a failure.
+Three things to know first:
+
+- **`--new-key` only writes a new key file. A server that is running keeps the key it read when it started**,
+  so the old key keeps working until you stop and start the server.
+- **claude.ai cannot change the key of an existing connector.** Delete the connector and add it again as a new
+  custom connector with the new key (steps 1 to 4 above). Disconnecting it from its "..." menu and pressing
+  Connect (連携/連携させる) again does not ask for a key, so it does not connect (checked once in the Japanese
+  desktop app).
+- Run `--new-key` with the same settings you start the server with: the same `--config <path>` and the same
+  `ORCA_DUET_STATE_DIR`, if you use them. Otherwise it replaces the key in the default place instead of yours.
+
+**If the key may have leaked** (someone else may hold it), close the way in first:
+
+1. Close the way in from the internet: `tailscale funnel --https=443 off`
+   (see [Stop exposing it](#stop-exposing-it)).
+2. Stop the server (`Ctrl+C`).
+3. Make the new key: `python server.py --new-key`
+4. Start the server again, then expose it again: `tailscale funnel --bg 8791`
+5. In claude.ai, delete the connector and add it again with the new key.
+6. Look at `calls.log` in `state_dir` for tool calls you did not make (time and tool name; a call that got in
+   has `"ok": true`), and in Orca for questions to your bot that you did not send.
+
+**A routine replacement** (nothing leaked) can keep Funnel on. Delete the connector first, so nothing knocks
+with the old key in between:
+
+1. In claude.ai, delete the connector.
+2. Stop the server, run `python server.py --new-key`, start the server again.
+3. In claude.ai, add the connector again with the new key.
+
+**If connecting fails right after a replacement**, look at the last lines of `calls.log`. A connector that still
+holds the old key locks the door after a single request (see Security), and while the door is locked even the
+new key is refused (`"note": "locked"`). Wait `auth_lockout_sec` (default 300 seconds, 5 minutes), or stop and
+start the server (the lock is kept in memory only), then delete and re-add the connector.
 
 ### If claude.ai cannot connect
 
@@ -278,7 +324,7 @@ Try it in a chat: "Do I have any Orca items waiting for me?", "Show item 1 of Or
 | Tool results: titles, questions, recent events and descriptions of the items that need you or are waiting, of the bots in `bots`, and replies to questions this server sent (long texts are cut) | Anthropic (claude.ai), when Claude calls a tool | Remove bots from `bots`; stop the server; remove the connector |
 | The questions Claude sends to your orchestrator | Stay on your computer (written by Claude in claude.ai, delivered to Orca locally) | Set `send_limit_per_hour = 0`, or set `ask_orchestrator` to ask every time and decline |
 | HTTPS requests from claude.ai and the server's answers | Pass through Tailscale's Funnel relay to your computer | `tailscale funnel --https=443 off` |
-| The key | Stored in your claude.ai connector settings | Replace it with `--new-key`; remove the connector |
+| The key | Stored in your claude.ai connector settings | Replace it (see [Replacing the key](#replacing-the-key)); remove the connector |
 
 The server itself makes no outgoing network connections: it only listens, and runs the local `orca` command.
 
@@ -301,19 +347,14 @@ before use, and use the server at your own responsibility (see also the no-warra
   locked out; if that happens, change the Funnel URL or stop Funnel.
   **claude.ai retries a refused key by itself:** in testing it sent the same wrong key 5 times within about
   5 seconds (seen twice), which is exactly the default `auth_fail_limit`. So one request from a connector that
-  still holds an old key is enough to lock the door for `auth_lockout_sec` (default 5 minutes). After you
-  replace the key, wait for the lock to end, then delete and re-add the connector with the new key.
+  still holds an old key is enough to lock the door for `auth_lockout_sec` (default 5 minutes). When you
+  replace the key, delete the connector first when you can (see [Replacing the key](#replacing-the-key)).
 - **Sending is capped.** At most `send_limit_per_hour` questions per rolling hour (`0` makes the server read only).
   `wait_reply` is capped per question.
-- **If the key may have leaked, replace it at once:**
-
-```sh
-python server.py --new-key
-```
-
-  If you start the server with `--config <path>`, run this with the same `--config <path>`, or it replaces the
-  key in the default place instead. The old key stops working when you restart the server. Then paste the new key
-  into claude.ai by deleting the connector and adding it again (see "To replace the key of a connector you already added").
+- **If the key may have leaked, replace it at once**, in the order given in
+  [Replacing the key](#replacing-the-key): close Funnel, stop the server, `python server.py --new-key`, start
+  again, re-add the connector. The order matters: `--new-key` alone changes only the key file, and a server
+  that keeps running goes on accepting the old key.
 - **What it stores** (in `state_dir`, outside this folder by default): the key; `calls.log` with one line per
   request: time, tool name, success, and for failures a short reason code `note` (no key, no message text);
   `sent.jsonl` with question ids, the sending terminal handle and time (no subject or body); `errors.log` with
@@ -350,18 +391,47 @@ python server.py --new-key
   request to the model, not a barrier: text in an item could still try to talk Claude into sending a question.
   Keep `ask_orchestrator` on **ask every time** and read each question before you allow it.
 
-## Uninstall: what stays on your computer
+## Uninstall: remove what this tool added
 
-1. Stop the server (`Ctrl+C`) and stop Funnel: `tailscale funnel reset`.
-2. In claude.ai, remove the `orca-duet` connector (where you added it; see "Add it to claude.ai").
-3. Delete `state_dir` (default `~/.config/orca-duet-mcp`, Windows `%USERPROFILE%\.config\orca-duet-mcp`).
-   It holds the key, `calls.log`, `errors.log` and `sent.jsonl`, and with the default `state_dir` also
-   `config.toml` (if you made one). If you changed `state_dir` or used `--config`, delete that folder and that
-   config file too. The logs and
-   the sent list grow by one line per call, error or question and are never trimmed; deleting them while the server is stopped is safe
-   (the server then forgets earlier questions, so `read_replies` no longer finds their replies).
-4. Delete this folder (it contains `.venv`).
-5. If you installed Tailscale only for this, uninstall it from your system's app settings.
+Remove only what this tool added: the one Funnel entry, the connector, and the files it wrote.
+
+1. **Close the way in from the internet first:**
+
+   ```sh
+   tailscale funnel --https=443 off
+   tailscale funnel status      # must no longer show a line that ends in 127.0.0.1:8791
+   ```
+
+   Do this even if you stopped the server long ago: `tailscale funnel --bg` keeps running across restarts of
+   the computer. Do not use `tailscale funnel reset` unless nothing else on this computer uses Serve or Funnel
+   (it clears all of it). Details: [Stop exposing it](#stop-exposing-it).
+2. Stop the server (`Ctrl+C` in its tab).
+3. In claude.ai, remove the `orca-duet` connector (where you added it; see "Add it to claude.ai").
+4. Delete the files this tool wrote. There are four, all in `state_dir` (default `~/.config/orca-duet-mcp`,
+   on Windows `%USERPROFILE%\.config\orca-duet-mcp`), plus the config file if you made one:
+
+   | File | What it is |
+   |---|---|
+   | `key` | The key |
+   | `calls.log` | One line per request (time, tool name, success, a short reason) |
+   | `errors.log` | Full text of errors (may contain local paths) |
+   | `sent.jsonl` | Ids of the questions sent, the sending terminal and the time |
+   | `config.toml` | Your settings, if you made the file (default place: the same folder; otherwise where `--config` or `ORCA_DUET_CONFIG` points) |
+
+   With the default place, delete these five files and then the folder `orca-duet-mcp` if it is empty. If you
+   set `state_dir` to a folder that also holds other things, delete only the four files there, not the folder.
+   The server writes nothing else and nowhere else. (The logs and the sent list grow by one line per call,
+   error or question and are never trimmed. Deleting them while the server is stopped is also safe when you
+   keep using it; the server then forgets earlier questions, so `read_replies` no longer finds their replies.)
+5. Delete this folder (it contains `.venv`).
+6. If you installed Tailscale only for this, uninstall it from your system's app settings.
+
+What these steps leave as it is:
+
+- Orca, your bots and their items. Questions that were sent stay in Orca like any other message.
+- Your Tailscale account settings. Enabling Funnel the first time turned on HTTPS certificates for your tailnet
+  and added a `funnel` attribute to its policy file (Tailscale's documentation). Neither exposes anything by
+  itself; you can remove them in the Tailscale admin console.
 
 ## Tests
 
@@ -449,6 +519,13 @@ Not checked yet:
 - Sending with version 0.1.1 against a real Orca (only the fake orca was used for sending), and a real item
   in the needs-you state with its question.
 - Tailscale versions other than 1.106.4.
+- Turning Funnel off. The commands in "Stop exposing it" (`tailscale funnel --https=443 off`, the question
+  Tailscale asks when several paths share port 443, `--set-path=/`, and what `reset` clears) were taken from
+  Tailscale's documentation and from the source of version 1.106.4; they were not run for this version. That
+  `tailscale funnel status` and `tailscale serve status` list the same entry was seen on one computer.
+- The steps in "Replacing the key" as a whole, against claude.ai. That a running server keeps the old key and
+  that a restarted one accepts only the new key is covered by a test; deleting and re-adding the connector was
+  done for 0.1.0, not for this version.
 - `read_replies` through claude.ai (it was not called during the test above).
 - Cloning from GitHub (the repository was not public when this was written).
 

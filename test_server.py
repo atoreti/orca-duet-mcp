@@ -1291,6 +1291,147 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self._good().status_code, 429)
 
 
+class KeyReplacementTest(unittest.TestCase):
+    """--new-key only writes a new key file. A door that was built with the old key keeps the old key;
+    only a server that starts again takes the new one. The command says so."""
+
+    def setUp(self):
+        self.state = Path(tempfile.mkdtemp(prefix="orca-duet-test-key-"))
+        self.env = {"ORCA_DUET_CONFIG": str(_EMPTY_CONFIG), "ORCA_DUET_STATE_DIR": str(self.state),
+                    "ORCA_DUET_PORT": "8799"}
+
+    def tearDown(self):
+        server.configure(test_config())
+
+    async def _inner_app(self, scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    def _door(self, key):
+        from starlette.testclient import TestClient
+        return TestClient(server.BearerGate(self._inner_app, key, server.AuthLimiter(1000, 60, 300)))
+
+    def _new_key(self):
+        import io
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, "stdout", out), \
+                mock.patch("uvicorn.run") as run:
+            self.assertEqual(server.main(["--new-key"]), 0)
+        run.assert_not_called()  # it writes the file and exits; it does not start a server
+        return out.getvalue()
+
+    def test_a_running_door_keeps_the_old_key_until_the_server_starts_again(self):
+        with mock.patch.dict(os.environ, self.env):
+            server.configure(server.load_config())
+            old = server.ensure_key()
+        running = self._door(old)  # what a server that is running holds
+        self._new_key()
+        new = server.CFG.key_file.read_text(encoding="utf-8").strip()
+        self.assertEqual(server.CFG.key_file.parent, self.state)
+        self.assertNotEqual(new, old)
+        self.assertGreaterEqual(len(new), 48)
+        # The running door has not changed.
+        self.assertEqual(running.post("/mcp", headers={"Authorization": "Bearer " + old}).status_code, 200)
+        self.assertEqual(running.post("/mcp", headers={"Authorization": "Bearer " + new}).status_code, 401)
+        # A server that starts now reads the file again and takes only the new key.
+        restarted = self._door(server.ensure_key())
+        self.assertEqual(restarted.post("/mcp", headers={"Authorization": "Bearer " + new}).status_code, 200)
+        self.assertEqual(restarted.post("/mcp", headers={"Authorization": "Bearer " + old}).status_code, 401)
+
+    def test_starting_does_not_replace_a_key_that_exists(self):
+        with mock.patch.dict(os.environ, self.env):
+            server.configure(server.load_config())
+            first = server.ensure_key()
+            self.assertEqual(server.ensure_key(), first)
+
+    def test_new_key_says_that_a_restart_is_needed_and_never_shows_the_key(self):
+        said = self._new_key()
+        new = server.CFG.key_file.read_text(encoding="utf-8").strip()
+        self.assertNotIn(new, said)
+        self.assertIn("still accepts the OLD key", said)
+        self.assertIn("Stop it and start it again", said)
+        self.assertIn("add it again with the new key", said)
+
+
+class RemovalDocsTest(unittest.TestCase):
+    """The two READMEs name every file the server writes, the command that turns Funnel off, and warn
+    about the one that clears everything. Checked against the code, so a new file cannot be forgotten."""
+
+    HERE = Path(__file__).resolve().parent
+    DOCS = {"README.md": ("## Uninstall", "### Stop exposing it", "### Replacing the key"),
+            "README.ja.md": ("## 消し方", "### 外への道を閉じる", "### 鍵の替え方")}
+    OFF = "tailscale funnel --https=443 off"
+
+    def _section(self, name, heading):
+        """The text from a heading that starts with `heading` to the next heading of the same or a higher level."""
+        lines = (self.HERE / name).read_text(encoding="utf-8").split("\n")
+        level = len(heading) - len(heading.lstrip("#"))
+        starts = [i for i, ln in enumerate(lines) if ln.startswith(heading)]
+        self.assertEqual(len(starts), 1, f"{name}: {heading}")
+        out = []
+        for ln in lines[starts[0] + 1:]:
+            marks = len(ln) - len(ln.lstrip("#"))
+            if 0 < marks <= level and ln[marks:marks + 1] == " ":
+                break
+            out.append(ln)
+        return "\n".join(out)
+
+    def test_files_written_by_the_server_are_the_ones_the_readme_lists(self):
+        c = server.Config(state_dir=str(Path(_TMP) / "listing"))
+        written = sorted(p.name for p in (c.key_file, c.log_file, c.error_file, c.sent_file))
+        self.assertEqual(written, ["calls.log", "errors.log", "key", "sent.jsonl"])
+        # Every path the code builds under the state folder is one of the four.
+        src = (self.HERE / "server.py").read_text(encoding="utf-8")
+        import re
+        built = sorted(set(re.findall(r'self\.state_path / "([^"]+)"', src)))
+        self.assertEqual(built, written)
+        for name, (uninstall, _, _) in self.DOCS.items():
+            text = self._section(name, uninstall)
+            for f in written + ["config.toml"]:
+                with self.subTest(doc=name, file=f):
+                    self.assertIn(f"| `{f}` |", text)
+
+    def test_uninstall_closes_the_way_in_first(self):
+        for name, (uninstall, _, _) in self.DOCS.items():
+            with self.subTest(doc=name):
+                text = self._section(name, uninstall)
+                self.assertIn(self.OFF, text)
+                self.assertIn("tailscale funnel status", text)
+                first_step = text.index("1. ")
+                self.assertLess(first_step, text.index(self.OFF))
+                self.assertLess(text.index(self.OFF), text.index("\n2. "))
+
+    def test_stop_exposing_and_key_sections_exist_and_name_the_off_command(self):
+        for name, (_, stop, key) in self.DOCS.items():
+            with self.subTest(doc=name):
+                self.assertIn(self.OFF, self._section(name, stop))
+                self.assertIn("--set-path=/ off", self._section(name, stop))
+                k = self._section(name, key)
+                self.assertIn("--new-key", k)
+                self.assertIn(self.OFF, k)       # the leaked-key steps start by closing the way in
+                self.assertIn("calls.log", k)
+                self.assertLess(k.index(self.OFF), k.index("server.py --new-key"))
+
+    def test_reset_is_only_mentioned_as_a_warning(self):
+        warn = {"README.md": ("is not the way to stop this server", "Do not use `tailscale funnel reset` unless"),
+                "README.ja.md": ("使わないでください", "使っていない時だけ")}
+        for name in self.DOCS:
+            lines = (self.HERE / name).read_text(encoding="utf-8").split("\n")
+            hits = [ln for ln in lines if "funnel reset" in ln]
+            self.assertGreaterEqual(len(hits), 2, name)
+            for ln in hits:
+                with self.subTest(doc=name, line=ln[:60]):
+                    self.assertTrue(any(w in ln for w in warn[name]), ln)
+                    self.assertFalse(ln.lstrip().startswith("tailscale"), ln)  # never as a command to copy
+
+    def test_no_command_that_deletes_files_is_offered(self):
+        """The files are named; the reader deletes them. A copied delete command with a wrong folder is worse."""
+        import re
+        for name in self.DOCS:
+            text = (self.HERE / name).read_text(encoding="utf-8")
+            self.assertIsNone(re.search(r"(?m)^\s*(rm |rmdir |del |Remove-Item )", text), name)
+
+
 HOME = str(Path.home())
 USER = os.environ.get("USERNAME") or os.environ.get("USER") or ""
 SECRET_PATH = HOME + os.sep + "secret-folder" + os.sep + "orca.exe"
