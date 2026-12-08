@@ -760,6 +760,37 @@ class PortInUseTest(unittest.TestCase):
         finally:
             ls.stop()
 
+    def test_start_on_an_address_that_is_not_this_computers_fails_without_the_listening_line(self):
+        """host = an address no computer has (192.0.2.1, set aside for documentation). The note about a host
+        that is not only this computer is printed before the port is opened, so it must not say "listening"."""
+        ls = LiveServer(env={"ORCA_DUET_HOST": "192.0.2.1"})
+        try:
+            p = subprocess.run([sys.executable, str(HERE / "server.py")], env=ls.env, cwd=ls.fake,
+                               capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertNotIn("listening", p.stdout + p.stderr)
+            self.assertIn("Warning: host is set to 192.0.2.1, which is not only this computer.", p.stderr)
+            self.assertIn(f"Could not start: port {ls.port} on 192.0.2.1 could not be opened", p.stderr)
+            self.assertNotIn("Traceback", p.stdout + p.stderr)
+        finally:
+            ls.stop()
+
+    def test_host_that_is_a_url_with_a_key_in_it_is_refused_and_not_printed(self):
+        ls = LiveServer(env={"ORCA_DUET_HOST": "http://someone:SECRET-host-marker@elsewhere.test:8791/mcp"})
+        try:
+            for extra in ([], ["--check"], ["--show-config"]):
+                p = subprocess.run([sys.executable, str(HERE / "server.py"), *extra], env=ls.env, cwd=ls.fake,
+                                   capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+                with self.subTest(extra=extra):
+                    self.assertEqual((p.returncode, p.stdout), (2, ""))
+                    self.assertIn("Config error: host must be a host name or an IP address", p.stderr)
+                    self.assertNotIn("marker", p.stderr)
+                    self.assertNotIn("elsewhere", p.stderr)
+                    self.assertNotIn("listening", p.stderr)
+            self.assertFalse(ls.state.exists())
+        finally:
+            ls.stop()
+
     def test_second_copy_fails_the_same_way_and_the_first_one_goes_on(self):
         ls = LiveServer().start()
         try:
@@ -799,6 +830,76 @@ class CheckCommandTest(unittest.TestCase):
             self.assertEqual([j["argv"] for j in ls.journal()], [list_args(LEAD), list_args(HELPER), list_args(GHOST)])
             for hidden in ("Choose the release date", "Friday or Monday", "Waiting for the test run"):
                 self.assertNotIn(hidden, out + err)                     # nothing of the items
+        finally:
+            ls.stop()
+
+    def test_check_together_with_new_key_is_a_usage_error_and_the_key_stays(self):
+        ls = LiveServer().start()
+        try:
+            key_file = ls.state / "key"
+            before = (key_file.read_text(encoding="utf-8"), key_file.stat().st_mtime_ns)
+            for argv in (["--check", "--new-key"], ["--new-key", "--check"], ["--new-key", "--show-config"]):
+                p = subprocess.run([sys.executable, str(HERE / "server.py"), *argv], env=ls.env, cwd=ls.fake,
+                                   capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+                with self.subTest(argv=argv):
+                    self.assertEqual((p.returncode, p.stdout), (2, ""))
+                    self.assertIn("not allowed with argument", p.stderr)
+                    self.assertNotIn("Made a new key", p.stdout + p.stderr)
+                    self.assertEqual((key_file.read_text(encoding="utf-8"), key_file.stat().st_mtime_ns), before)
+            self.assertEqual(http_status(ls.url, {"authorization": "Bearer " + ls.key}), 200)   # the old key still opens
+        finally:
+            ls.stop()
+
+    def test_host_of_another_computer_fails_the_check_and_nothing_is_asked_there(self):
+        ls = LiveServer(env={"ORCA_DUET_HOST": "192.0.2.1"})
+        try:
+            sc = base_scenario()
+            sc["bots"][GHOST] = []
+            ls.set_scenario(sc)
+            started = time.monotonic()
+            code, out, err = self._check(ls)
+            self.assertEqual(code, 1, out + err)
+            self.assertIn(f"FAIL port {ls.port} on 192.0.2.1: it cannot be opened here (this computer has no such "
+                          f"address); nothing was asked there.", out)
+            self.assertNotIn("probably already running", out)
+            self.assertLess(time.monotonic() - started, 30)         # no waiting for an answer from elsewhere
+        finally:
+            ls.stop()
+
+    def test_config_file_that_is_a_folder_ends_with_2(self):
+        ls = LiveServer()
+        try:
+            folder = ls.tmp / "not-a-file.toml"
+            folder.mkdir()
+            for extra in (["--check"], []):
+                p = subprocess.run([sys.executable, str(HERE / "server.py"), *extra],
+                                   env=ls.env | {"ORCA_DUET_CONFIG": str(folder)}, cwd=ls.fake,
+                                   capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+                with self.subTest(extra=extra):
+                    self.assertEqual((p.returncode, p.stdout), (2, ""))
+                    self.assertIn("Config error: cannot read ", p.stderr)
+                    self.assertNotIn("Traceback", p.stderr)
+            self.assertFalse(ls.state.exists())
+        finally:
+            ls.stop()
+
+    def test_empty_key_file_fails_the_check_and_stops_the_start(self):
+        ls = LiveServer()
+        try:
+            sc = base_scenario()
+            sc["bots"][GHOST] = []
+            ls.set_scenario(sc)
+            ls.state.mkdir(parents=True)
+            (ls.state / "key").write_bytes(b"")
+            code, out, err = self._check(ls)
+            self.assertEqual(code, 1, out + err)
+            self.assertIn("cannot be used: it is empty.", out)
+            p = subprocess.run([sys.executable, str(HERE / "server.py")], env=ls.env, cwd=ls.fake,
+                               capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn("Key file error: the key file", p.stderr)
+            self.assertNotIn("listening", p.stdout + p.stderr)
+            self.assertEqual((ls.state / "key").read_bytes(), b"")
         finally:
             ls.stop()
 

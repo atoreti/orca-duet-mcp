@@ -23,6 +23,13 @@ virtual environment), start the server. Your key, config file and sent list are 
   key file and the port, prints one line each and ends with exit code 0 (nothing to fix), 1 (something to fix)
   or 2 (the settings could not be read). It only reads, does not make a key and does not start the server.
   A port that is in use by a server of this kind is reported as "probably already running", not as an error.
+  To tell that, it sends one request without a key, and only to this computer: only when opening the port
+  failed with "address already in use" on an address this computer has. With any other `host` or error it
+  connects to nothing and fails with the reason. A key file that is empty, not text, unreadable or a folder
+  is a `FAIL` (only "no key file yet" is normal).
+- `--check`, `--new-key` and `--show-config` cannot be combined: two of them together are a usage error (exit
+  code 2) before the settings are read, and the key file is not touched. `--show-config` also prints where
+  the settings come from (`settings`).
 
 ### Changed
 
@@ -33,6 +40,13 @@ virtual environment), start the server. Your key, config file and sent list are 
 - The start prints where the settings come from (`Settings: read from <file>`, or that there is no config
   file and the built-in defaults are used, plus the names of the `ORCA_DUET_*` variables that set something)
   and whether sending is on (`Sending: on ...` / `Sending: OFF (<reason>)`).
+- **`host` must be a host name or an IP address.** A value with a scheme, a user name, a port or a path (for
+  example a whole URL put there by mistake) stops the server with a `Config error` that does not show the
+  value. Before, any text was accepted and printed on the start screen. The note for a host that is not only
+  this computer now reads `Warning: host is set to ...` and no longer contains the words "listening on", which
+  only the line after the port is open has.
+- A config file that cannot be read (no access, a folder in its place) is a `Config error` with exit code 2,
+  for the start and for `--check`. Before, it ended with a Python traceback.
 - **The `listening on ...` line is printed only after the port is open.** Before, it was printed first, also
   when the start then failed because the port was in use. A start that cannot open the port now ends with
   `Could not start: port ... could not be opened` and exit code 1.

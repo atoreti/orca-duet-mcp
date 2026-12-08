@@ -108,7 +108,7 @@ The server asks orca once per bot and once per item, and reads the one page orca
 - **Git** to download this repository (or use GitHub's "Download ZIP" button and unpack it instead).
 
 This server runs on your computer with your user's permissions and can run the `orca` command as you
-(limited to the four command shapes above). Read `server.py` (about 1,600 lines) before you run it,
+(limited to the four command shapes above). Read `server.py` (about 1,900 lines) before you run it,
 as you would with any software you install.
 
 ## Install
@@ -160,19 +160,27 @@ python server.py --check
    | `settings` | Which config file was read, or that there is none, and the names (not the values) of the `ORCA_DUET_*` variables that set something |
    | `orca command` | Whether the orca CLI is found |
    | `bot "<name>"` | Whether the list of that bot can be read, with the number of open items. Nothing of the items is printed. A wrong bot name shows here |
-   | `key file` | Whether a key exists. The check does not make one and does not show it |
+   | `key file` | Whether a key exists. The check does not make one and does not show it. No key file yet is the normal state before the first start (`note`). A key file that is empty, is not text, cannot be read, or has a folder in its place is a `FAIL`: the server will not start with it |
    | `sending` | Whether `ask_orchestrator` could send if the server were started in this terminal |
-   | `port` | Free, or in use by a server that answers like this one (then it is probably already running, and that is not an error), or in use by something else |
+   | `port` | Free, or in use by a server that answers like this one (then it is probably already running, and that is not an error), or in use by something else, or not usable at all (`host` is not an address of this computer, or the port may not be opened) |
 
    Lines start with `ok`, `note` (works, but look at it), `skip` or `FAIL`. The command ends with exit code 0
    when there is nothing to fix, 1 when a line says `FAIL`, 2 when the settings could not be read.
    It only reads: the one orca command it runs is the list of each configured bot, the same command
    `list_needs_you` runs. To tell whether a port in use is this server, it sends one request without a key to
-   that port of your own computer (a running server writes one `no_key` line to its `calls.log` for it).
+   that port of your own computer (a running server writes one `(auth)` line to its `calls.log` for it:
+   `no_key`, or `locked` while its door is locked). It does this only when opening the port failed with
+   "address already in use" and the address belongs to this computer. With a `host` that is another
+   computer's, a name that cannot be looked up, or a port that may not be opened, it connects to nothing and
+   says why (`FAIL`).
    When the list of a bot cannot be read, the full error goes to `errors.log`, as for a tool call; otherwise
    the check writes nothing.
 
-   `python server.py --show-config` prints every value in use as JSON.
+   `python server.py --show-config` prints every value in use as JSON, and in `settings` where they come
+   from (the config file that was read, and the names of the `ORCA_DUET_*` variables that set something).
+
+   `--check`, `--show-config` and `--new-key` each do one thing and exit, so only one of them can be given.
+   Two together end with a usage error (exit code 2) before anything is read or written; the key is not touched.
 
 **If you use `--config <path>`, add it to every command:** starting the server, `--check`, `--show-config` and `--new-key`.
 Without it the server uses the default place, and `--new-key` would replace the key there instead of yours.
@@ -183,7 +191,7 @@ Setting `ORCA_DUET_CONFIG` once in the terminal avoids this.
 | `orchestrator` | `Orchestrator` | `ORCA_DUET_ORCHESTRATOR` | Bot that `ask_orchestrator` sends to |
 | `bots` | `[]` (= orchestrator only) | `ORCA_DUET_BOTS` (comma separated) | Bots Claude may read |
 | `orca_exe` | auto (`orca` on PATH, then `%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`) | `ORCA_DUET_ORCA_EXE` | Path to the orca CLI |
-| `host` / `port` | `127.0.0.1` / `8791` | `ORCA_DUET_HOST` / `ORCA_DUET_PORT` | Where the server listens |
+| `host` / `port` | `127.0.0.1` / `8791` | `ORCA_DUET_HOST` / `ORCA_DUET_PORT` | Where the server listens. `host` is a host name or an IP address and nothing else (no `http://`, no user name, no port, no path); anything else stops the server with a `Config error` that does not repeat the value |
 | `state_dir` | `~/.config/orca-duet-mcp` | `ORCA_DUET_STATE_DIR` | Key, call log, sent question ids. Use a folder that holds nothing else (the default is one): the server uses a `key` file and adds to log files that are already there |
 | `body_prefix` | `Request from Duet (claude.ai):` | `ORCA_DUET_BODY_PREFIX` | First line of every question |
 | `auth_fail_limit` / `auth_fail_window_sec` / `auth_lockout_sec` | `5` / `60` / `300` | `ORCA_DUET_AUTH_...` | Door lock after failed attempts (see Security) |
@@ -635,6 +643,12 @@ Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
   each broken on purpose (26 variants: accepting the prefix, saying "listening" before the port is open,
   making or showing a key, taking any program on the port for this server, asking orca for more than the
   list, printing items, showing the values of variables, ...): every variant made the tests fail.
+- The fixes that followed a second review (a letter that also names a question this server has no record
+  of, sends that go wrong after orca was started, the note for cut decisions, the documents on closing Funnel
+  and deleting files, what is kept of `Origin`, header values in the MCP package's warnings, making and
+  replacing the key file at the same moment, one action per run, asking only this computer about a port, a
+  key file or config file that cannot be used, the form of `host`), each broken on purpose (109 variants):
+  every variant made the tests fail. Starts at the same moment were tried with 8 threads and with 6 processes.
 - `pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-09.
 
 Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, Orca 1.4.291, mcp 1.30.0, uvicorn 0.55.0):
@@ -677,7 +691,9 @@ Not checked yet:
   with 0.1.0; that such a connector no longer locks the door is tested with our own requests only.
 - Whether requests from claude.ai carry an `Origin` header, and which. 0.1.1 records it in `calls.log`; no
   record from the real route has been looked at yet.
-- `--check` on macOS and Linux, and with a `host` other than `127.0.0.1`.
+- `--check` on macOS and Linux. With a `host` other than `127.0.0.1` it was run with an address no computer
+  has (`192.0.2.1`), where it must fail without connecting; a second address of the same computer and a real
+  other computer were not tried.
 - `read_replies` through claude.ai (it was not called during the test above).
 - Cloning from GitHub (the repository was not public when this was written).
 

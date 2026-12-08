@@ -18,6 +18,7 @@ import collections
 import contextvars
 import dataclasses
 import datetime as _dt
+import errno
 import hmac
 import http.client
 import ipaddress
@@ -28,6 +29,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -171,7 +173,11 @@ class Config:
             if name != name.strip() or name.startswith("-") or _CTRL_RE.search(name) or len(name) > BOT_NAME_MAX:
                 raise ConfigError(f"invalid bot name: {name!r} (no leading '-', no control characters, "
                                   f"no surrounding spaces, at most {BOT_NAME_MAX} characters)")
-        if not isinstance(self.port, int) or not (1 <= self.port <= 65535):
+        if not _is_host(self.host):
+            # The value is not shown: what was put there by mistake may be a URL with a user name and a key.
+            raise ConfigError("host must be a host name or an IP address, for example 127.0.0.1: no scheme, no "
+                              "user name, no port, no path (the value is not shown here)")
+        if not isinstance(self.port, int) or isinstance(self.port, bool) or not (1 <= self.port <= 65535):
             raise ConfigError("port must be an integer between 1 and 65535")
         if not isinstance(self.body_prefix, str) or not self.body_prefix.strip() or _CTRL_RE.search(self.body_prefix):
             raise ConfigError("body_prefix must be a non-empty single line")
@@ -182,6 +188,21 @@ class Config:
         v = self.send_limit_per_hour
         if not isinstance(v, int) or isinstance(v, bool) or v < 0:
             raise ConfigError("send_limit_per_hour must be an integer of 0 or more")
+
+
+_HOST_NAME_RE = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+                           r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
+
+
+def _is_host(host) -> bool:
+    """A host name (letters, digits and hyphens in labels, dots between) or an IP address, and nothing else."""
+    if not isinstance(host, str):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return bool(_HOST_NAME_RE.fullmatch(host))
 
 
 _FIELDS = {f.name: f for f in dataclasses.fields(Config)}
@@ -199,12 +220,21 @@ def load_config(path: str | os.PathLike | None = None, env: dict | None = None) 
     values: dict = {}
     explicit = path or env.get(ENV_PREFIX + "CONFIG")
     cfg_path = Path(explicit).expanduser() if explicit else default_config_path()
-    if cfg_path.exists():
+    try:
+        there = cfg_path.exists()
+        text = cfg_path.read_text(encoding="utf-8") if there else ""
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"cannot read {cfg_path}: {e}") from e
+    except OSError as e:
+        # No access, a folder in its place, a broken link: the settings are not known, so nothing is started
+        # and nothing is checked. Only the kind of error is shown.
+        raise ConfigError(f"cannot read {cfg_path} ({type(e).__name__})") from e
+    if there:
         if tomllib is None:
             raise ConfigError("reading config.toml needs Python 3.11 or newer")
         try:
-            data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
             raise ConfigError(f"cannot read {cfg_path}: {e}") from e
         unknown = set(data) - set(_FIELDS)
         if unknown:
@@ -1610,24 +1640,63 @@ def serve(app) -> int:
     return 0
 
 
+def _in_use(e: OSError) -> bool:
+    """True for "address already in use" (10048 is its number on Windows) and for nothing else."""
+    return e.errno == errno.EADDRINUSE or 10048 in (e.errno, getattr(e, "winerror", None))
+
+
+def _bind_error(e: OSError) -> str:
+    """Why an address could not be opened, in fixed words (never the text of the error)."""
+    if e.errno == errno.EADDRNOTAVAIL or 10049 in (e.errno, getattr(e, "winerror", None)):
+        return "this computer has no such address"
+    if isinstance(e, PermissionError):
+        return "opening it is not allowed"
+    return type(e).__name__
+
+
+def _has_address(family, addr) -> bool:
+    """True when the address belongs to this computer: a socket can be opened on it (on any free port)."""
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            s.bind((addr[0], 0, *addr[2:]))
+        return True
+    except OSError:
+        return False
+
+
 def port_state() -> tuple[str, str]:
     """What is at the configured host and port, without starting anything:
     ("free", ""), ("ours", "") when something that answers like this server already listens there,
-    ("other", why) when the port cannot be opened and what holds it does not answer like this server.
+    ("other", why) when the port is in use and what holds it does not answer like this server,
+    ("unusable", why) when the port cannot be opened for another reason.
 
-    To tell "ours", one request without any key is sent to that port of this computer. A server of this kind
-    answers 401 (or 429 while its door is locked) with a fixed body; the request is not counted for its lock."""
-    host = CFG.host
+    Nothing is connected to unless both are true: opening the port failed with "address already in use", and
+    the address belongs to this computer. Then one request without any key is sent to that address of this
+    computer. A server of this kind answers 401 (or 429 while its door is locked) with a fixed body; the
+    request is not counted for its lock. In every other case (a host that is another computer, a name that
+    cannot be looked up, no permission) the reason is returned and no connection is made."""
     try:
-        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM) as probe:
-            if os.name != "nt":
-                # Same as the real start (asyncio sets this on POSIX): a port that was closed a moment ago is free.
-                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            probe.bind((host, CFG.port))
-        return "free", ""
+        infos = socket.getaddrinfo(CFG.host, CFG.port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
     except OSError as e:
-        why = type(e).__name__
-    ask = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+        return "unusable", f"the host could not be turned into an address ({type(e).__name__}); nothing was asked there"
+    held = None
+    for family, kind, proto, _, addr in infos:
+        try:
+            with socket.socket(family, kind, proto) as probe:
+                if os.name != "nt":
+                    # Same as the real start (asyncio sets this on POSIX): a port that was closed a moment ago is free.
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind(addr)
+        except OSError as e:
+            if not _in_use(e):
+                return "unusable", f"it cannot be opened here ({_bind_error(e)}); nothing was asked there"
+            held = held or (family, addr)
+    if held is None:
+        return "free", ""
+    family, addr = held
+    if not _has_address(family, addr):
+        return "unusable", "it is in use, and the address is not one of this computer; nothing was asked there"
+    ask = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(addr[0], addr[0])
     try:
         conn = http.client.HTTPConnection(ask, CFG.port, timeout=5)
         try:
@@ -1642,7 +1711,31 @@ def port_state() -> tuple[str, str]:
             return "ours", ""
         return "other", f"it answered {r.status}, not like this server"
     except (OSError, http.client.HTTPException):
-        return "other", f"it could not be opened ({why}) and nothing answered there"
+        return "other", "it is in use and nothing answered there"
+
+
+def key_file_state() -> tuple[str, str]:
+    """What --check says about the key file, without making or changing it and without showing it:
+    ("none", "") only when there is no such file (the normal state before the first start),
+    ("ok", "") for a file with a key in it, ("bad", why) for everything else."""
+    kf = CFG.key_file
+    try:
+        mode = os.stat(kf).st_mode
+    except FileNotFoundError:
+        return "none", ""
+    except OSError as e:
+        return "bad", f"it cannot be looked at ({type(e).__name__})"
+    if not stat.S_ISREG(mode):
+        return "bad", "it is not a file (a folder or something else is in its place)"
+    try:
+        text = kf.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return "bad", "it is not a text file"
+    except OSError as e:
+        return "bad", f"it cannot be read ({type(e).__name__})"
+    if not text.strip():
+        return "bad", "it is empty"
+    return "ok", ""
 
 
 def run_check(source: str) -> int:
@@ -1677,14 +1770,15 @@ def run_check(source: str) -> int:
         except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
             line("FAIL", f"bot \"{bot}\": {public_error('check', e)}")
             bad += 1
-    try:
-        has_key = CFG.key_file.stat().st_size > 0
-    except OSError:
-        has_key = False
-    if has_key:
+    key_state, key_why = key_file_state()
+    if key_state == "ok":
         line("ok", f"key file: {CFG.key_file} exists (its contents are not shown)")
-    else:
+    elif key_state == "none":
         line("note", f"key file: none yet at {CFG.key_file}; it is made when the server starts")
+    else:
+        line("FAIL", f"key file: {CFG.key_file} cannot be used: {key_why}. The server will not start with it. "
+                     f"Look at what is there; `python server.py --new-key` puts a new key in its place")
+        bad += 1
     why = cannot_send_reason()
     if why:
         line("note", f"sending: OFF if the server is started in this terminal ({why}). The read tools work")
@@ -1698,11 +1792,16 @@ def run_check(source: str) -> int:
         line("ok", f"port {CFG.port} on {CFG.host}: free")
     elif state == "ours":
         line("ok", f"port {CFG.port} on {CFG.host}: in use by a server that answers like this one, so it is "
-                   f"probably already running (this check sent it one request without a key; that is one "
-                   f"no_key line in its calls.log)")
-    else:
+                   f"probably already running (this check sent it one request without a key; its calls.log "
+                   f"has one more (auth) line for that: no_key, or locked while its door is locked)")
+    elif state == "other":
         line("FAIL", f"port {CFG.port} on {CFG.host}: {detail}. Stop what uses it, or choose another port "
                      f"(port in config.toml or {ENV_PREFIX}PORT)")
+        bad += 1
+    else:
+        line("FAIL", f"port {CFG.port} on {CFG.host}: {detail}. The server cannot listen there. Set host to an "
+                     f"address of this computer (host in config.toml or {ENV_PREFIX}HOST; 127.0.0.1 unless "
+                     f"you know why not)")
         bad += 1
     print("Check finished: nothing to fix." if not bad else f"Check finished: {_count(bad, 'thing')} to fix (FAIL).",
           flush=True)
@@ -1717,11 +1816,15 @@ def main(argv=None) -> int:
     ap.add_argument("--version", action="version", version=f"orca-duet-mcp {__version__}")
     ap.add_argument("--config", help=f"path to config.toml (default: {default_config_path()}, "
                                      f"or ${ENV_PREFIX}CONFIG)")
-    ap.add_argument("--new-key", action="store_true",
-                    help="write a new key file and exit. A server that is running keeps the old key until it "
-                         "is stopped and started again")
-    ap.add_argument("--show-config", action="store_true", help="print the settings in use (never the key) and exit")
-    ap.add_argument("--check", action="store_true",
+    # Each of the three does one thing and exits, so only one of them can be given. Two together are a usage
+    # error (exit code 2) before the settings are read and before the key file is touched.
+    one = ap.add_mutually_exclusive_group()
+    one.add_argument("--new-key", action="store_true",
+                     help="write a new key file and exit. A server that is running keeps the old key until it "
+                          "is stopped and started again")
+    one.add_argument("--show-config", action="store_true",
+                     help="print the settings in use and where they come from (never the key) and exit")
+    one.add_argument("--check", action="store_true",
                     help="check the settings, the orca command, the list of each bot, the key file and the port, "
                          "print one line each and exit: 0 = nothing to fix, 1 = something to fix, 2 = the "
                          "settings could not be read. Reads only: nothing is sent and the server is not started")
@@ -1734,7 +1837,7 @@ def main(argv=None) -> int:
     source = settings_source(ns.config)
     if ns.show_config:
         shown = dataclasses.asdict(CFG) | {"bots (in use)": list(CFG.bot_list), "orca_exe (in use)": str(CFG.orca_path),
-                                           "state_dir (in use)": str(CFG.state_path)}
+                                           "state_dir (in use)": str(CFG.state_path), "settings": source}
         print(json.dumps(shown, ensure_ascii=False, indent=1))
         return 0
     if ns.new_key:
@@ -1769,8 +1872,9 @@ def main(argv=None) -> int:
               + ". The read tools work, but ask_orchestrator will refuse to send: orca needs to know the sending "
               "terminal. To send, start the server in a terminal tab inside Orca.", file=sys.stderr)
     if not _is_loopback(CFG.host):
-        print(f"Warning: listening on {CFG.host}, not only on this computer. The key is the only protection.",
-              file=sys.stderr)
+        # A note about the setting, before the port is opened: it must not say that the server listens.
+        print(f"Warning: host is set to {CFG.host}, which is not only this computer. If the server starts "
+              f"there, the key is the only protection.", file=sys.stderr)
     try:
         key = ensure_key()
     except KeyFileError as e:

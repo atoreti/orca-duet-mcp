@@ -2039,6 +2039,100 @@ class PortStateTest(_Base):
         self.assertEqual(state, "other")
         self.assertIn("nothing answered there", why)
 
+    # ---- nothing is connected to unless the port is in use on an address of this computer
+
+    def _no_connection(self):
+        """Any try to connect ends the test: HTTP, a plain socket, or a socket's connect()."""
+        import socket
+        boom = AssertionError("port_state() tried to connect")
+        return (mock.patch("http.client.HTTPConnection", side_effect=boom),
+                mock.patch.object(socket, "create_connection", side_effect=boom),
+                mock.patch.object(socket.socket, "connect", side_effect=boom),
+                mock.patch.object(socket.socket, "connect_ex", side_effect=boom))
+
+    def _state_without_connecting(self, **cfg):
+        a, b, c, d = self._no_connection()
+        with a as http_conn, b, c, d:
+            server.configure(test_config(**cfg))
+            out = server.port_state()
+        http_conn.assert_not_called()
+        return out
+
+    def test_a_host_that_is_not_this_computer_is_not_asked(self):
+        """192.0.2.1 is an address set aside for documentation: no computer has it. Before, the check sent its
+        request to whatever host the settings named, and a server of this kind elsewhere made it say "ours"."""
+        state, why = self._state_without_connecting(host="192.0.2.1", port=_free_port())
+        self.assertEqual(state, "unusable")
+        self.assertIn("this computer has no such address", why)
+        self.assertIn("nothing was asked there", why)
+
+    def test_a_port_that_may_not_be_opened_is_not_asked(self):
+        import socket
+        port = _free_port()
+        with mock.patch.object(socket.socket, "bind", side_effect=PermissionError(13, "denied " + SECRET_PATH)):
+            state, why = self._state_without_connecting(port=port)
+        self.assertEqual(state, "unusable")
+        self.assertIn("opening it is not allowed", why)
+        self.assertNotIn("secret-folder", why)
+
+    def test_any_other_error_than_in_use_is_not_asked(self):
+        import errno
+        import socket
+        port = _free_port()
+        for e in (OSError(errno.EADDRNOTAVAIL, "no such address"), OSError(errno.EAFNOSUPPORT, "family"),
+                  OSError(errno.EINVAL, "invalid " + SECRET_PATH)):
+            with self.subTest(errno=e.errno):
+                with mock.patch.object(socket.socket, "bind", side_effect=e):
+                    state, why = self._state_without_connecting(port=port)
+                self.assertEqual(state, "unusable")
+                self.assertIn("nothing was asked there", why)
+                self.assertNotIn("secret-folder", why)
+
+    def test_in_use_on_an_address_that_is_not_this_computers_is_not_asked(self):
+        import errno
+        import socket
+        port = _free_port()
+        with mock.patch.object(socket.socket, "bind", side_effect=OSError(errno.EADDRINUSE, "in use")):
+            state, why = self._state_without_connecting(port=port)           # the try on port 0 fails as well
+        self.assertEqual(state, "unusable")
+        self.assertIn("the address is not one of this computer", why)
+
+    def test_a_host_name_that_cannot_be_looked_up_is_not_asked(self):
+        import socket
+        with mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror(11001, "not found")) as look:
+            state, why = self._state_without_connecting(host="name-of-another-pc.example", port=_free_port())
+        look.assert_called_once()
+        self.assertEqual(state, "unusable")
+        self.assertIn("could not be turned into an address", why)
+
+    def test_what_is_asked_is_the_address_that_was_in_use_on_this_computer(self):
+        import errno
+        import http.client
+        import socket
+        a = _Answer(401, b'{"error":"unauthorized"}', [("www-authenticate", "Bearer")])
+        asked, real, real_bind = [], http.client.HTTPConnection, socket.socket.bind
+
+        def spy(host, port, **kw):
+            asked.append((host, port))
+            return real(host, port, **kw)
+
+        def bind(sock, addr):
+            # "every address of this computer" (0.0.0.0) with the port in use; on Windows the real bind would
+            # not fail while only 127.0.0.1 holds the port. Port 0 (the "is it mine?" try) goes through.
+            if addr[1] == a.port:
+                raise OSError(errno.EADDRINUSE, "in use")
+            return real_bind(sock, addr)
+        try:
+            with mock.patch("http.client.HTTPConnection", spy):
+                server.configure(test_config(host="127.0.0.1", port=a.port))
+                self.assertEqual(server.port_state(), ("ours", ""))
+                with mock.patch.object(socket.socket, "bind", bind):
+                    server.configure(test_config(host="0.0.0.0", port=a.port))
+                    self.assertEqual(server.port_state(), ("ours", ""))
+        finally:
+            a.close()
+        self.assertEqual(asked, [("127.0.0.1", a.port)] * 2)        # never another host than this computer
+
 
 class CheckCommandTest(_Base):
     """python server.py --check: reads only, one line per point, exit code 0 / 1 / 2."""
@@ -2196,6 +2290,207 @@ class CheckCommandTest(_Base):
     def test_check_does_not_write_the_call_log_or_the_sent_list(self):
         code, out, err, _ = self._check()
         self.assertEqual(sorted(p.name for p in self.state.glob("*")) if self.state.exists() else [], [])
+
+    # ---- only one of --check, --new-key and --show-config (second review)
+
+    def test_two_actions_together_are_a_usage_error_and_the_key_is_not_touched(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        key = self.state / "key"
+        key.write_text("the-key-before", encoding="utf-8", newline="\n")
+        before = key.stat().st_mtime_ns
+        for argv in (("--check", "--new-key"), ("--new-key", "--check"), ("--check", "--show-config"),
+                     ("--show-config", "--new-key"), ("--check", "--new-key", "--show-config")):
+            with self.subTest(argv=argv), mock.patch.object(server, "ensure_key") as ensure, \
+                    mock.patch.object(server, "run_check") as check, mock.patch.object(server, "load_config") as load:
+                with self.assertRaises(SystemExit) as cm:
+                    self._check(argv=argv)
+                self.assertEqual(cm.exception.code, 2)
+                ensure.assert_not_called()          # no key was made or replaced,
+                check.assert_not_called()           # nothing was checked,
+                load.assert_not_called()            # and the settings were not even read
+            self.assertEqual((key.read_text(encoding="utf-8"), key.stat().st_mtime_ns), ("the-key-before", before))
+
+    def test_usage_error_says_which_two_do_not_go_together(self):
+        import io
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, "stderr", err), \
+                self.assertRaises(SystemExit):
+            server.main(["--check", "--new-key"])
+        self.assertIn("not allowed with argument", err.getvalue())
+        self.assertIn("--new-key", err.getvalue())
+        server.configure(test_config())
+
+    def test_each_action_alone_still_works(self):
+        self.assertEqual(self._check(argv=("--check",))[0], 0)
+        code, out, err, _ = self._check(argv=("--show-config",))
+        self.assertEqual(code, 0)
+        shown = json.loads(out)
+        self.assertEqual((shown["port"], shown["state_dir (in use)"]), (self.port, str(self.state)))
+        self.assertIn("read from", shown["settings"])                 # where the settings come from
+        self.assertIn(str(_EMPTY_CONFIG), shown["settings"])
+        self.assertFalse((self.state / "key").exists())               # showing the settings makes no key
+        code, out, err, _ = self._check(argv=("--new-key",))
+        self.assertEqual(code, 0)
+        self.assertRegex((self.state / "key").read_text(encoding="utf-8"), r"\A[A-Za-z0-9_-]{64}\Z")
+
+    # ---- the port line (second review)
+
+    def test_a_host_of_another_computer_fails_the_check_without_a_connection(self):
+        with mock.patch("http.client.HTTPConnection", side_effect=AssertionError("connected")) as conn:
+            code, out, err, _ = self._check(env={"ORCA_DUET_HOST": "192.0.2.1"})
+        conn.assert_not_called()
+        self.assertEqual(code, 1, out + err)
+        self.assertIn(f"FAIL port {self.port} on 192.0.2.1: it cannot be opened here (this computer has no such "
+                      f"address); nothing was asked there. The server cannot listen there. Set host to an address "
+                      f"of this computer", out)
+        self.assertNotIn("probably already running", out)
+        self.assertIn("note host: 192.0.2.1 is not only this computer", out)
+
+    def test_port_in_use_by_a_server_of_this_kind_names_both_notes_it_may_leave(self):
+        a = _Answer(429, b'{"error":"too_many_failed_attempts"}', [("retry-after", "120")])
+        try:
+            code, out, err, _ = self._check(env={"ORCA_DUET_PORT": str(a.port)})
+        finally:
+            a.close()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("its calls.log has one more (auth) line for that: no_key, or locked while its door is locked", out)
+
+    # ---- the key file line (second review)
+
+    def _key_line(self, out):
+        return [ln for ln in out.splitlines() if "key file" in ln]
+
+    def test_only_a_missing_key_file_is_the_normal_state_before_the_first_start(self):
+        code, out, err, _ = self._check()
+        self.assertEqual((code, [ln[:19] for ln in self._key_line(out)]), (0, ["note key file: none"]))
+
+    def test_key_file_that_cannot_be_used_fails_the_check_and_is_neither_shown_nor_changed(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        key = self.state / "key"
+        for name, make, why in (
+                ("empty", lambda: key.write_bytes(b""), "it is empty"),
+                ("blank", lambda: key.write_bytes(b" \n\n"), "it is empty"),
+                ("not text", lambda: key.write_bytes(b"\xff\xfeSECRET-key-marker"), "it is not a text file"),
+                ("a folder", lambda: key.mkdir(), "it is not a file (a folder or something else is in its place)")):
+            make()
+            with self.subTest(name):
+                code, out, err, _ = self._check()
+                self.assertEqual(code, 1, out + err)
+                line = self._key_line(out)
+                self.assertEqual(len(line), 1)
+                self.assertTrue(line[0].startswith(f"FAIL key file: {key} cannot be used: {why}."), line)
+                self.assertIn("--new-key", line[0])
+                self.assertNotIn("marker", out + err)
+                self.assertIn("Check finished: 1 thing to fix (FAIL).", out)
+            if key.is_dir():
+                self.assertEqual(list(key.iterdir()), [])
+                key.rmdir()
+            else:
+                self.assertIn(key.read_bytes(), (b"", b" \n\n", b"\xff\xfeSECRET-key-marker"))   # as it was
+                key.unlink()
+
+    def test_key_file_that_may_not_be_read_or_looked_at_is_a_failure_not_none_yet(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        key = self.state / "key"
+        key.write_text("SECRET-key-marker" * 4, encoding="utf-8")
+        denied = PermissionError(13, "denied", str(key))
+        real_read, real_stat = Path.read_text, os.stat
+
+        def read(path, *a, **kw):
+            if Path(path) == key:
+                raise denied
+            return real_read(path, *a, **kw)
+
+        def stat(path, *a, **kw):
+            if Path(os.fspath(path)) == key:
+                raise denied
+            return real_stat(path, *a, **kw)
+        with mock.patch.object(Path, "read_text", read):
+            code, out, err, _ = self._check()
+        self.assertEqual(code, 1)
+        self.assertIn("cannot be used: it cannot be read (PermissionError).", self._key_line(out)[0])
+        with mock.patch.object(server.os, "stat", stat):
+            code, out, err, _ = self._check()
+        self.assertEqual(code, 1)
+        self.assertIn("cannot be used: it cannot be looked at (PermissionError).", self._key_line(out)[0])
+        self.assertNotIn("none yet", out)
+        self.assertNotIn("marker", out + err)
+
+    # ---- settings that cannot be read (second review)
+
+    def test_config_file_that_cannot_be_read_ends_with_2_for_every_way_of_starting(self):
+        folder = self.state / "a-folder-not-a-file.toml"
+        folder.mkdir(parents=True)
+        for argv in (("--check",), ("--show-config",), ("--new-key",), ()):
+            with self.subTest(argv=argv):
+                code, out, err, asked = self._check(env={"ORCA_DUET_CONFIG": str(folder)}, argv=argv)
+                self.assertEqual((code, out, asked), (2, "", []))
+                self.assertRegex(err, r"\AConfig error: cannot read .*a-folder-not-a-file\.toml \(\w+Error\)\n\Z")
+        self.assertFalse((self.state / "key").exists())
+
+    def test_config_file_without_access_is_a_config_error_and_shows_no_contents(self):
+        cfg = self.state / "c.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text('orchestrator = "SECRET-config-marker"\n', encoding="utf-8")
+        denied = PermissionError(13, "denied SECRET-config-marker", str(cfg))
+        for what in ("read_text", "exists"):
+            real = getattr(Path, what)
+
+            def fail(path, *a, _real=real, **kw):
+                if Path(path) == cfg:
+                    raise denied
+                return _real(path, *a, **kw)
+            with self.subTest(what), mock.patch.object(Path, what, fail):
+                with self.assertRaises(server.ConfigError) as cm:
+                    server.load_config(str(cfg), env={})
+                self.assertEqual(str(cm.exception), f"cannot read {cfg} (PermissionError)")
+
+    # ---- host (second review)
+
+    def test_host_must_be_a_host_name_or_an_ip_address(self):
+        for good in ("127.0.0.1", "localhost", "0.0.0.0", "::1", "::", "192.168.1.5", "my-pc.example-tailnet.ts.net",
+                     "MY-PC", "fe80::1"):
+            with self.subTest(good=good):
+                self.assertEqual(test_config(host=good).host, good)
+        for bad in ("http://user:SECRET-host-marker@host.test:8791/x", "user:SECRET-host-marker@host.test",
+                    "host.test:8791", "host.test/SECRET-host-marker", "", " 127.0.0.1", "127.0.0.1 ", "[::1]",
+                    "a b", "host_name.test", "-x.test", "x-.test", "*.test", "a..b", "x" * 254, 8791, None, True,
+                    ["127.0.0.1"], "127.0.0.1\n"):
+            with self.subTest(bad=repr(bad)[:30]), self.assertRaises(server.ConfigError) as cm:
+                test_config(host=bad)
+            self.assertIn("host must be a host name or an IP address", str(cm.exception))
+            self.assertNotIn("marker", str(cm.exception))
+            self.assertNotIn("host.test", str(cm.exception))
+        for bad_port in (True, False, "8791", 0, 65536, 8791.0):       # a yes/no is not a port number
+            with self.subTest(port=repr(bad_port)), self.assertRaises(server.ConfigError):
+                test_config(port=bad_port)
+
+    def test_bad_host_ends_with_2_and_its_value_is_never_printed(self):
+        bad = "http://someone:SECRET-host-marker@elsewhere.test:8791/mcp"
+        for argv in (("--check",), ("--show-config",), ()):
+            with self.subTest(argv=argv):
+                code, out, err, asked = self._check(env={"ORCA_DUET_HOST": bad}, argv=argv)
+                self.assertEqual((code, out, asked), (2, "", []))
+                self.assertIn("Config error: host must be a host name or an IP address", err)
+                self.assertNotIn("marker", err)
+                self.assertNotIn("elsewhere", err)
+
+    def test_the_note_about_a_wide_host_does_not_say_listening(self):
+        """The note comes before the port is opened. Only serve() may say that the server listens."""
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.env | {"ORCA_DUET_HOST": "0.0.0.0"}), \
+                mock.patch.object(server, "serve", return_value=1) as serve, mock.patch.object(server, "build_app"), \
+                mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", out):
+            os.environ.pop("ORCA_AGENT_SESSION_ID", None)
+            try:
+                self.assertEqual(server.main([]), 1)             # the start failed (serve says so, not main)
+            finally:
+                server.configure(test_config())
+        serve.assert_called_once()
+        self.assertIn("Warning: host is set to 0.0.0.0, which is not only this computer. If the server starts "
+                      "there, the key is the only protection.", err.getvalue())
+        self.assertNotIn("listening", out.getvalue() + err.getvalue())
 
 
 class KeyReplacementTest(unittest.TestCase):
@@ -2443,6 +2738,32 @@ class DoorDocsTest(unittest.TestCase):
         for ph in (f"`{server.ORIGIN_OTHER}`", "Invalid Content-Type header (value not shown)",
                    "A key file that is there but empty now stops the start"):
             self.assertIn(ph, log)
+
+
+class CheckDocsTest(unittest.TestCase):
+    """What both READMEs and the changelog say about --check, the three one-off options and `host`."""
+
+    HERE = Path(__file__).resolve().parent
+    SAYS = {"README.md": ("only one of them can be given", "`no_key`, or `locked` while its door is locked",
+                          "it connects to nothing", "`host` is a host name or an IP address and nothing else",
+                          "or has a folder in its place is a `FAIL`", "and in `settings` where they come",
+                          "and the address belongs to this computer"),
+            "README.ja.md": ("一緒には指定できません", "`no_key` か、締め出しの間なら `locked`", "どこにもつながず",
+                             "ホスト名か IP アドレスだけ", "のどれかなら `FAIL`", "`settings` の欄に",
+                             "その住所がこの PC の物である時だけ"),
+            "CHANGELOG.md": ("cannot be combined", "**`host` must be a host name or an IP address.**",
+                             "is a `Config error` with exit code 2", "and only to this computer",
+                             "`Warning: host is set to ...`")}
+
+    def test_documents_say_what_the_code_does(self):
+        for name, phrases in self.SAYS.items():
+            text = (self.HERE / name).read_text(encoding="utf-8")
+            for ph in phrases:
+                with self.subTest(doc=name, phrase=ph):
+                    self.assertIn(ph, text)
+        src = (self.HERE / "server.py").read_text(encoding="utf-8")
+        self.assertIn('print(f"Warning: host is set to {CFG.host}', src)
+        self.assertNotIn("Warning: listening on", src)
 
 
 class OriginOfFilesTest(_Base):
