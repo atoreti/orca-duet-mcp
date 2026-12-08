@@ -129,8 +129,20 @@ virtual environment), start the server. Your key, config file and sent list are 
   (time, number of requests, the reason in fixed words; never the key, the URL, a header or a body). Refusals
   are added up: at most one line a minute, and one in ten minutes while they all came without a key.
 - `calls.log` has a new field `origin` on tool calls that passed the key: `null` without an `Origin` header,
-  else a short plain form of its value. Nothing is refused because of it; it is a record to find out what
-  claude.ai sends. **If your own program reads `calls.log`, it will see this extra field.**
+  `""` for an empty one, `"null"` for the word `null`, the value itself when it is a plain origin (scheme,
+  host and maybe a port, at most 80 characters), and the fixed mark `(other: not kept)` for anything else, of
+  which nothing is kept. Nothing is refused because of it; it is a record to find out what claude.ai sends.
+  **If your own program reads `calls.log`, it will see this extra field.**
+- The warning the MCP package prints when it refuses a request for its `Content-Type` (also `Host` and
+  `Origin`, if those checks are ever on) no longer shows the value of that header:
+  `Invalid Content-Type header (value not shown)`. Before, the value a client sent was printed whole on the
+  screen of the server.
+- **The key file is made and replaced in one step.** Several starts at the same moment now end with one and
+  the same key (before, each could write its own and hold a key that was no longer in the file). `--new-key`
+  writes the new key next to the old file and puts it in its place, so a start never reads an empty or
+  half-written key. **A key file that is there but empty now stops the start** with `Key file error: ...`
+  instead of being filled with a new key without a word; make one with `python server.py --new-key`. The door
+  cannot be built with an empty key.
 
 ### Documentation
 

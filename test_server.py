@@ -1670,17 +1670,51 @@ class GateTest(unittest.TestCase):
         self.assertIsNone(rec["origin"])
         self.assertNotIn("marker", raw)
 
-    def test_origin_is_cut_and_only_plain_characters_are_kept(self):
-        rec, raw = self._logged_by_the_app({"Origin": "https://" + "a" * 300})
-        self.assertEqual(rec["origin"], ("https://" + "a" * 300)[:80] + "...")
-        self.assertEqual(server.origin_for_log([(b"Origin", b"https://ex ample\x7f\xe3\x81\x82\t.test")]),
-                         "https://ex?ample?????.test")
+    def test_a_plain_origin_is_kept_as_it_is(self):
+        for origin in ("https://claude.ai", "http://localhost:3000", "https://[::1]:8443", "https://a.b-c.example:65535",
+                       "HTTPS://Example.COM", "chrome-extension://abcdefghijklmnopabcdefghijklmnop", "http://10.0.0.7",
+                       "https://" + "a" * 72):                                   # 80 characters: the longest kept
+            with self.subTest(origin=origin):
+                rec, _ = self._logged_by_the_app({"Origin": origin})
+                self.assertEqual(rec["origin"], origin)
+
+    def test_anything_that_is_not_a_plain_origin_is_a_fixed_mark_with_nothing_of_the_value(self):
+        """A URL with a user name, a path or a query, or free text, may carry something secret (a token of
+        another service, a name). Nothing of such a value is written, not even its beginning."""
+        self.assertEqual(server.ORIGIN_OTHER, "(other: not kept)")
+        for odd in ("https://someone:PASS-marker@host.test", "https://host.test/path-marker",
+                    "https://host.test/?token=QUERY-marker", "https://host.test#frag-marker", "https://host.test/",
+                    "Bearer TOKEN-marker", "token-marker", "https://" + "a" * 73, "https://" + "a" * 300,
+                    "https://ex ample-marker.test", "https://host-marker.test:", "https://host-marker.test:123456",
+                    "://host-marker.test", "https://", "https://-marker.test", "null-marker", "NULL", "*",
+                    "https://host-marker.test,https://other.test", "https://host_marker.test"):
+            with self.subTest(origin=odd[:40]):
+                rec, raw = self._logged_by_the_app({"Origin": odd})
+                self.assertEqual(rec["origin"], "(other: not kept)")
+                self.assertNotIn("marker", raw)
+                self.assertNotIn("aaaa", raw)
+                self.assertNotIn("host", raw)
+        # bytes that are not ASCII, control characters, two Origin headers
+        for headers in ([(b"origin", b"https://ex\xe3\x81\x82ample.test")], [(b"Origin", b"https://a\tb.test")],
+                        [(b"origin", b"https://a.test"), (b"Origin", b"https://b.test")],
+                        [(b"origin", b""), (b"origin", b"null")]):
+            self.assertEqual(server.origin_for_log(headers), "(other: not kept)")
+        # the five kinds can be told apart in the log
+        kinds = [server.origin_for_log(h) for h in ([], [(b"origin", b"")], [(b"origin", b"null")],
+                                                    [(b"origin", b"https://claude.ai")], [(b"origin", b"x y")])]
+        self.assertEqual(kinds, [None, "", "null", "https://claude.ai", "(other: not kept)"])
 
     def test_origin_that_holds_the_key_is_not_kept_and_no_other_header_is(self):
+        looks_plain = b"https://" + b"k" * 64          # a plain origin by its form, but it is the key
+        self.assertEqual(server.origin_for_log([(b"origin", looks_plain)]), looks_plain.decode())
+        self.assertEqual(server.origin_for_log([(b"origin", looks_plain)], key=b"k" * 64), "(other: not kept)")
         rec, raw = self._logged_by_the_app({"Origin": "https://x.test/?k=" + self.key, "Cookie": "cookie-marker",
                                             "User-Agent": "agent-marker", "X-Forwarded-For": "203.0.113.9",
                                             "Referer": "https://referer-marker.test/"})
-        self.assertEqual(rec["origin"], "(not kept: it contained the key)")
+        self.assertEqual(rec["origin"], "(other: not kept)")
+        rec, raw2 = self._logged_by_the_app({"Origin": "https://" + self.key})
+        self.assertEqual(rec["origin"], "(other: not kept)")
+        raw += raw2
         for marker in (self.key, "marker", "203.0.113.9", "Bearer"):
             self.assertNotIn(marker, raw)
         self.assertEqual(sorted(rec), ["at", "ok", "origin", "tool"])
@@ -1703,6 +1737,62 @@ class GateTest(unittest.TestCase):
         rec, _ = self._logged_by_the_app({})
         self.assertIsNone(rec["origin"])
         self.assertIs(server._ORIGIN.get(), server._NO_REQUEST)
+
+    def test_origin_is_put_back_after_each_request_in_one_and_the_same_task(self):
+        """Two requests and a call outside a request, one after the other in ONE task (a test client would run
+        each request in a task of its own and hide a value that is left behind)."""
+        seen, log = [], server.CFG.log_file
+        if log.exists():
+            log.unlink()
+
+        async def app(scope, receive, send):
+            seen.append(server._ORIGIN.get())
+            server.log_call("probe", True)
+            if scope.get("path") == "/boom":
+                raise RuntimeError("the app failed")
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        gate = server.BearerGate(app, self.key, server.AuthLimiter(3, 60, 300), self.notices)
+
+        def scope(path="/mcp", origin=None):
+            headers = [(b"authorization", b"Bearer " + self.key.encode())]
+            return {"type": "http", "method": "POST", "path": path, "query_string": b"",
+                    "headers": headers + ([(b"origin", origin)] if origin is not None else [])}
+
+        async def nothing(*_):
+            return None
+
+        async def run():
+            between = []
+            await gate(scope(origin=b"https://first.test"), nothing, nothing)
+            between.append(server._ORIGIN.get())
+            server.log_call("outside", True)                       # a call that belongs to no request
+            with self.assertRaises(RuntimeError):
+                await gate(scope("/boom", b"https://second.test"), nothing, nothing)
+            between.append(server._ORIGIN.get())                    # put back although the app raised
+            await gate(scope(), nothing, nothing)                   # a request without an Origin
+            between.append(server._ORIGIN.get())
+            outer = server._ORIGIN.set("outer value")               # what was there before is what comes back
+            await gate(scope(origin=b"https://third.test"), nothing, nothing)
+            between.append(server._ORIGIN.get())
+            server._ORIGIN.reset(outer)
+            return between
+
+        between = asyncio.run(run())
+        self.assertEqual(seen, ["https://first.test", "https://second.test", None, "https://third.test"])
+        self.assertEqual(between, [server._NO_REQUEST, server._NO_REQUEST, server._NO_REQUEST, "outer value"])
+        recs = [json.loads(ln) for ln in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(r["tool"], r.get("origin", "no field")) for r in recs],
+                         [("probe", "https://first.test"), ("outside", "no field"), ("probe", "https://second.test"),
+                          ("probe", None), ("probe", "https://third.test")])
+
+    def test_a_door_cannot_be_built_with_an_empty_key(self):
+        """With an empty key, a request that says only "Authorization: Bearer " would hold the right key."""
+        for empty in ("", "   ", "\n", None):
+            with self.subTest(key=repr(empty)), self.assertRaises(ValueError):
+                server.BearerGate(self._inner_app, empty)
+        self.assertEqual(self.client.post("/mcp", headers={"Authorization": "Bearer "}).status_code, 401)
 
     def test_missing_key_does_not_lock(self):
         for _ in range(10):
@@ -2324,6 +2414,37 @@ class RemovalDocsTest(unittest.TestCase):
             self.assertIsNone(re.search(r"(?m)^\s*(rm |rmdir |del |Remove-Item )", text), name)
 
 
+class DoorDocsTest(unittest.TestCase):
+    """What both READMEs say about the Origin record, the lock and the key file, held against the code."""
+
+    HERE = Path(__file__).resolve().parent
+    SAYS = {"README.md": ("With the default settings, and when that one old key is the only wrong key",
+                          "With `auth_fail_limit = 1`, one wrong key is enough to lock",
+                          "may be claude.ai retrying one key by itself",
+                          "The lines do not say which key was sent or who sent it",
+                          "Key file error: ... it is empty", "never starts with an empty key",
+                          "which is one of five things", "at most 80 characters"),
+            "README.ja.md": ("既定の設定で、正しくない鍵がその古い鍵1本だけなら", "`auth_fail_limit` を 1 にしている時は",
+                             "自分で試し直した可能性があります", "どの鍵が送られたか・誰が送ったかは残らない",
+                             "Key file error: ... it is empty", "空の鍵のままサーバーが起動することはありません",
+                             "値は5つのどれか", "80文字まで")}
+
+    def test_readmes_say_what_the_code_does(self):
+        self.assertEqual(server.ORIGIN_MAX, 80)
+        for name, phrases in self.SAYS.items():
+            text = (self.HERE / name).read_text(encoding="utf-8")
+            for ph in phrases + (f"`{server.ORIGIN_OTHER}`",):
+                with self.subTest(doc=name, phrase=ph):
+                    self.assertIn(ph, text)
+            # the old, too certain wordings are gone
+            for gone in ("are claude.ai retrying one key by itself", "試し直した印で", "replaced by `?`", "`?` に置き換え"):
+                self.assertNotIn(gone, text)
+        log = (self.HERE / "CHANGELOG.md").read_text(encoding="utf-8")
+        for ph in (f"`{server.ORIGIN_OTHER}`", "Invalid Content-Type header (value not shown)",
+                   "A key file that is there but empty now stops the start"):
+            self.assertIn(ph, log)
+
+
 class OriginOfFilesTest(_Base):
     """What the READMEs give as the way to tell this tool's files, and the reason they give for looking,
     checked against what the code really writes."""
@@ -2374,6 +2495,226 @@ class OriginOfFilesTest(_Base):
         for f in (server.CFG.log_file, server.CFG.error_file, server.CFG.sent_file):
             lines = f.read_text(encoding="utf-8").splitlines()
             self.assertEqual((lines[0], len(lines)), (foreign.strip(), 2), f.name)
+
+
+class HeaderValuesInWarningsTest(_Base):
+    """The MCP package writes a header it refuses into its warning as it came. After build_mcp() that warning
+    has its fixed words only."""
+
+    MARK = "text/plain; boundary=SECRET-header-marker"
+
+    def setUp(self):
+        import io
+        import logging
+        super().setUp()
+        server.build_mcp()
+        self.logger = logging.getLogger("mcp.server.transport_security")
+        self.stream = io.StringIO()
+        self.handler = logging.StreamHandler(self.stream)
+        self.logger.addHandler(self.handler)
+        self.addCleanup(self.logger.removeHandler, self.handler)
+
+    def test_the_real_check_of_the_package_prints_no_value(self):
+        from mcp.server.transport_security import TransportSecurityMiddleware
+        mw = TransportSecurityMiddleware()
+        self.assertFalse(mw._validate_content_type(self.MARK))
+        self.assertFalse(mw._validate_content_type(None))
+        self.assertTrue(mw._validate_content_type("application/json"))
+        printed = self.stream.getvalue()
+        self.assertEqual(printed.splitlines(), ["Invalid Content-Type header (value not shown)",
+                                                "Missing Content-Type header in POST request"])
+        self.assertNotIn("marker", printed)
+
+    def test_every_form_of_message_loses_its_value(self):
+        for msg, args, want in (
+                (f"Invalid Host header: {self.MARK}", (), "Invalid Host header (value not shown)"),
+                (f"Invalid Origin header: https://x.test/?{self.MARK}", (), "Invalid Origin header (value not shown)"),
+                ("Invalid Content-Type header: %s", (self.MARK,), "Invalid Content-Type header (value not shown)"),
+                ("Missing Host header in request", (), "Missing Host header in request"),
+                ("Something new about %s", (self.MARK,),
+                 "A request was refused by a check of the MCP package (value not shown)"),
+                (f"Something new {self.MARK}", (), "A request was refused by a check of the MCP package (value not shown)"),
+                ("Broken format %s %s", (self.MARK,),
+                 "A request was refused by a check of the MCP package (value not shown)")):
+            self.stream.seek(0)
+            self.stream.truncate()
+            with self.subTest(msg=msg[:30]):
+                self.logger.warning(msg, *args)
+                self.assertEqual(self.stream.getvalue().strip(), want)
+
+    def test_the_filter_is_there_once_however_often_the_server_is_built(self):
+        server.build_mcp()
+        server.build_mcp()
+        self.assertEqual(len([f for f in self.logger.filters if isinstance(f, server._NoHeaderValues)]), 1)
+
+
+class KeyFileTest(_Base):
+    """Making and replacing the key file when several do it at the same moment, and a key file that cannot
+    be used."""
+
+    def setUp(self):
+        import tempfile
+        self._dir = tempfile.TemporaryDirectory(prefix="orca-duet-key-", dir=_TMP)
+        server.configure(test_config(state_dir=str(Path(self._dir.name) / "state")))
+        self.kf = server.CFG.key_file
+
+    def tearDown(self):
+        server.configure(test_config())
+        self._dir.cleanup()
+
+    def _together(self, n, fn):
+        """Run fn in n threads that all start at the same moment; return what each returned or raised."""
+        import threading
+        gate, out = threading.Barrier(n), [None] * n
+
+        def run(i):
+            gate.wait()
+            try:
+                out[i] = fn()
+            except BaseException as e:  # noqa: BLE001
+                out[i] = e
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        return out
+
+    def test_starts_at_the_same_moment_all_get_one_and_the_same_key(self):
+        import itertools
+        import time
+        count, real = itertools.count(), server.secrets.token_urlsafe
+
+        def slow_key(n):
+            time.sleep(0.05)                 # makes the gap between "is there a key?" and "write it" wide
+            return f"key-{next(count):02d}-" + real(n)
+
+        for _ in range(5):
+            if self.kf.exists():
+                self.kf.unlink()
+            with mock.patch.object(server.secrets, "token_urlsafe", slow_key):
+                got = self._together(8, server.ensure_key)
+            self.assertEqual(len(set(got)), 1, got)                       # nobody holds a key of their own
+            self.assertIsInstance(got[0], str)
+            self.assertEqual(self.kf.read_text(encoding="utf-8"), got[0])  # and it is the one in the file
+            self.assertEqual(sorted(p.name for p in self.kf.parent.iterdir()), ["key"])
+
+    def test_a_start_waits_for_the_one_that_is_just_writing_the_key(self):
+        import threading
+        import time
+        self.kf.parent.mkdir(parents=True)
+        self.kf.write_text("", encoding="utf-8")                # made by another start, not yet filled
+
+        def fill():
+            time.sleep(0.3)
+            self.kf.write_text("the-key-of-the-other-start", encoding="utf-8", newline="\n")
+        t = threading.Thread(target=fill)
+        t.start()
+        try:
+            self.assertEqual(server.ensure_key(), "the-key-of-the-other-start")
+        finally:
+            t.join()
+
+    def test_an_empty_key_file_is_an_error_and_is_not_overwritten(self):
+        self.kf.parent.mkdir(parents=True)
+        for content in ("", "  \n\n"):
+            self.kf.write_text(content, encoding="utf-8", newline="\n")
+            with self.subTest(content=repr(content)), mock.patch.object(server, "KEY_WAIT_SEC", 0.2):
+                with self.assertRaises(server.KeyFileError) as cm:
+                    server.ensure_key()
+                self.assertIn("it is empty", str(cm.exception))
+                self.assertIn("--new-key", str(cm.exception))
+                self.assertEqual(self.kf.read_text(encoding="utf-8"), content)      # left as it was
+        # --new-key is the way out, and then the start works
+        new = server.ensure_key(rotate=True)
+        self.assertRegex(new, r"\A[A-Za-z0-9_-]{64}\Z")
+        self.assertEqual(server.ensure_key(), new)
+
+    def test_a_key_file_that_cannot_be_read_is_an_error_without_its_contents(self):
+        self.kf.parent.mkdir(parents=True)
+        self.kf.mkdir()                                          # a folder where the key file should be
+        with mock.patch.object(server, "KEY_WAIT_SEC", 0.2), self.assertRaises(server.KeyFileError) as cm:
+            server.ensure_key()
+        self.assertIn("cannot be read", str(cm.exception))
+        self.kf.rmdir()
+        self.kf.write_bytes(b"\xff\xfe\x00not text SECRET-bytes-marker")
+        with self.assertRaises(server.KeyFileError) as cm:
+            server.ensure_key()
+        self.assertIn("is not a text file", str(cm.exception))
+        self.assertNotIn("marker", str(cm.exception))
+
+    def test_the_start_stops_with_one_line_when_the_key_file_cannot_be_used(self):
+        import io
+        self.kf.parent.mkdir(parents=True)
+        self.kf.write_text("", encoding="utf-8")
+        err, env = io.StringIO(), {"ORCA_DUET_STATE_DIR": str(self.kf.parent), "ORCA_DUET_ORCHESTRATOR": ORCH,
+                                   "ORCA_DUET_ORCA_EXE": sys.executable, "ORCA_DUET_CONFIG": ""}
+        keep = {k: v for k, v in os.environ.items() if not k.startswith(("ORCA_DUET_", "ORCA_AGENT_"))}
+        with mock.patch.dict(os.environ, keep | env, clear=True), mock.patch.object(sys, "stderr", err), \
+                mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(server, "KEY_WAIT_SEC", 0.2), \
+                mock.patch.object(server, "serve") as serve, mock.patch.object(server, "build_app") as build:
+            self.assertEqual(server.main([]), 1)
+        serve.assert_not_called()
+        build.assert_not_called()
+        self.assertIn("Key file error: the key file", err.getvalue())
+        self.assertIn("it is empty", err.getvalue())
+        self.assertEqual(self.kf.read_text(encoding="utf-8"), "")
+
+    def test_a_new_key_takes_the_place_of_the_old_one_in_one_step(self):
+        old = server.ensure_key()
+        replaced = []
+        real = os.replace
+
+        def spy(src, dst):
+            # at the moment of the swap: the old file still holds the old key, the new one is complete
+            replaced.append((Path(dst).read_text(encoding="utf-8"), Path(src).read_text(encoding="utf-8"),
+                             Path(src).parent == Path(dst).parent))
+            return real(src, dst)
+        with mock.patch.object(server.os, "replace", spy):
+            new = server.ensure_key(rotate=True)
+        self.assertEqual(replaced, [(old, new, True)])
+        self.assertNotEqual(new, old)
+        self.assertEqual(self.kf.read_text(encoding="utf-8"), new)
+        self.assertEqual(sorted(p.name for p in self.kf.parent.iterdir()), ["key"])        # no file left over
+        if os.name != "nt":
+            self.assertEqual(self.kf.stat().st_mode & 0o777, 0o600)
+
+    def test_a_new_key_that_cannot_be_put_in_place_leaves_the_old_key_and_no_other_file(self):
+        import io
+        old = server.ensure_key()
+        err, env = io.StringIO(), {"ORCA_DUET_STATE_DIR": str(self.kf.parent), "ORCA_DUET_ORCHESTRATOR": ORCH,
+                                   "ORCA_DUET_CONFIG": ""}
+        keep = {k: v for k, v in os.environ.items() if not k.startswith("ORCA_DUET_")}
+        with mock.patch.dict(os.environ, keep | env, clear=True), mock.patch.object(sys, "stderr", err), \
+                mock.patch.object(sys, "stdout", io.StringIO()) as out, mock.patch.object(server, "KEY_WAIT_SEC", 0.2), \
+                mock.patch.object(server.os, "replace", side_effect=PermissionError(13, "in use", str(self.kf))):
+            self.assertEqual(server.main(["--new-key"]), 1)
+        self.assertIn("The key was not changed", err.getvalue())
+        self.assertNotIn("Made a new key", out.getvalue())
+        self.assertEqual(self.kf.read_text(encoding="utf-8"), old)
+        self.assertEqual(sorted(p.name for p in self.kf.parent.iterdir()), ["key"])
+
+    def test_readers_never_see_an_empty_or_half_key_while_it_is_replaced(self):
+        import threading
+        first = server.ensure_key()
+        stop, seen, made = threading.Event(), set(), [first]
+
+        def read():
+            while not stop.is_set():
+                seen.add(server.ensure_key())
+        readers = [threading.Thread(target=read) for _ in range(4)]
+        for t in readers:
+            t.start()
+        try:
+            for _ in range(40):
+                made.append(server.ensure_key(rotate=True))
+        finally:
+            stop.set()
+            for t in readers:
+                t.join(30)
+        self.assertTrue(seen)
+        self.assertLessEqual(seen, set(made))            # every key that was read is one that was made, whole
+        self.assertEqual(server.ensure_key(), made[-1])
 
 
 HOME = str(Path.home())

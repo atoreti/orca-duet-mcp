@@ -363,10 +363,16 @@ class OriginRecordTest(_Live):
         self.assertIn("origin", last)
         self.assertIsNone(last["origin"])
 
-    def test_any_origin_is_served_and_only_a_short_plain_form_is_kept(self):
-        odd = "https://" + "x" * 200 + ".example"
-        self.assertIn("Choose the release date", self.srv.call("show_item", http_headers={"Origin": odd}, bot=LEAD, number=1))
-        self.assertEqual(self._last()["origin"], odd[:80] + "...")
+    def test_any_origin_is_served_and_only_a_plain_origin_is_kept(self):
+        for odd in ("https://" + "x" * 200 + ".example", "https://someone:PASS-marker@host.example/path-marker?t=1",
+                    "free text with a TOKEN-marker"):
+            self.assertIn("Choose the release date",
+                          self.srv.call("show_item", http_headers={"Origin": odd}, bot=LEAD, number=1))
+            self.assertEqual(self._last()["origin"], "(other: not kept)")
+        self.assertNotIn("marker", self.srv.log_text() + self.srv.output())
+        self.assertNotIn("xxxx", self.srv.log_text() + self.srv.output())
+        self.srv.call("list_needs_you", http_headers={"Origin": "http://localhost:6274"})
+        self.assertEqual(self._last()["origin"], "http://localhost:6274")
         self.srv.call("read_replies", http_headers={"Origin": "null", "Referer": "https://referer-marker.test/",
                                                     "Cookie": "cookie-marker=1", "User-Agent": "agent-marker"})
         self.assertEqual(self._last()["origin"], "null")
@@ -385,6 +391,73 @@ class OriginRecordTest(_Live):
         self.assertIn("Refused", out)
         last = self._last()
         self.assertEqual((last["tool"], last["origin"]), ("wait_reply", "https://claude.ai"))
+
+
+class HeaderValuesOnScreenTest(_Live):
+    """What a client puts into a header must not show up on the screen of the server or in its logs, also
+    for a request that holds the right key and is refused further in, by the MCP package."""
+
+    def _post(self, headers: dict):
+        req = urllib.request.Request(self.srv.url, data=INIT, method="POST", headers={
+            "accept": "application/json, text/event-stream", "authorization": "Bearer " + self.srv.key, **headers})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def test_refused_content_type_is_not_printed(self):
+        before = self.srv.output()
+        self.assertEqual(self._post({"content-type": "text/plain; charset=SECRET-ctype-marker"}), 400)
+        self.assertEqual(self._post({"content-type": "application/json", "origin": "https://o.test/?SECRET-origin-marker",
+                                     "host": "secret-host-marker.test", "x-anything": "SECRET-x-marker",
+                                     "user-agent": "SECRET-agent-marker"}), 200)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and "Invalid Content-Type header" not in self.srv.output():
+            time.sleep(0.1)
+        printed = self.srv.output()[len(before):]
+        self.assertIn("Invalid Content-Type header (value not shown)", printed)   # the package did refuse it
+        everything = self.srv.output() + self.srv.log_text()
+        self.assertNotIn("marker", everything.lower())
+        self.assertNotIn("text/plain", everything)
+
+
+class SameMomentKeyTest(unittest.TestCase):
+    """Several processes that ask for the key of one new state folder at the same moment (as two servers
+    started together do) all end up with the key that is in the file."""
+
+    SCRIPT = (
+        "import hashlib, os, sys, time\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import server\n"
+        "server.configure(server.Config(orchestrator='Lead', state_dir=sys.argv[2]))\n"
+        "open(os.path.join(sys.argv[3], 'ready-%d' % os.getpid()), 'w').close()\n"
+        "while not os.path.exists(os.path.join(sys.argv[3], 'go')):\n"
+        "    time.sleep(0.001)\n"
+        "print(hashlib.sha256(server.ensure_key().encode()).hexdigest())\n")
+
+    def test_processes_started_together_share_one_key(self):
+        import hashlib
+        n = 6
+        for _ in range(3):
+            tmp = Path(tempfile.mkdtemp(prefix="orca-duet-e2e-key-"))
+            try:
+                state, flags = tmp / "state", tmp / "flags"
+                flags.mkdir()
+                procs = [subprocess.Popen([sys.executable, "-c", self.SCRIPT, str(HERE), str(state), str(flags)],
+                                          env=clean_env() | {"PYTHONDONTWRITEBYTECODE": "1"}, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, encoding="utf-8") for _ in range(n)]
+                deadline = time.monotonic() + 60
+                while len(list(flags.glob("ready-*"))) < n and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                (flags / "go").write_text("", encoding="utf-8")            # all of them go on at once
+                outs = [p.communicate(timeout=60) for p in procs]
+                self.assertEqual([p.returncode for p in procs], [0] * n, outs)
+                in_file = hashlib.sha256((state / "key").read_text(encoding="utf-8").strip().encode()).hexdigest()
+                self.assertEqual({o[0].strip() for o in outs}, {in_file})
+                self.assertEqual(sorted(x.name for x in state.iterdir()), ["key"])
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
 
 
 class ToolsTest(_Live):

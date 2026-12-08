@@ -22,6 +22,7 @@ import hmac
 import http.client
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -452,14 +453,82 @@ SEND_LIMITER = SendLimiter(CFG.send_limit_per_hour)
 
 # ---------------------------------------------------------------- key and log
 
+class KeyFileError(RuntimeError):
+    """The key file cannot be used. The message names the file and the reason, never the key."""
+
+
+# How long a start waits for another start that has made the key file and is just writing the key into it,
+# and how long a replacement waits for a reader to let go of the old file (Windows).
+KEY_WAIT_SEC = 2.0
+
+
+def _write_new(path: Path, key: str) -> None:
+    """Make `path` with the key in it. Fails with FileExistsError when there is such a file already, so two
+    writers cannot both think they made it. Only the owner may read it, from the first moment (POSIX)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f.write(key)
+
+
 def ensure_key(rotate: bool = False) -> str:
+    """The key of this server. Never returns an empty key.
+
+    First start: the file is made in one step that fails when it already exists, so of several starts at the
+    same moment only one writes a key and the others read that one.
+    rotate (--new-key): the new key is written to a file of its own next to the old one and then put in its
+    place in one step, so a reader sees the old key or the new one, never an empty or half-written file.
+    A key file that is there but empty (or cannot be read) is an error, not a reason to write a new key: the
+    one who made it may be about to fill it."""
     kf = CFG.key_file
     kf.parent.mkdir(parents=True, exist_ok=True)
-    if rotate or not kf.exists() or not kf.read_text(encoding="utf-8").strip():
-        kf.write_text(secrets.token_urlsafe(48), encoding="utf-8", newline="\n")
-        if os.name != "nt":
-            os.chmod(kf, 0o600)
-    return kf.read_text(encoding="utf-8").strip()
+    if rotate:
+        key = secrets.token_urlsafe(48)
+        tmp = kf.with_name(f"{kf.name}.{secrets.token_hex(8)}.tmp")
+        _write_new(tmp, key)
+        try:
+            deadline = time.monotonic() + KEY_WAIT_SEC
+            while True:
+                try:
+                    os.replace(tmp, kf)
+                    break
+                except PermissionError:      # Windows: someone is reading the old file right now
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        return key
+    try:
+        key = secrets.token_urlsafe(48)
+        _write_new(kf, key)
+        return key
+    except FileExistsError:
+        pass
+    except OSError:
+        # Windows answers "permission denied" when a folder is in the place of the file. Something is there:
+        # go on to reading it, which ends in a KeyFileError that says so. Nothing there: the folder cannot be
+        # written to, and that is the caller's error to report.
+        if not os.path.lexists(kf):
+            raise
+    deadline = time.monotonic() + KEY_WAIT_SEC
+    while True:
+        try:
+            key = kf.read_text(encoding="utf-8").strip()
+            why = "it is empty"
+        except UnicodeDecodeError:
+            raise KeyFileError(f"the key file {kf} is not a text file") from None
+        except OSError as e:
+            key, why = "", f"it cannot be read ({type(e).__name__})"
+        if key:
+            return key
+        if time.monotonic() >= deadline:
+            raise KeyFileError(f"the key file {kf} cannot be used: {why}. If no other copy of this server is "
+                               f"starting right now, make a new key with `python server.py --new-key`")
+        time.sleep(0.05)
 
 
 # The Origin header of the request that is being handled, for calls.log. Set by the door for requests that
@@ -467,23 +536,39 @@ def ensure_key(rotate: bool = False) -> str:
 _NO_REQUEST = object()
 _ORIGIN: contextvars.ContextVar = contextvars.ContextVar("orca_duet_origin", default=_NO_REQUEST)
 ORIGIN_MAX = 80
-_ORIGIN_PLAIN_RE = re.compile(r"[^\x21-\x7e]")
+ORIGIN_OTHER = "(other: not kept)"
+# An origin as a browser sends it: scheme "://" host, and a port when it is not the usual one. No user name,
+# no path, no query, no fragment.
+_ORIGIN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,30}://"
+                        r"(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]{2,45}\])"
+                        r"(?::[0-9]{1,5})?")
 
 
 def origin_for_log(headers, key: bytes = b"") -> str | None:
-    """What calls.log keeps of the Origin header: None when the request had none, else its value cut to
-    ORIGIN_MAX characters, with everything that is not a visible ASCII character replaced by "?".
-    A value that contains the key is not kept at all. No other header is looked at.
+    """What calls.log keeps of the Origin header. One of five things:
+    None: the request had no Origin header; "": it had an empty one; "null": the word null (what a browser
+    sends for an opaque origin); the value itself when it is a plain origin (scheme, host and maybe a port, at
+    most ORIGIN_MAX characters); ORIGIN_OTHER for anything else.
+
+    "Anything else" is never kept, not even in part: a URL with a user name, a path or a query, free text,
+    several Origin headers, or a value with the key in it may carry something secret. No other header is
+    looked at.
 
     This only records. Nothing is refused because of it: the record is there to find out, on the real route,
     whether requests from claude.ai carry an Origin at all."""
-    for k, v in headers or []:
-        if k.lower() == b"origin":
-            if key and key in v:
-                return "(not kept: it contained the key)"
-            text = _ORIGIN_PLAIN_RE.sub("?", v.decode("latin-1"))
-            return text if len(text) <= ORIGIN_MAX else text[:ORIGIN_MAX] + "..."
-    return None
+    values = [v for k, v in headers or [] if k.lower() == b"origin"]
+    if not values:
+        return None
+    if len(values) > 1:
+        return ORIGIN_OTHER
+    v = values[0]
+    if v in (b"", b"null"):
+        return v.decode("ascii")
+    if len(v) <= ORIGIN_MAX and not (key and key in v):
+        text = v.decode("latin-1")
+        if _ORIGIN_RE.fullmatch(text):
+            return text
+    return ORIGIN_OTHER
 
 
 def log_call(tool: str, ok: bool, note: str = "") -> None:
@@ -1300,10 +1385,40 @@ async def _await_wrap(tool: str, coro_fn, *a):
         return f"Failed: {public_error(tool, e)}"
 
 
+class _NoHeaderValues(logging.Filter):
+    """The MCP package checks some headers of a request itself, after the door, and puts a header it refuses
+    into its warning as it came: `Invalid Content-Type header: <value>` (mcp/server/transport_security.py).
+    That line goes to the screen of the server. This filter keeps the fixed words and drops the value, so
+    nothing a client sent is printed. Messages without a value pass as they are; one in a form this version
+    does not know is replaced as a whole."""
+    LOGGER = "mcp.server.transport_security"
+    PLAIN = ("Missing Host header in request", "Missing Content-Type header in POST request")
+    WITH_VALUE = ("Invalid Host header", "Invalid Origin header", "Invalid Content-Type header")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:  # noqa: BLE001
+            msg = ""
+        if msg not in self.PLAIN:
+            head = next((w for w in self.WITH_VALUE if msg.startswith(w + ":")),
+                        "A request was refused by a check of the MCP package")
+            record.msg, record.args = head + " (value not shown)", None
+            record.exc_info = record.exc_text = record.stack_info = None
+        return True
+
+
+def _hide_header_values() -> None:
+    lg = logging.getLogger(_NoHeaderValues.LOGGER)
+    if not any(isinstance(f, _NoHeaderValues) for f in lg.filters):
+        lg.addFilter(_NoHeaderValues())
+
+
 def build_mcp():
     from mcp.server.fastmcp import FastMCP
     from mcp.server.transport_security import TransportSecuritySettings
 
+    _hide_header_values()
     orch = CFG.orchestrator
     bots = _bots_hint()
     mcp = FastMCP(
@@ -1389,6 +1504,9 @@ class BearerGate:
     The attempt that reaches the limit still gets 401; 429 starts with the next request."""
 
     def __init__(self, app, key: str, limiter: AuthLimiter | None = None, notices: DoorNotices | None = None):
+        if not isinstance(key, str) or not key.strip():
+            # With an empty key, "Authorization: Bearer " alone would be the right key.
+            raise ValueError("the key is empty")
         self.app = app
         self._key = key.encode("utf-8")
         self.limiter = limiter or AuthLimiter(CFG.auth_fail_limit, CFG.auth_fail_window_sec, CFG.auth_lockout_sec)
@@ -1418,8 +1536,13 @@ class BearerGate:
             return await self._deny(send, 401, b'{"error":"unauthorized"}', [(b"www-authenticate", b"Bearer")])
         self.limiter.success()
         self.notices.passed()
-        _ORIGIN.set(origin_for_log(scope.get("headers"), self._key))
-        return await self.app(scope, receive, send)
+        token = _ORIGIN.set(origin_for_log(scope.get("headers"), self._key))
+        try:
+            return await self.app(scope, receive, send)
+        finally:
+            # Put back what was there, also when the app raised: code that goes on in the same task after this
+            # request (another request, a call outside any request) must not see this request's Origin.
+            _ORIGIN.reset(token)
 
     @staticmethod
     async def _deny(send, status: int, body: bytes, extra: list):
@@ -1615,7 +1738,12 @@ def main(argv=None) -> int:
         print(json.dumps(shown, ensure_ascii=False, indent=1))
         return 0
     if ns.new_key:
-        ensure_key(rotate=True)
+        try:
+            ensure_key(rotate=True)
+        except OSError as e:
+            print(f"Could not write the key file {CFG.key_file} ({type(e).__name__}). The key was not changed.",
+                  file=sys.stderr)
+            return 1
         print(f"Made a new key: {CFG.key_file} (contents not shown)")
         # The key is read once, when the server starts. Saying so here, because a new key file alone does
         # not lock anyone out.
@@ -1643,7 +1771,14 @@ def main(argv=None) -> int:
     if not _is_loopback(CFG.host):
         print(f"Warning: listening on {CFG.host}, not only on this computer. The key is the only protection.",
               file=sys.stderr)
-    key = ensure_key()
+    try:
+        key = ensure_key()
+    except KeyFileError as e:
+        print(f"Key file error: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"Key file error: the key file {CFG.key_file} could not be made ({type(e).__name__})", file=sys.stderr)
+        return 1
     # What this start uses, before the port is opened. The "listening" line comes from serve(), after it.
     print(f"orca-duet MCP {__version__}\n"
           f"Settings: {source}\n"

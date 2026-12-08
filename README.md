@@ -223,7 +223,9 @@ orca-duet MCP 0.1.1: listening on http://127.0.0.1:8791/mcp (Ctrl+C to stop).
 - **The `listening on ...` line is printed only after the port is open.** When you see it, the server is
   running; keep the tab open. If the port cannot be opened, that line does not appear, the start ends with
   `Could not start: port ... could not be opened`, and the exit code is 1.
-- The first start creates the key file in `state_dir` (`Key file: ...` shows where).
+- The first start creates the key file in `state_dir` (`Key file: ...` shows where). If a start stops with
+  `Key file error: ... it is empty` (a start that was cut off while it made the file), make a key with
+  `python server.py --new-key`; the server never starts with an empty key.
 
 Only one program can listen on a port. If another copy of this server (or anything else) already uses `port`,
 stop it first or choose another `port`. `python server.py --check` says which of the two holds the port.
@@ -366,10 +368,11 @@ with the old key in between:
 
 **If connecting fails right after a replacement**, look at the screen of the server and at the last lines of
 `calls.log`. A connector that still holds the old key gets `wrong_key` each time it tries: delete it and add it
-again with the new key. That one old key counts once for the door lock, however often claude.ai repeats it, so
-it does not lock the door by itself (in 0.1.0 a single request from such a connector did). If the lines say
-`locked`, other failed attempts reached the limit together with it, and while the door is locked even the new
-key is refused: wait `auth_lockout_sec` (default 300 seconds, 5 minutes), or stop and start the server (the lock
+again with the new key. With the default settings, and when that one old key is the only wrong key, it does
+not lock the door: the same wrong key counts once, however often it is repeated (in 0.1.0 a single request
+from such a connector did lock it). With `auth_fail_limit = 1`, one wrong key is enough to lock. If the lines
+say `locked`, the failed attempts reached the limit, and while the door is locked even the new key is
+refused: wait `auth_lockout_sec` (default 300 seconds, 5 minutes), or stop and start the server (the lock
 is kept in memory only).
 
 ### If claude.ai cannot connect
@@ -383,7 +386,7 @@ For each request, look at the last lines of `calls.log` in `state_dir`:
 |---|---|---|
 | `"tool": "(auth)"` with `"note": "wrong_key"` | The key reached the server but is not the right one | Copy the key again and paste it at once (see the clipboard note above) |
 | `"tool": "(auth)"` with `"note": "no_key"` | A request came without any key | If every try gives `no_key`, check that the key was entered as an API key for this connector (single `no_key` lines can also come from other requests, such as scanners) |
-| `"tool": "(auth)"` with `"note": "locked"` | The door is locked after failed attempts (the screen of the server shows `door: LOCKED` with the time it began) | Wait `auth_lockout_sec` seconds (default 300), or restart the server, then try again. Several `wrong_key` lines within a few seconds are claude.ai retrying one key by itself; they count as one attempt |
+| `"tool": "(auth)"` with `"note": "locked"` | The door is locked after failed attempts (the screen of the server shows `door: LOCKED` with the time it began) | Wait `auth_lockout_sec` seconds (default 300), or restart the server, then try again. Several `wrong_key` lines within a few seconds may be claude.ai retrying one key by itself; the same key counts as one attempt. The lines do not say which key was sent or who sent it, so this cannot be told from the log alone |
 | No new line at the time you tried | The request did not reach the server | Check that the server is running, Funnel is on, and the URL ends in `/mcp` |
 
 All `note` values are listed under "What it stores" in the Security section.
@@ -452,9 +455,12 @@ before use, and use the server at your own responsibility (see also the no-warra
   that keeps running goes on accepting the old key.
 - **What it stores** (in `state_dir`, outside this folder by default): the key; `calls.log` with one line per
   request: time, tool name, success, and for failures a short reason code `note` (no key, no message text).
-  For a tool call that passed the key it also has `origin`: `null` when the request carried no `Origin`
-  header, else the value of that header, cut to 80 characters and with everything that is not a visible ASCII
-  character replaced by `?` (a value that contains the key is not kept). No other header is stored, and nothing
+  For a tool call that passed the key it also has `origin`, which is one of five things: `null` when the
+  request carried no `Origin` header; `""` for an empty one; `"null"` for the word `null`; the value itself
+  when it is a plain origin (scheme, host and maybe a port, at most 80 characters, such as
+  `https://claude.ai`); and the fixed mark `(other: not kept)` for anything else. Nothing of such a value is
+  kept, not even its beginning: a URL with a user name, a path or a query, free text, several `Origin`
+  headers, or a value with the key in it may carry something secret. No other header is stored, and nothing
   is stored of the `Origin` of a refused request. The server does not refuse anything because of `Origin`;
   this version only records it, to find out on the real route what claude.ai sends;
   `sent.jsonl` with question ids, the sending terminal handle and time (no subject or body); `errors.log` with
