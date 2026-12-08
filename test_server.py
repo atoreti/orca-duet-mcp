@@ -254,14 +254,14 @@ class OrcaShapeTest(_Base):
             return json.loads(server._wrap("list_needs_you", server.do_list_needs_you))
 
     def test_empty_list_is_normal(self):
-        empty = {"botId": "b", "botName": "n", "items": [], "counts": {}}
+        empty = {"botId": "b", "botName": ORCH, "items": [], "counts": {}}
         out = self._list({ORCH: empty, BOT_B: {"items": []}, BOT_C: {"items": [_item(1, "needs_you", BOT_C)]}})
         self.assertEqual((out[ORCH], out[BOT_B]), ([], []))
         self.assertEqual(out[BOT_C][0]["number"], 1)
         self.assertEqual(_last_log()["ok"], True)
 
     def test_list_in_another_form_is_an_error_not_an_empty_list(self):
-        good = {"items": [_item(1, "waiting", BOT_C)]}
+        good = {"items": [_item(1, "waiting", BOT_C, title="a fine title", doneMeans="fine")]}
         for bad in ({}, {"entries": []}, {"items": None}, {"items": {}}, {"items": "none"},
                     {"items": [_item(2), "text"]}, {"items": [[]]},
                     {"items": [{"title": SECRET_TEXT}]},
@@ -270,15 +270,94 @@ class OrcaShapeTest(_Base):
                     {"items": [_item(owner={"name": 5})]},
                     {"items": [_item(question={"prompt": SECRET_TEXT})]}, {"items": [_item(question="text")]},
                     {"items": [_item(1, "waiting"), _item(2, "done")]},          # the status filter did not work
-                    {"items": [_item(2, "in_progress")]}):
+                    {"items": [_item(2, "in_progress")]},
+                    {"items": [_item(1, "waiting", BOT_B)]},                     # another bot's item
+                    {"items": [_item(1, "waiting"), _item(2, "needs_you", BOT_C)]},
+                    {"items": [_item(1, "waiting", "orchestrator")]},            # not the same name
+                    {"items": [_item(1, "waiting", ORCH + " ")]},
+                    {"items": [_item(1, "waiting", owner={"botId": "b", "name": None})]},    # no owner name
+                    {"items": [_item(1, "waiting", owner={"botId": "b"})]},
+                    {"items": [_item(1, "waiting", owner={})]},
+                    {"botName": BOT_B, "items": []}, {"botName": BOT_B, "items": [_item(1, "waiting")]},
+                    {"botName": 5, "items": []},
+                    # text fields that turned into something else: their inside is never passed on
+                    {"items": [_item(title={"inner": SECRET_TEXT})]}, {"items": [_item(title=[SECRET_TEXT])]},
+                    {"items": [_item(title=7)]}, {"items": [_item(doneMeans={"inner": SECRET_TEXT})]},
+                    {"items": [_item(wait=SECRET_TEXT)]}, {"items": [_item(wait=[SECRET_TEXT])]},
+                    {"items": [_item(wait={"text": {"inner": SECRET_TEXT}, "at": 1})]},
+                    {"items": [_item(wait={"text": "w", "at": {"inner": SECRET_TEXT}})]},
+                    {"items": [_item(wait={"text": "w", "at": "soon"})]},
+                    {"items": [_item(lastActivityAt={"inner": SECRET_TEXT})]}, {"items": [_item(lastActivityAt="now")]},
+                    {"items": [_item(lastActivityAt=True)]},
+                    {"items": [_item(question={"text": "q", "decisions": {"inner": SECRET_TEXT}})]},
+                    {"items": [_item(question={"text": "q", "decisions": "one"})]},
+                    {"items": [_item(question={"text": "q", "decisions": [SECRET_TEXT]})]},
+                    {"items": [_item(question={"text": "q", "decisions": [[SECRET_TEXT]]})]},
+                    {"items": [_item(question={"text": "q", "decisions": [{"question": {"inner": SECRET_TEXT}}]})]},
+                    {"items": [_item(question={"text": "q", "decisions": [{"prompt": [SECRET_TEXT]}]})]},
+                    {"items": [_item(question={"text": "q", "decisions": [{"replies": SECRET_TEXT}]})]},
+                    {"items": [_item(question={"text": "q", "decisions": [{"replies": [SECRET_TEXT]}]})]},
+                    {"items": [_item(question={"text": "q", "decisions": [
+                        {"replies": [{"label": {"inner": SECRET_TEXT}}]}]})]},
+                    {"items": [_item(question={"text": "q", "decisions": [
+                        {"replies": [{"label": "a", "detail": [SECRET_TEXT]}]}]})]},
+                    {"items": [_item(question={"text": "q", "decisions": [
+                        {"replies": [{"label": "a", "recommended": {"inner": SECRET_TEXT}}]}]})]},
+                    {"items": [_item(question={"text": "q", "decisions": [{"multi": SECRET_TEXT}]})]},
+                    {"items": [_item(question={"text": "q", "decisions": [{"options": {"a": SECRET_TEXT}}]})]}):
             with self.subTest(bad=str(bad)[:60]):
                 out = self._list({ORCH: bad, BOT_B: {"items": []}, BOT_C: good})
                 self.assertIsInstance(out[ORCH], dict)
+                self.assertEqual(sorted(out[ORCH]), ["error"])
                 self.assertIn("expected form", out[ORCH]["error"])
-                self.assertNotIn(SECRET_TEXT, json.dumps(out[ORCH]))
+                self.assertNotIn(SECRET_TEXT, json.dumps(out))      # the item's text is nowhere in the result
                 self.assertEqual(out[BOT_B], [])                    # the other bots are still listed
                 self.assertEqual(out[BOT_C][0]["number"], 1)
                 self.assertEqual((_last_log()["ok"], _last_log()["note"]), (False, "list_failed"))
+
+    def test_empty_text_fields_are_normal(self):
+        item = _item(1, "waiting", title=None, doneMeans=None, description=None, wait=None, lastActivityAt=None,
+                     question={"eventId": "e1", "text": "Which one?", "decisions": None})
+        out = self._list({ORCH: {"botName": ORCH, "items": [item]}, BOT_B: {"items": []}, BOT_C: {"items": []}})
+        self.assertEqual(out[ORCH], [{"number": 1, "bot": ORCH, "title": None, "status": "waiting", "doneMeans": None,
+                                      "question": {"text": "Which one?", "decisions": None}, "wait": None,
+                                      "lastActivityAt": None}])
+        events = [_event() | {"data": {}}, _event() | {"data": {"note": "a note"}},
+                  _event() | {"data": {"text": None, "from": "waiting", "to": "done"}, "id": None, "kind": None}]
+        with mock.patch.object(server, "run_orca", return_value={"item": item, "events": events}):
+            d = json.loads(server._wrap("show_item", server.do_show_item, ORCH, 1))
+        self.assertEqual([e["text"] for e in d["recentEvents"]], ["", "a note", ""])
+        self.assertIsNone(d["item"]["description"])
+
+    def test_known_fields_are_passed_on_as_before(self):
+        decisions = [{"question": "Which day?", "multi": True,
+                      "replies": [{"label": "Friday", "detail": "the early one", "recommended": True},
+                                  {"label": "Monday", "recommended": False}]},
+                     {"question": "Free answer?", "replies": []},
+                     {"prompt": "In the form of an ask", "options": [{"label": "yes"}], "recommended": 0}]
+        item = _item(1, "waiting", wait={"text": "the test run", "at": 1700000000000},
+                     question={"eventId": "e1", "text": "Which one?", "decisions": decisions})
+        out = self._list({ORCH: {"items": [item]}, BOT_B: {"items": []}, BOT_C: {"items": []}})
+        self.assertEqual(out[ORCH][0]["wait"], {"text": "the test run", "at": 1700000000000})
+        self.assertEqual(out[ORCH][0]["question"], {"text": "Which one?", "decisions": decisions})
+        # what this server does not know inside a decision is left behind, the rest is passed on
+        odd = [{"question": "Which day?", "somethingNew": {"inner": SECRET_TEXT},
+                "replies": [{"label": "Friday", "alsoNew": [SECRET_TEXT]}]}]
+        self.assertEqual(out[ORCH][0]["title"], SECRET_TEXT + " title")
+        item = _item(1, "waiting", title="t", doneMeans=None, question={"text": "Which one?", "decisions": odd})
+        left = self._list({ORCH: {"items": [item]}, BOT_B: {"items": []}, BOT_C: {"items": []}})
+        self.assertEqual(left[ORCH][0]["question"]["decisions"], [{"question": "Which day?",
+                                                                   "replies": [{"label": "Friday"}]}])
+        self.assertNotIn(SECRET_TEXT, json.dumps(left))
+        many = [{"question": f"q{n}", "replies": [{"label": f"r{m}"} for m in range(30)]} for n in range(30)]
+        item = _item(1, "waiting", question={"text": "Which one?", "decisions": many})
+        got = self._list({ORCH: {"items": [item]}, BOT_B: {"items": []}, BOT_C: {"items": []}})[ORCH][0]
+        self.assertEqual((len(got["question"]["decisions"]), len(got["question"]["decisions"][0]["replies"])),
+                         (server.DECISIONS_MAX, server.DECISIONS_MAX))
+        long_one = _item(1, "waiting", title="t" * 600, doneMeans="d" * 3100)
+        out = self._list({ORCH: {"items": [long_one]}, BOT_B: {"items": []}, BOT_C: {"items": []}})
+        self.assertEqual(out[ORCH][0]["title"], "t" * 500 + "...(cut)")
+        self.assertEqual(out[ORCH][0]["doneMeans"], "d" * 3000 + "...(cut)")
 
     def test_question_in_the_known_form_is_passed_on(self):
         q = {"eventId": "e9", "text": "Which one?"}
@@ -299,7 +378,22 @@ class OrcaShapeTest(_Base):
                     {"item": _item(), "events": [e | {"data": SECRET_TEXT}]},
                     {"item": _item(), "events": [e | {"actor": "bot"}]},
                     {"item": _item(number=8), "events": []},       # another item than the one asked for
-                    {"item": _item(owner=None), "events": []}):
+                    {"item": _item(owner=None), "events": []},
+                    # text fields that turned into something else: their inside is never passed on
+                    {"item": _item(description={"inner": SECRET_TEXT}), "events": []},
+                    {"item": _item(description=[SECRET_TEXT]), "events": []},
+                    {"item": _item(title={"inner": SECRET_TEXT}), "events": []},
+                    {"item": _item(wait={"text": [SECRET_TEXT], "at": 1}), "events": []},
+                    {"item": _item(), "events": [e | {"data": {"text": {"inner": SECRET_TEXT}}}]},
+                    {"item": _item(), "events": [e | {"data": {"text": [SECRET_TEXT]}}]},
+                    {"item": _item(), "events": [e | {"data": {"text": 5}}]},
+                    {"item": _item(), "events": [e | {"data": {"note": {"inner": SECRET_TEXT}}}]},
+                    {"item": _item(), "events": [e | {"data": {"text": "", "note": [SECRET_TEXT]}}]},
+                    {"item": _item(), "events": [e | {"id": {"inner": SECRET_TEXT}}]},
+                    {"item": _item(), "events": [e | {"kind": [SECRET_TEXT]}]},
+                    {"item": _item(), "events": [e | {"actor": {"kind": {"inner": SECRET_TEXT}}}]},
+                    {"item": _item(), "events": [e | {"at": {"inner": SECRET_TEXT}}]},
+                    {"item": _item(), "events": [e | {"at": "yesterday"}]}):
             with self.subTest(bad=str(bad)[:60]):
                 out = self._show(bad)
                 self.assertTrue(out.startswith("Failed: orca's answer did not have the expected form"), out)
@@ -331,9 +425,27 @@ class OrcaShapeTest(_Base):
         without = lambda key: {k: v for k, v in ok.items() if k != key}     # noqa: E731
         for bad in ({}, {"count": 0}, {"messages": None}, {"messages": {}}, {"messages": [ok, "text"]},
                     {"messages": [without("to_handle")]}, {"messages": [without("thread_id")]},
-                    {"messages": [without("payload")]}, {"messages": [ok | {"to_handle": None}]}):
+                    {"messages": [without("payload")]}, {"messages": [ok | {"to_handle": None}]},
+                    # the fields that link a letter to a question, in another type
+                    {"messages": [ok | {"thread_id": 5}]}, {"messages": [ok | {"thread_id": ["msg_shape00001"]}]},
+                    {"messages": [ok | {"thread_id": {"id": "msg_shape00001"}}]}, {"messages": [ok | {"thread_id": True}]},
+                    {"messages": [ok | {"payload": 5}]}, {"messages": [ok | {"payload": ["msg_shape00001"]}]},
+                    {"messages": [ok | {"payload": True}]},
+                    {"messages": [ok | {"thread_id": None, "payload": json.dumps({"requestId": 5})}]},
+                    {"messages": [ok | {"thread_id": None, "payload": json.dumps({"requestId": ["msg_shape00001"]})}]},
+                    {"messages": [ok | {"thread_id": None, "payload": {"requestId": {"id": "msg_shape00001"}}}]},
+                    # an unrelated letter in another type also means the form is not the known one
+                    {"messages": [ok, ok | {"id": "msg_other", "thread_id": ["x"]}]},
+                    # the text of the reply itself, in another type: its inside is never passed on
+                    {"messages": [ok | {"body": {"inner": SECRET_TEXT}}]}, {"messages": [ok | {"body": [SECRET_TEXT]}]},
+                    {"messages": [ok | {"subject": {"inner": SECRET_TEXT}}]}, {"messages": [ok | {"id": [SECRET_TEXT]}]},
+                    {"messages": [ok | {"created_at": 1700000000000}]},
+                    {"messages": [ok | {"payload": json.dumps({"botAnswer": SECRET_TEXT})}]},
+                    {"messages": [ok | {"payload": json.dumps({"botAnswer": {"from": {"inner": SECRET_TEXT}}})}]}):
             with self.subTest(bad=str(bad)[:60]), mock.patch.object(server, "run_orca", return_value=bad):
                 out = server._wrap("read_replies", server.do_read_replies)
+                self.assertNotIn(SECRET_TEXT, out)
+                self.assertNotIn("the reply", out)
                 q = json.loads(out)["questions"][0]
                 self.assertIn("could not check", q["replies"])
                 self.assertIn("expected form", json.loads(out)["errors"][0])
@@ -346,6 +458,37 @@ class OrcaShapeTest(_Base):
                 self.assertEqual(json.loads(server.do_read_replies())["questions"][0]["replies"], "no reply yet")
         with mock.patch.object(server, "run_orca", return_value={"messages": [ok], "count": 1}):
             self.assertEqual(json.loads(server.do_read_replies())["questions"][0]["replies"][0]["body"], "the reply")
+        # empty values and payload text this server has no use for are normal
+        for fine in (ok | {"subject": None, "created_at": None}, ok | {"payload": "not json"},
+                     ok | {"payload": "[1, 2]"}, ok | {"payload": '"text"'}, ok | {"payload": "{}"},
+                     ok | {"payload": json.dumps({"requestId": None, "botAnswer": None})},
+                     ok | {"thread_id": None, "payload": json.dumps({"requestId": "msg_shape00001"})},
+                     ok | {"payload": {"requestId": "msg_shape00001", "botAnswer": {"from": ORCH}}}):
+            with self.subTest(fine=str(fine)[:70]), mock.patch.object(server, "run_orca",
+                                                                      return_value={"messages": [fine]}):
+                self.assertEqual(json.loads(server.do_read_replies())["questions"][0]["replies"][0]["body"],
+                                 "the reply")
+
+    def test_one_terminals_odd_inbox_does_not_take_the_others_replies(self):
+        """Terminal 1's inbox has a letter in an unknown form. Terminal 2's reply is still returned, and the
+        tool does not fail as a whole."""
+        server._remember_sent("msg_shape00001", H1)
+        server._remember_sent("msg_shape00002", H2)
+        good = _reply(H2, "msg_shape00002", "the reply from terminal two")
+        for bad in (_reply(H1, ["msg_shape00001"], SECRET_TEXT), _reply(H1, {"a": 1}, SECRET_TEXT),
+                    _reply(H1, "msg_shape00001", SECRET_TEXT) | {"payload": ["x"]},
+                    _reply(H1, "msg_shape00001", {"inner": SECRET_TEXT})):
+            def orca(args, bad=bad):
+                return {"messages": [bad] if args[3] == H1 else [good]}
+            with self.subTest(bad=str(bad)[:60]), mock.patch.object(server, "run_orca", side_effect=orca):
+                out = server._wrap("read_replies", server.do_read_replies)
+                self.assertFalse(out.startswith("Failed"), out)
+                self.assertNotIn(SECRET_TEXT, out)
+                q = {d["questionId"]: d["replies"] for d in json.loads(out)["questions"]}
+                self.assertIn("could not check", q["msg_shape00001"])
+                self.assertEqual([r["body"] for r in q["msg_shape00002"]], ["the reply from terminal two"])
+                self.assertEqual(len(json.loads(out)["errors"]), 1)
+                self.assertEqual((_last_log()["ok"], _last_log()["note"]), (False, "inbox_failed"))
 
     def test_send_answered_ok_without_a_result_is_delivered_but_not_followable(self):
         fake = mock.Mock(stdout='{"ok": true, "result": null}', stderr="", returncode=0)
@@ -496,6 +639,25 @@ class SendLimiterTest(_Base):
     def test_zero_turns_sending_off(self):
         with self.assertRaises(server.Refused):
             server.SendLimiter(0).check()
+        with self.assertRaises(server.Refused):
+            server.SendLimiter(0).reserve()
+
+    def test_reserve_takes_a_place_and_release_gives_it_back(self):
+        clk = FakeClock()
+        lim = server.SendLimiter(2, clock=clk)
+        a = lim.reserve()
+        clk.t += 1
+        b = lim.reserve()
+        with self.assertRaises(server.Refused):
+            lim.reserve()
+        lim.release(a)
+        lim.release(a)                  # giving the same place back twice frees one place only
+        c = lim.reserve()
+        with self.assertRaises(server.Refused):
+            lim.reserve()
+        self.assertNotEqual(b, a)
+        lim.release(c)
+        lim.check()
 
     def test_ask_orchestrator_stops_at_limit_without_running_orca(self):
         server.configure(test_config(send_limit_per_hour=2))
@@ -608,6 +770,81 @@ class SendOutcomeTest(_Base):
                 self.assertEqual((d["sent"], d["status"]), (None, "unknown"))
                 self.assertNotIn("secret-folder", out)
 
+    def test_answer_that_does_not_say_whether_it_worked_is_unknown(self):
+        """Only a plain true or false in "ok" counts. Anything else is neither a success nor a failure:
+        the question may have arrived, so it is "unknown", it uses up one send, and nothing invites a resend."""
+        result = {"messageId": self.QID}
+        error = {"code": "not_found", "message": "m"}
+        for answer in ({}, {"result": result}, {"ok": None, "result": result}, {"ok": "true", "result": result},
+                       {"ok": "yes", "result": result}, {"ok": 1, "result": result}, {"ok": [True], "result": result},
+                       {"ok": {"value": True}, "result": result},
+                       {"error": error}, {"ok": None, "error": error}, {"ok": "false", "error": error},
+                       {"ok": 0, "error": error}, {"ok": "", "error": error}, {"ok": [], "error": error}):
+            server.configure(test_config(send_limit_per_hour=1))
+            fake = mock.Mock(stdout=json.dumps(answer), stderr="", returncode=0)
+            with self.subTest(answer=str(answer)[:60]), mock.patch("subprocess.run", return_value=fake) as run:
+                out = self._ask()
+                d = self._assert_no_resend_hint(out)
+                self.assertEqual((d["sent"], d["status"], d["questionId"]), (None, "unknown", ""))
+                self.assertIn("did not say whether it worked", d["reason"])
+                self.assertEqual(server._load_sent(), [])           # nothing to wait for
+                self.assertEqual((_last_log()["ok"], _last_log()["note"]), (False, "send_unknown"))
+                self.assertTrue(self._ask().startswith("Refused: send limit"))      # it used up the one send
+                self.assertEqual(run.call_count, 1)
+        server.configure(test_config())
+
+    def test_plain_true_and_false_are_the_only_clear_answers(self):
+        fake = mock.Mock(stdout=json.dumps({"ok": True, "result": {"messageId": self.QID}}), stderr="", returncode=0)
+        with mock.patch("subprocess.run", return_value=fake):
+            self.assertEqual(json.loads(self._ask())["status"], "accepted")
+        for answer in ({"ok": "true", "result": {"items": []}}, {"result": {"items": []}}, {"ok": 1}):
+            fake = mock.Mock(stdout=json.dumps(answer), stderr="", returncode=0)
+            with self.subTest(answer=answer), mock.patch("subprocess.run", return_value=fake):
+                with self.assertRaises(server.OrcaError) as cm:
+                    server.run_orca(server.build_list(ORCH))
+                self.assertEqual(cm.exception.kind, "unreadable")
+
+    def test_failure_with_an_odd_error_object_is_a_failure_and_does_not_count(self):
+        server.configure(test_config(send_limit_per_hour=1))
+        try:
+            for answer in ({"ok": False}, {"ok": False, "error": "text " + SECRET_PATH},
+                           {"ok": False, "error": ["x"]}, {"ok": False, "error": {"code": {"a": SECRET_PATH}}}):
+                fake = mock.Mock(stdout=json.dumps(answer), stderr="", returncode=1)
+                with self.subTest(answer=str(answer)[:50]), mock.patch("subprocess.run", return_value=fake):
+                    out = self._ask()
+                    self.assertTrue(out.startswith("Failed: orca returned an error"), out)
+                    self.assertNotIn("unexpected error", out)
+                    self.assertNotIn("secret-folder", out)
+            with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}):
+                self.assertEqual(json.loads(self._ask())["status"], "accepted")     # the limit was not used up
+        finally:
+            server.configure(test_config())
+
+    def test_two_sends_at_the_same_moment_cannot_both_pass_the_last_place(self):
+        import threading
+        server.configure(test_config(send_limit_per_hour=1))
+        started, go = threading.Event(), threading.Event()
+
+        def slow_orca(args):
+            started.set()
+            go.wait(10)
+            return {"messageId": self.QID}
+        results = []
+        try:
+            with mock.patch.object(server, "run_orca", side_effect=slow_orca) as ro:
+                first = threading.Thread(target=lambda: results.append(self._ask()))
+                first.start()
+                self.assertTrue(started.wait(10))
+                second = self._ask()                    # while the first one is still inside orca
+                go.set()
+                first.join(10)
+                self.assertEqual(ro.call_count, 1)
+            self.assertTrue(second.startswith("Refused: send limit"), second)
+            self.assertEqual(json.loads(results[0])["status"], "accepted")
+        finally:
+            go.set()
+            server.configure(test_config())
+
     def test_unknown_outcome_counts_against_the_send_limit(self):
         server.configure(test_config(send_limit_per_hour=1))
         try:
@@ -632,12 +869,13 @@ class SendOutcomeTest(_Base):
     def test_orca_saying_it_failed_is_a_failure_and_does_not_count(self):
         server.configure(test_config(send_limit_per_hour=1))
         try:
-            payload = json.dumps({"ok": False, "error": {"code": "E_FAIL", "message": "no " + SECRET_PATH}})
+            payload = json.dumps({"ok": False, "error": {"code": "not_found", "message": "no " + SECRET_PATH}})
             fake = mock.Mock(stdout=payload, stderr="", returncode=1)
             with mock.patch("subprocess.run", return_value=fake):
                 out = self._ask()
             self.assertTrue(out.startswith("Failed:"))
-            self.assertIn("E_FAIL", out)
+            self.assertIn("not_found", out)
+            self.assertNotIn("nextSteps", out)
             with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}):
                 self.assertEqual(json.loads(self._ask())["status"], "accepted")
         finally:
@@ -691,6 +929,23 @@ class SendToolListingTest(_Base):
         self.assertIn("sends per hour", tools["ask_orchestrator"])
         for word in ("accepted_untracked", "unknown", "never send the same question again"):
             self.assertIn(word, tools["ask_orchestrator"])
+
+    def test_instructions_tell_to_wait_only_after_an_accepted_send(self):
+        text = server.build_mcp().instructions
+        self.assertIn('look at "status" in the result first', text)
+        self.assertIn('Only when it is "accepted"', text)
+        self.assertIn('When it is "accepted_untracked" or "unknown", or the call was refused or failed: do not '
+                      'call wait_reply and do not send again', text)
+        self.assertNotIn("After ask_orchestrator, tell the user", text)     # the old, unconditional wording
+        before_wait = text[:text.index("call wait_reply right away")]
+        self.assertIn('Only when it is "accepted"', before_wait)
+
+    def test_descriptions_say_how_much_is_read(self):
+        tools = self._tools()
+        self.assertIn("At most the first 50 open items of each bot", tools["list_needs_you"])
+        self.assertIn("the last 12 of the first 50 events orca returns, oldest first", tools["show_item"])
+        self.assertIn("these are not the newest ones", tools["show_item"])
+        self.assertEqual((server.LIST_PAGE, server.EVENTS_PAGE, server.EVENTS_SHOWN), (50, 50, 12))
 
     def test_listed_with_the_reason_outside_an_orca_terminal(self):
         with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": ""}):
@@ -788,6 +1043,58 @@ class RepliesTest(_Base):
         self.assertEqual(q["msg_aaaaaa111"]["replies"][0]["replyId"], "msg_r1")
         self.assertEqual(q["msg_aaaaaa111"]["replies"][0]["from"], ORCH)
         self.assertEqual(q["msg_bbbbbb222"]["replies"][0]["replyId"], "msg_r2")
+
+    def test_letter_naming_another_terminals_question_is_not_returned(self):
+        """Question A was sent from terminal 1 and question B from terminal 2. A letter in terminal 1's inbox
+        that names B is not B's reply, and a letter that names both cannot be told apart."""
+        a, b = "msg_aaaaaa111", "msg_bbbbbb222"
+        server._remember_sent(a, H1)
+        server._remember_sent(b, H2)
+        inbox = {
+            H1: [_reply(H1, b, "WRONG-TERMINAL letter", "msg_w1"),
+                 _reply(H1, None, "WRONG-TERMINAL by payload", "msg_w2") | {"payload": json.dumps({"requestId": b})},
+                 _reply(H1, a, "TWO-QUESTIONS letter", "msg_w3") | {"payload": json.dumps({"requestId": b})}],
+            H2: [_reply(H2, b, "the real reply to B", "msg_ok")],
+        }
+        with mock.patch.object(server, "run_orca", side_effect=lambda args: {"messages": inbox[args[3]]}):
+            out = server._wrap("read_replies", server.do_read_replies)
+            q = {d["questionId"]: d["replies"] for d in json.loads(out)["questions"]}
+            self.assertEqual(q[a], "no reply yet")
+            self.assertEqual([r["body"] for r in q[b]], ["the real reply to B"])
+            for text in ("WRONG-TERMINAL", "TWO-QUESTIONS"):
+                self.assertNotIn(text, out)
+            with mock.patch.object(server, "POLL_SEC", 0.01), mock.patch.object(server, "WAIT_SEC", 0.05):
+                waited = asyncio.run(server.do_wait_reply(a))
+                self.assertIn('"not yet"', waited)
+                self.assertNotIn("TWO-QUESTIONS", waited)
+                self.assertNotIn("WRONG-TERMINAL", waited)
+                self.assertIn("the real reply to B", asyncio.run(server.do_wait_reply(b)))
+        self.assertIn("a letter was not passed on", server.CFG.error_file.read_text(encoding="utf-8"))
+
+    def test_letter_naming_two_questions_of_one_terminal_is_not_returned(self):
+        """Both questions were sent from the same terminal. A letter whose thread names one of them and whose
+        payload names the other cannot be told apart, so it is shown under neither."""
+        a, c = "msg_aaaaaa111", "msg_cccccc333"
+        server._remember_sent(a, H1)
+        server._remember_sent(c, H1)
+        letters = [_reply(H1, a, "TWO-QUESTIONS letter", "msg_w1") | {"payload": json.dumps({"requestId": c})},
+                   _reply(H1, c, "the real reply to C", "msg_ok")]
+        with mock.patch.object(server, "run_orca", return_value={"messages": letters}):
+            out = server._wrap("read_replies", server.do_read_replies)
+            with mock.patch.object(server, "POLL_SEC", 0.01), mock.patch.object(server, "WAIT_SEC", 0.05):
+                waited = asyncio.run(server.do_wait_reply(a))
+        q = {d["questionId"]: d["replies"] for d in json.loads(out)["questions"]}
+        self.assertEqual(q[a], "no reply yet")
+        self.assertEqual([r["body"] for r in q[c]], ["the real reply to C"])
+        self.assertNotIn("TWO-QUESTIONS", out)
+        self.assertIn('"not yet"', waited)
+        self.assertNotIn("TWO-QUESTIONS", waited)
+
+    def test_same_question_named_twice_is_one_question(self):
+        server._remember_sent("msg_aaaaaa111", H1)
+        letter = _reply(H1, "msg_aaaaaa111", "named twice") | {"payload": json.dumps({"requestId": "msg_aaaaaa111"})}
+        with mock.patch.object(server, "run_orca", return_value={"messages": [letter]}):
+            self.assertIn("named twice", server.do_read_replies())
 
     def test_no_sent_means_no_orca_call(self):
         with mock.patch.object(server, "run_orca") as ro:
@@ -1040,18 +1347,65 @@ class ErrorTextTest(_Base):
         self._assert_clean(out)
 
     def test_orca_error_message_stays_local(self):
-        payload = json.dumps({"ok": False, "error": {"code": "E_FAIL",
+        payload = json.dumps({"ok": False, "error": {"code": "not_found",
                                                       "message": "cannot read " + SECRET_PATH}})
         fake = mock.Mock(stdout=payload, stderr="", returncode=1)
         with mock.patch("subprocess.run", return_value=fake):
             with self.assertRaises(server.OrcaError) as cm:
                 server.run_orca(server.build_list(ORCH))
-        self.assertIn("E_FAIL", cm.exception.public)
+        self.assertIn("not_found", cm.exception.public)
         self.assertNotIn("secret-folder", cm.exception.public)
         out = server._wrap("list", lambda: (_ for _ in ()).throw(cm.exception))
         self._assert_clean(out)
-        self.assertIn("E_FAIL", out)
+        self.assertIn("not_found", out)
         self.assertIn("secret-folder", self._logged())
+
+    def test_known_error_codes_have_fixed_sentences(self):
+        for code, text in server.ORCA_ERROR_TEXT.items():
+            fake = mock.Mock(stdout=json.dumps({"ok": False, "error": {"code": code, "message": "m"}}),
+                             stderr="", returncode=1)
+            with self.subTest(code=code), mock.patch("subprocess.run", return_value=fake):
+                with self.assertRaises(server.OrcaError) as cm:
+                    server.run_orca(server.build_list(ORCH))
+                self.assertEqual((cm.exception.public, cm.exception.kind), (text, "error"))
+                self.assertIn(code, text)
+
+    def test_unknown_error_code_is_never_shown(self):
+        """A code is a word chosen by Orca. One that is not on this server's list is not passed on, even when
+        it is short and has no path separator: it could be a file, a bot or a terminal name."""
+        for code in ("E_FAIL", "MadeUpName", "made-up-notebook", "report.txt", "term_0a1b2c3d", "Lead",
+                     "invalid_argument ", "INVALID_ARGUMENT", "not_found; see MadeUpName", "x" * 300,
+                     "", 5, None, True, ["MadeUpName"], {"MadeUpName": 1}):
+            fake = mock.Mock(stdout=json.dumps({"ok": False, "error": {"code": code, "message": "MadeUpName"}}),
+                             stderr="", returncode=1)
+            with self.subTest(code=code), mock.patch("subprocess.run", return_value=fake):
+                out = server._wrap("list_needs_you", server.do_list_needs_you)
+                self.assertNotIn("MadeUpName", out)
+                self.assertNotIn("xxxx", out)
+                for shown in ("E_FAIL", "made-up", "report.txt", "term_0a1b", "INVALID_ARGUMENT", "invalid_argument"):
+                    self.assertNotIn(shown, out)
+                self.assertIn(server.UNKNOWN_ORCA_ERROR, out)
+                with self.assertRaises(server.OrcaError) as cm:
+                    server.run_orca(server.build_list(ORCH))
+                self.assertEqual((cm.exception.public, cm.exception.kind), (server.UNKNOWN_ORCA_ERROR, "error"))
+        self.assertIn("MadeUpName", self._logged())             # the code and message are kept locally
+
+    def test_error_without_a_usable_error_object_is_a_plain_failure(self):
+        for answer in ({"ok": False}, {"ok": False, "error": None}, {"ok": False, "error": "text " + SECRET_PATH},
+                       {"ok": False, "error": ["MadeUpName"]}, {"ok": False, "error": 7},
+                       {"ok": False, "error": {}}, {"ok": False, "error": {"message": "MadeUpName"}},
+                       {"ok": False, "error": {"code": {"inner": "MadeUpName"}}}):
+            fake = mock.Mock(stdout=json.dumps(answer), stderr="", returncode=1)
+            with self.subTest(answer=str(answer)[:50]), mock.patch("subprocess.run", return_value=fake):
+                with self.assertRaises(server.OrcaError) as cm:
+                    server.run_orca(server.build_list(ORCH))
+                self.assertEqual(cm.exception.kind, "error")
+                self.assertTrue(cm.exception.public.startswith("orca returned an error"))
+                out = server._wrap("show_item", server.do_show_item, ORCH, 1)
+                self.assertTrue(out.startswith("Failed: orca returned an error"), out)
+                self.assertNotIn("unexpected error", out)
+                self.assertNotIn("MadeUpName", out)
+                self._assert_clean(out)
 
     def test_odd_error_code_not_shown(self):
         payload = json.dumps({"ok": False, "error": {"code": SECRET_PATH, "message": "x"}})

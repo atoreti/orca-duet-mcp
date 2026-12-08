@@ -9,6 +9,9 @@ check passed, 1 when any failed, 2 when the check could not be set up.
 - By default it only calls the read tools. With --send it really sends one question to the orchestrator
   (run it in an Orca terminal tab for that). With --seed MSG_ID@TERM_HANDLE it puts an earlier question
   into the sent list first, so read_replies / wait_reply can be checked without sending anything new.
+- The door lock of the checked server is set to a fixed, high limit (the checks below present a wrong key and a
+  key in the URL on purpose; with a low auth_fail_limit of your own they would lock the door and the check with
+  the right key would fail although nothing is wrong). Your other settings are used as they are.
 
 Run: python check_live.py [--config PATH] [--port N] [--send] [--seed MSG_ID@TERM_HANDLE]
 """
@@ -32,6 +35,9 @@ import server  # noqa: E402
 
 DEFAULT_PORT = 8792
 TOOLS = ["ask_orchestrator", "list_needs_you", "read_replies", "show_item", "wait_reply"]
+AUTH_FAIL_LIMIT = "1000"    # for the checked server only; see the note at the top
+# What wait_reply may answer when the inbox could be read. "check failed" is not one of them.
+WAIT_OK = ("replied", "not yet", "stopped waiting")
 INIT = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
     "protocolVersion": "2025-06-18", "capabilities": {},
     "clientInfo": {"name": "check", "version": "0"}}}).encode()
@@ -141,17 +147,26 @@ async def _tool_checks(s, cfg, send, seed_ids, rep: Report) -> None:
 
     text = await call("read_replies", {})
     read = _json(text)
-    ok = isinstance(read, dict) and isinstance(read.get("questions"), list)
-    rep.add("read_replies", ok, (f"{len(read['questions'])} earlier question(s)"
-                                 + (", with inbox errors" if read.get("errors") else "")) if ok else _kind(text))
+    if not (isinstance(read, dict) and isinstance(read.get("questions"), list)):
+        rep.add("read_replies", False, _kind(text))
+    else:
+        # A question whose inbox could not be read has a sentence instead of a list of replies.
+        unchecked = sum(1 for q in read["questions"]
+                        if not isinstance(q, dict) or str(q.get("replies")).startswith("could not check"))
+        errors = read.get("errors") or []
+        rep.add("read_replies", not unchecked and not errors,
+                f"{len(read['questions'])} earlier question(s)"
+                + (f"; the inbox could not be read for {unchecked} of them" if unchecked else "")
+                + (f"; {len(errors)} inbox error(s), details in the server's errors.log" if errors else ""))
 
     for q in seed_ids:
         t0 = time.monotonic()
         text = await call("wait_reply", {"question_id": q})
         waited = _json(text)
-        ok = isinstance(waited, dict) and isinstance(waited.get("status"), str)
-        rep.add("wait_reply for a seeded question", ok,
-                f"status \"{waited['status']}\" after {time.monotonic() - t0:.1f} s" if ok else _kind(text))
+        status = waited.get("status") if isinstance(waited, dict) else None
+        rep.add("wait_reply for a seeded question", status in WAIT_OK,
+                (f"status \"{status}\" after {time.monotonic() - t0:.1f} s" if isinstance(status, str)
+                 else _kind(text)))
 
     if send:
         text = await call("ask_orchestrator", {
@@ -196,7 +211,7 @@ def main() -> int:
 
 def _run(ns, cfg, url: str, state: str) -> int:
     env = dict(os.environ, ORCA_DUET_STATE_DIR=state, ORCA_DUET_PORT=str(ns.port), ORCA_DUET_HOST="127.0.0.1",
-               PYTHONIOENCODING="utf-8")
+               ORCA_DUET_AUTH_FAIL_LIMIT=AUTH_FAIL_LIMIT, PYTHONIOENCODING="utf-8")
     if ns.config:
         env["ORCA_DUET_CONFIG"] = ns.config
     if not ns.send:

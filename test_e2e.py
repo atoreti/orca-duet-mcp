@@ -102,7 +102,8 @@ def http_status(url, headers=None):
 class LiveServer:
     """One server.py process with its own temporary state, config file and fake Orca."""
 
-    def __init__(self, *, in_orca_terminal: bool = True, config: str = "", env: dict | None = None):
+    def __init__(self, *, in_orca_terminal: bool = True, config: str = "", env: dict | None = None,
+                 auth_fail_limit: int = 1000):
         self.tmp = Path(tempfile.mkdtemp(prefix="orca-duet-e2e-"))
         self.state = self.tmp / "state"
         self.fake = self.tmp / "fake-orca"
@@ -112,7 +113,8 @@ class LiveServer:
         self.url = f"http://127.0.0.1:{self.port}/mcp"
         self.config = self.tmp / "config.toml"
         self.config.write_text(
-            f'orchestrator = "{LEAD}"\nbots = ["{LEAD}", "{HELPER}", "{GHOST}"]\nauth_fail_limit = 1000\n' + config,
+            f'orchestrator = "{LEAD}"\nbots = ["{LEAD}", "{HELPER}", "{GHOST}"]\n'
+            f'auth_fail_limit = {auth_fail_limit}\n' + config,
             encoding="utf-8", newline="\n")
         self.env = clean_env() | {
             "ORCA_DUET_CONFIG": str(self.config), "ORCA_DUET_STATE_DIR": str(self.state),
@@ -124,7 +126,9 @@ class LiveServer:
         self.env.update(env or {})
         self.set_scenario(base_scenario())
         self.proc = None
+        self.out = None
         self.key = ""
+        self.instructions = None
 
     # -- the fake Orca
     def set_scenario(self, scenario: dict) -> None:
@@ -141,22 +145,27 @@ class LiveServer:
         return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {"sent": [], "replies": []}
 
     # -- the server process
-    def start(self):
+    def start(self, timeout: float = 60):
         self.out = (self.tmp / "server-output.txt").open("w+", encoding="utf-8")
         # cwd = the folder with the `bot` and `orchestration` launchers (see fake_orca.py)
         self.proc = subprocess.Popen([sys.executable, str(HERE / "server.py")], env=self.env, cwd=self.fake,
                                      stdout=self.out, stderr=subprocess.STDOUT)
         key_file = self.state / "key"
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + timeout
+        why = f"server did not start listening within {timeout} s"
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                raise RuntimeError("server exited early:\n" + self.output())
+                why = f"server exited early (exit code {self.proc.returncode})"
+                break
             if key_file.exists() and is_listening(self.port) and http_status(self.url) == 401:
                 self.key = key_file.read_text(encoding="utf-8").strip()
                 return self
             time.sleep(0.2)
+        # Both ways of failing end here: first read what the server printed (stop() removes that file),
+        # then stop the process and remove the temporary folder.
+        printed = self.output()
         self.stop()
-        raise RuntimeError("server did not start listening:\n" + self.output())
+        raise RuntimeError(f"{why}. What it printed:\n{printed}")
 
     def output(self) -> str:
         self.out.flush()
@@ -170,8 +179,9 @@ class LiveServer:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=15)
-        if getattr(self, "out", None):
+        if self.out is not None:
             self.out.close()
+            self.out = None
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def log_text(self) -> str:
@@ -189,7 +199,7 @@ class LiveServer:
                                               timeout=httpx.Timeout(30, read=120)) as http:
                 async with streamable_http_client(self.url, http_client=http) as (r, w, _):
                     async with ClientSession(r, w) as s:
-                        await s.initialize()
+                        self.instructions = (await s.initialize()).instructions
                         return await fn(s)
         return asyncio.run(go())
 
@@ -227,6 +237,28 @@ LIST = ["bot", "item", "list", "--bot", None, "--status", "needs-you,waiting", "
 
 def list_args(bot):
     return [bot if a is None else a for a in LIST]
+
+
+class StartFailureTest(unittest.TestCase):
+    """When the server under test does not come up, the test helper says why and leaves nothing behind."""
+
+    def test_early_exit_reports_what_the_server_printed_and_cleans_up(self):
+        ls = LiveServer(config="send_limit_per_hour = -1\n")           # a setting the server refuses
+        with self.assertRaises(RuntimeError) as cm:
+            ls.start()
+        self.assertIn("server exited early (exit code 2)", str(cm.exception))
+        self.assertIn("Config error", str(cm.exception))                # the reason, read before the cleanup
+        self.assertIn("send_limit_per_hour", str(cm.exception))
+        self.assertFalse(ls.tmp.exists())
+
+    def test_not_listening_in_time_stops_the_server_and_cleans_up(self):
+        ls = LiveServer()
+        with self.assertRaises(RuntimeError) as cm:
+            ls.start(timeout=0.05)                                      # far too short for any start
+        self.assertIn("did not start listening within 0.05 s", str(cm.exception))
+        self.assertIn("What it printed:", str(cm.exception))
+        self.assertIsNotNone(ls.proc.poll())                            # the process was stopped
+        self.assertFalse(ls.tmp.exists())
 
 
 class DoorTest(_Live):
@@ -268,6 +300,9 @@ class ToolsTest(_Live):
         self.assertEqual(tools["wait_reply"].inputSchema["required"], ["question_id"])
         self.assertEqual(tools["list_needs_you"].inputSchema.get("required", []), [])
         self.assertIn(LEAD, tools["ask_orchestrator"].description)
+        self.assertIn("At most the first 50 open items of each bot", tools["list_needs_you"].description)
+        self.assertIn("the last 12 of the first 50 events", tools["show_item"].description)
+        self.assertIn('Only when it is "accepted"', self.srv.instructions)
         self.assertEqual(self.calls(), [])                      # listing tools never runs orca
 
     def test_list_needs_you(self):
@@ -320,6 +355,27 @@ class ToolsTest(_Live):
             self.assertIn("expected form", out[bot]["error"])
         self.assertNotIn("Choose the release date", json.dumps(out))
 
+    def test_another_bots_item_in_a_list_is_an_error_for_that_list(self):
+        sc = base_scenario()
+        foreign = item(9, HELPER, "needs_you", "Helper's private matter",
+                       question={"eventId": "e9", "text": "A question for Helper's owner"})
+        sc["list_result"] = {"botName": LEAD, "items": [sc["bots"][LEAD][0], foreign], "counts": {}}
+        self.srv.set_scenario(sc)
+        out = self.srv.call("list_needs_you")
+        listed = json.loads(out)
+        self.assertIn("does not belong to the bot asked for", listed[LEAD]["error"])
+        self.assertIn("another bot's", listed[HELPER]["error"])     # the same answer came back under Helper's name
+        for text in ("Helper's private matter", "A question for Helper's owner", "Choose the release date"):
+            self.assertNotIn(text, out)
+
+    def test_text_field_in_another_type_is_an_error_and_its_inside_stays_here(self):
+        sc = base_scenario()
+        sc["events"]["1"] = [event("e1", {"inner": "INSIDE-THE-EVENT"})]
+        self.srv.set_scenario(sc)
+        out = self.srv.call("show_item", bot=LEAD, number=1)
+        self.assertTrue(out.startswith("Failed: orca's answer did not have the expected form (an event's text"), out)
+        self.assertNotIn("INSIDE-THE-EVENT", out)
+
     def test_show_in_an_unknown_form_is_an_error(self):
         sc = base_scenario()
         sc["show_result"] = {"entry": sc["bots"][LEAD][0], "events": []}
@@ -335,14 +391,25 @@ class ToolsTest(_Live):
 
     def test_orca_error_text_stays_on_this_computer(self):
         sc = base_scenario()
-        sc["raw_output"] = json.dumps({"ok": False, "error": {"code": "boom", "message": "cannot open " + SECRET_PATH}})
+        sc["raw_output"] = json.dumps({"ok": False, "error": {"code": "not_found",
+                                                               "message": "cannot open " + SECRET_PATH}})
         sc["raw_exit"] = 1
         self.srv.set_scenario(sc)
         for out in (self.srv.call("show_item", bot=LEAD, number=1), self.srv.call("list_needs_you")):
             self.assertIn("error id", out)
-            self.assertIn("boom", out)
+            self.assertIn("not_found", out)                     # a code this server knows has a fixed sentence
             self.assertNotIn("fake-secret-folder", out)
         self.assertIn("fake-secret-folder", (self.srv.state / "errors.log").read_text(encoding="utf-8"))
+
+    def test_unknown_orca_error_code_stays_on_this_computer(self):
+        sc = base_scenario()
+        sc["raw_output"] = json.dumps({"ok": False, "error": {"code": "MadeUpNotebook", "message": "m"}})
+        sc["raw_exit"] = 1
+        self.srv.set_scenario(sc)
+        for out in (self.srv.call("show_item", bot=LEAD, number=1), self.srv.call("list_needs_you")):
+            self.assertIn("the code is not one this server passes on", out)
+            self.assertNotIn("MadeUpNotebook", out)
+        self.assertIn("MadeUpNotebook", (self.srv.state / "errors.log").read_text(encoding="utf-8"))
 
     def test_unreadable_orca_output(self):
         sc = base_scenario()
@@ -425,11 +492,23 @@ class SendTest(_Live):
         self.assertEqual(delivered, 1)          # it did arrive: a resend would have doubled it
         self.assertEqual(len(self.calls()), 1)
 
+    def test_delivered_but_the_answer_does_not_say_whether_it_worked(self):
+        out, delivered = self._ask({"mode": "no_ok"})
+        d = json.loads(out)
+        self.assertEqual((d["sent"], d["status"], d["questionId"]), (None, "unknown", ""))
+        self.assertIn("Do not send it again", d["nextSteps"])
+        self.assertNotIn("wait_reply(question_id", d["nextSteps"])
+        self.assertEqual(delivered, 1)          # it did arrive: treating this as a failure would have doubled it
+        self.assertEqual(len(self.calls()), 1)
+
     def test_orca_says_the_send_failed(self):
         out, delivered = self._ask({"mode": "error", "code": "bot_gone", "message": "see " + SECRET_PATH})
-        self.assertTrue(out.startswith("Failed:"))
-        self.assertIn("bot_gone", out)
+        self.assertTrue(out.startswith("Failed: orca returned an error"))
+        self.assertNotIn("bot_gone", out)       # an error code this server does not know is not passed on
         self.assertNotIn("fake-secret-folder", out)
+        self.assertEqual(delivered, 0)
+        out, delivered = self._ask({"mode": "error", "code": "invalid_argument", "message": "see " + SECRET_PATH})
+        self.assertIn("invalid_argument", out)
         self.assertEqual(delivered, 0)
 
     def test_broken_inbox_is_not_reported_as_no_reply(self):
@@ -444,7 +523,8 @@ class SendTest(_Live):
         self.assertEqual(waited["status"], "check failed")
         self.assertLess(time.monotonic() - started, 20)         # it does not sit out the 45 seconds
         self.assertIn("do not send it again", waited["nextSteps"])
-        self.assertIn("inbox_down", waited["errors"][0])
+        self.assertIn("orca returned an error", waited["errors"][0])
+        self.assertNotIn("inbox_down", waited["errors"][0])
 
         read = self.srv.call("read_replies")
         mine = [q for q in json.loads(read)["questions"] if q["questionId"] == qid][0]
@@ -507,8 +587,9 @@ class SendLimitTest(_Live):
 class CheckLiveTest(unittest.TestCase):
     """check_live.py reports pass or fail with its exit code, and never prints item text."""
 
-    def _run(self, scenario, *extra):
-        ls = LiveServer()                       # used for its folders, config and fake Orca; check_live starts the server
+    def _run(self, scenario, *extra, **server_options):
+        # used for its folders, config and fake Orca; check_live starts the server
+        ls = LiveServer(**server_options)
         self.addCleanup(ls.stop)
         ls.set_scenario(scenario)
         env = {k: v for k, v in ls.env.items() if k not in ("ORCA_DUET_PORT", "ORCA_DUET_STATE_DIR")}
@@ -540,6 +621,44 @@ class CheckLiveTest(unittest.TestCase):
     def test_fails_when_orca_is_broken(self):
         p, _ = self._run({"raw_output": "not json"})
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+
+    SEED = "msg_seeded00001"
+
+    def test_fails_when_the_inbox_cannot_be_read(self):
+        """Everything else is fine, only the inbox is not: both inbox checks fail and the exit code is 1."""
+        for inbox in ({"mode": "error", "code": "runtime_unavailable"}, {"result": {"letters": [], "count": 0}}):
+            sc = base_scenario()
+            sc["bots"][GHOST] = []
+            sc["inbox"] = inbox
+            with self.subTest(inbox=inbox):
+                p, _ = self._run(sc, "--seed", f"{self.SEED}@{HANDLE}")
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn("[FAIL] read_replies", p.stdout)
+                self.assertIn("the inbox could not be read for 1 of them", p.stdout)
+                self.assertIn("[FAIL] wait_reply for a seeded question", p.stdout)
+                self.assertIn('status "check failed"', p.stdout)
+                self.assertIn("RESULT: FAIL (2 of", p.stdout)
+                self.assertNotIn("[FAIL] list_needs_you", p.stdout)
+
+    def test_seeded_question_with_a_reply_passes(self):
+        sc = base_scenario()
+        sc["bots"][GHOST] = []
+        sc["inbox"] = {"messages": [{"id": "msg_reply000001", "to_handle": HANDLE, "thread_id": self.SEED,
+                                     "subject": "Re", "body": "The seeded reply text.", "payload": None,
+                                     "created_at": "2026-01-01T00:00:00Z"}]}
+        p, _ = self._run(sc, "--seed", f"{self.SEED}@{HANDLE}")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("[PASS] read_replies: 1 earlier question(s)", p.stdout)
+        self.assertIn('[PASS] wait_reply for a seeded question: status "replied"', p.stdout)
+        self.assertNotIn("The seeded reply text.", p.stdout + p.stderr)
+
+    def test_passes_when_the_users_own_door_lock_is_strict(self):
+        """A config that locks the door after one wrong key must not make the check with the right key fail."""
+        sc = base_scenario()
+        sc["bots"][GHOST] = []
+        p, _ = self._run(sc, auth_fail_limit=1)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("[PASS] HTTP, right key: 200", p.stdout)
 
     def test_send(self):
         sc = base_scenario()

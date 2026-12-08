@@ -43,6 +43,11 @@ OUTPUT_MAX = 20000
 TIMEOUT_SEC = 30
 INBOX_LIMIT = "100"
 SENT_KEEP = 50
+# orca answers one page: the first 50 open items of a bot, and the first 50 events of an item (oldest first).
+# This server does not ask for further pages. The tool descriptions and the READMEs say so.
+LIST_PAGE = 50
+EVENTS_PAGE = 50
+EVENTS_SHOWN = 12
 BOT_NAME_MAX = 100
 # The only item statuses Claude may see, as `orca ... --json` prints them (seen with Orca 1.4.299: needs_you,
 # waiting, in_progress, planned, done). The CLI takes both "needs-you" and "needs_you" in --status, so a
@@ -277,21 +282,40 @@ class SendLimiter:
         while self._sent and now - self._sent[0] >= 3600:
             self._sent.popleft()
 
+    def _check(self, now: float) -> None:
+        if self.per_hour <= 0:
+            raise Refused("sending is turned off (send_limit_per_hour = 0)")
+        self._trim(now)
+        if len(self._sent) >= self.per_hour:
+            wait = int(3600 - (now - self._sent[0])) + 1
+            raise Refused(f"send limit reached ({self.per_hour} per hour). Try again in about {wait} seconds")
+
     def check(self) -> None:
         with self._lock:
-            if self.per_hour <= 0:
-                raise Refused("sending is turned off (send_limit_per_hour = 0)")
-            now = self._clock()
-            self._trim(now)
-            if len(self._sent) >= self.per_hour:
-                wait = int(3600 - (now - self._sent[0])) + 1
-                raise Refused(f"send limit reached ({self.per_hour} per hour). Try again in about {wait} seconds")
+            self._check(self._clock())
 
     def record(self) -> None:
         with self._lock:
             now = self._clock()
             self._trim(now)
             self._sent.append(now)
+
+    def reserve(self) -> float:
+        """Check the limit and take one place in a single step, before orca is started. Two sends at the same
+        moment can therefore never both pass a limit that has one place left. Returns the place, for release()."""
+        with self._lock:
+            now = self._clock()
+            self._check(now)
+            self._sent.append(now)
+            return now
+
+    def release(self, place: float) -> None:
+        """Give a reserved place back. Only for a send that certainly did not happen."""
+        with self._lock:
+            try:
+                self._sent.remove(place)
+            except ValueError:
+                pass
 
 
 SEND_LIMITER = SendLimiter(CFG.send_limit_per_hour)
@@ -328,7 +352,37 @@ def log_call(tool: str, ok: bool, note: str = "") -> None:
 
 # ---------------------------------------------------------------- errors that reach Claude
 
-_SAFE_CODE_RE = re.compile(r"[A-Za-z0-9_.:-]{1,40}")
+# Error codes of the orca CLI that may be shown to Claude, each with a fixed sentence. A code is a word chosen
+# by Orca, and a word that merely looks harmless can still be a file or terminal name, so a code that is not
+# listed here is never passed on: it goes to errors.log only.
+ORCA_ERROR_TEXT = {
+    "invalid_argument": "orca did not accept the request (invalid_argument; for example a bot name it does not know)",
+    "not_found": "orca did not find what was asked for (not_found)",
+    "selector_not_found": "orca did not find what was asked for (selector_not_found)",
+    "selector_ambiguous": "orca found more than one match (selector_ambiguous)",
+    "runtime_unavailable": "Orca is not running or is restarting (runtime_unavailable)",
+    "remote_runtime_unavailable": "Orca is not reachable (remote_runtime_unavailable)",
+    "runtime_timeout": "Orca did not answer in time (runtime_timeout)",
+    "runtime_error": "Orca reported an internal error (runtime_error)",
+    "internal": "Orca reported an internal error (internal)",
+    "invalid_runtime_response": "the orca command could not read Orca's answer (invalid_runtime_response)",
+    "incompatible_runtime": "the orca command and the running Orca are different versions (incompatible_runtime)",
+    "invalid_environment": "the orca command was started in an environment it does not accept "
+                           "(invalid_environment)",
+    "no_active_sender_terminal": "orca does not know the sending terminal (no_active_sender_terminal)",
+    "unsupported_capability": "this Orca cannot do that (unsupported_capability)",
+}
+UNKNOWN_ORCA_ERROR = "orca returned an error (the code is not one this server passes on)"
+
+
+def _orca_said_no(err) -> "OrcaError":
+    """orca answered {"ok": false}. Only a code from ORCA_ERROR_TEXT is shown; the rest stays local."""
+    if not isinstance(err, dict):
+        return OrcaError("orca returned an error (without an error object)", f"error is {type(err).__name__}")
+    code = err.get("code")
+    public = ORCA_ERROR_TEXT.get(code) if isinstance(code, str) else None
+    return OrcaError(public or UNKNOWN_ORCA_ERROR,
+                     f"code: {str(code)[:200]!r}; message: {str(err.get('message'))[:800]!r}")
 
 
 def _redact(s: str) -> str:
@@ -471,11 +525,15 @@ def run_orca(args: list[str]) -> dict:
         raise OrcaError(f"could not read orca's output (exit code {p.returncode})",
                         f"exit {p.returncode}; stdout: {p.stdout[:500]!r}; stderr: {p.stderr[:500]!r}",
                         kind="unreadable")
-    if not data.get("ok"):
-        err = data.get("error") or {}
-        code = str(err.get("code") or "")
-        shown = code if _SAFE_CODE_RE.fullmatch(code) else "unknown"
-        raise OrcaError(f"orca returned an error (code {shown})", f"{code} {err.get('message', '')}"[:1000])
+    ok = data.get("ok")
+    if ok is not True and ok is not False:
+        # Only a plain true or false counts. Anything else (no "ok" at all, a word, a number) does not say
+        # whether orca did what it was asked, so it is neither treated as a success nor as a failure.
+        raise OrcaError("orca's answer did not say whether it worked",
+                        f"exit {p.returncode}; ok is {type(ok).__name__}; keys of the answer: {sorted(data)}",
+                        kind="unreadable")
+    if ok is False:
+        raise _orca_said_no(data.get("error"))
     result = data.get("result")
     if not isinstance(result, dict):
         raise _shape("no result", f"result is {type(result).__name__}; keys of the answer: {sorted(data)}")
@@ -519,19 +577,45 @@ def _is_open(item: dict) -> bool:
     return item["status"].replace("-", "_") in OPEN_STATUSES
 
 
-def _list_items(r: dict) -> list:
+def _list_items(r: dict, bot: str) -> list:
+    """The items of one bot's list. Nothing of the list is passed on unless every item is open and belongs
+    to the bot that was asked for."""
     items = r.get("items")
     if not isinstance(items, list):
         raise _shape("no list of items", _keys(r))
+    name = r.get("botName")
+    if name is not None and name != bot:
+        raise _shape("the list is another bot's")
     for i in items:
         if not _is_open(_check_item(i)):
             # The list was asked for needs-you and waiting only. Anything else means the filter did not work
             # as this server expects, so nothing of this list is passed on.
             raise _shape("the list holds an item that neither needs you nor is waiting")
+        if i["owner"].get("name") != bot:
+            # The owner is compared with the bot that was asked for, the same way show_item does. An item of
+            # another bot, or one without an owner name, must not be shown under this bot's name.
+            raise _shape("the list holds an item that does not belong to the bot asked for")
     return items
 
 
+def _payload(m: dict):
+    """A message's payload as an object, or None when it has none. orca prints it as JSON text (or null).
+    Text that is not a JSON object is a payload this server has no use for; any other type is an unknown form."""
+    p = m.get("payload")
+    if p is None or isinstance(p, dict):
+        return p
+    if not isinstance(p, str):
+        raise _shape("a message's payload is neither text nor empty", f"type: {type(p).__name__}")
+    try:
+        p = json.loads(p)
+    except json.JSONDecodeError:
+        return None
+    return p if isinstance(p, dict) else None
+
+
 def _inbox_messages(r: dict) -> list:
+    """The messages of one inbox. Every field that links a message to a question is checked here, for every
+    message, so a changed form is reported as "could not check" and never read as "no reply yet"."""
     msgs = r.get("messages")
     if not isinstance(msgs, list):
         raise _shape("no list of messages", _keys(r))
@@ -540,31 +624,107 @@ def _inbox_messages(r: dict) -> list:
             raise _shape("a message is not an object", _keys(m))
         if not isinstance(m.get("to_handle"), str) or "thread_id" not in m or "payload" not in m:
             raise _shape("a message lacks to_handle, thread_id or payload", _keys(m))
+        if not isinstance(m["thread_id"], (str, type(None))):
+            raise _shape("a message's thread_id is neither text nor empty", f"type: {type(m['thread_id']).__name__}")
+        p = _payload(m)
+        if p is not None and not isinstance(p.get("requestId"), (str, type(None))):
+            raise _shape("a message's requestId is neither text nor empty",
+                         f"type: {type(p.get('requestId')).__name__}")
     return msgs
 
 
 # ---------------------------------------------------------------- shaping output
 
-def _clip(s, n: int):
-    if isinstance(s, str) and len(s) > n:
-        return s[:n] + "...(cut)"
-    return s
+def _text(v, limit: int, what: str):
+    """A text field that is passed on to Claude: a string (cut at `limit`) or None. Anything else (an object,
+    a list, a number) is an unknown form. It is never passed on, because its inside was not looked at."""
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise _shape(f"{what} is not text", f"type: {type(v).__name__}")
+    return v if len(v) <= limit else v[:limit] + "...(cut)"
+
+
+def _number(v, what: str):
+    """A number field that is passed on (a time stamp): a number or None."""
+    if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool)):
+        return v
+    raise _shape(f"{what} is not a number", f"type: {type(v).__name__}")
+
+
+def _flag(v, what: str):
+    """A yes/no or a small index that is passed on (for example which reply is recommended)."""
+    if v is None or isinstance(v, (bool, int)):
+        return v
+    raise _shape(f"{what} is neither a yes/no nor a number", f"type: {type(v).__name__}")
+
+
+DECISIONS_MAX = 20      # decisions of one question, and replies of one decision, that are passed on
+
+
+def _decisions(q: dict):
+    """The decisions of an item's question: what is asked and the replies offered. Orca 1.4.299 builds them as
+    {"question", "replies": [{"label", "detail"?, "recommended"}], "multi"?} (bot-item-ask.js); the names an ask
+    uses before that step ("prompt", "options") are read the same way. Only these fields are taken out, each
+    with its type checked. Anything else inside a decision is left behind, not passed on."""
+    decisions = q.get("decisions")
+    if decisions is None:
+        return None
+    if not isinstance(decisions, list):
+        raise _shape("a question's decisions are not a list", f"type: {type(decisions).__name__}")
+    out = []
+    for d in decisions[:DECISIONS_MAX]:
+        if not isinstance(d, dict):
+            raise _shape("a decision is not an object", f"type: {type(d).__name__}")
+        one = {}
+        for key in ("question", "prompt"):
+            if key in d:
+                one[key] = _text(d[key], 600, "a decision's question")
+        for key in ("replies", "options"):
+            if key in d:
+                if not isinstance(d[key], list):
+                    raise _shape("a decision's replies are not a list", f"type: {type(d[key]).__name__}")
+                one[key] = [_decision_reply(r) for r in d[key][:DECISIONS_MAX]]
+        for key in ("recommended", "multi"):
+            if key in d:
+                one[key] = _flag(d[key], f"a decision's {key}")
+        out.append(one)
+    return out
+
+
+def _decision_reply(r) -> dict:
+    if not isinstance(r, dict):
+        raise _shape("a decision's reply is not an object", f"type: {type(r).__name__}")
+    one = {}
+    for key in ("label", "detail"):
+        if key in r:
+            one[key] = _text(r[key], 600, f"a reply's {key}")
+    if "recommended" in r:
+        one["recommended"] = _flag(r["recommended"], "a reply's recommended")
+    return one
 
 
 def _summ_item(i: dict) -> dict:
+    """What is passed on of one item (already checked by _check_item). Each field is taken out one by one;
+    nothing is copied whole, so a field that changed into an object cannot carry its inside along."""
     q = i.get("question") or None
+    w = i.get("wait")
+    if w is not None and not isinstance(w, dict):
+        raise _shape("an item's wait is not an object", f"type: {type(w).__name__}")
+    decisions = None if not q else _decisions(q)
     return {
-        "number": i.get("number"),
-        "bot": (i.get("owner") or {}).get("name"),
-        "title": i.get("title"),
-        "status": i.get("status"),
-        "doneMeans": i.get("doneMeans"),
+        "number": i["number"],
+        "bot": i["owner"].get("name"),
+        "title": _text(i.get("title"), 500, "an item's title"),
+        "status": i["status"],
+        "doneMeans": _text(i.get("doneMeans"), 3000, "an item's doneMeans"),
         "question": None if not q else {
-            "text": _clip(q.get("text"), 1500),
-            "decisions": q.get("decisions"),
+            "text": _text(q.get("text"), 1500, "a question's text"),
+            "decisions": decisions,
         },
-        "wait": i.get("wait"),
-        "lastActivityAt": i.get("lastActivityAt"),
+        "wait": None if not w else {"text": _text(w.get("text"), 3000, "an item's wait text"),
+                                    "at": _number(w.get("at"), "an item's wait time")},
+        "lastActivityAt": _number(i.get("lastActivityAt"), "an item's lastActivityAt"),
     }
 
 
@@ -594,7 +754,7 @@ def do_list_needs_you() -> str:
     failed = 0
     for bot in CFG.bot_list:
         try:
-            out[bot] = [_summ_item(i) for i in _list_items(run_orca(build_list(bot)))]
+            out[bot] = [_summ_item(i) for i in _list_items(run_orca(build_list(bot)), bot)]
         except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
             # One bot failing does not hide the others, and it never turns into an empty list.
             out[bot] = {"error": public_error("list_needs_you", e)}
@@ -624,17 +784,19 @@ def do_show_item(bot: str, number) -> str:
         raise Refused(f"item {number} neither needs the user nor is waiting, so it is not shown "
                       f"(only items that list_needs_you can list may be opened)")
     events = []
-    for e in all_events[-12:]:
+    for e in all_events[-EVENTS_SHOWN:]:
         if not isinstance(e, dict) or not isinstance(e.get("data"), dict) or not isinstance(e.get("actor"), dict):
             raise _shape("an event lacks data or actor", _keys(e))
         d = e["data"]
         events.append({
-            "id": e.get("id"), "kind": e.get("kind"),
-            "actor": e["actor"].get("kind"),
-            "text": _clip(d.get("text") or d.get("note") or "", 1200),
-            "at": e.get("at"),
+            "id": _text(e.get("id"), 80, "an event's id"), "kind": _text(e.get("kind"), 80, "an event's kind"),
+            "actor": _text(e["actor"].get("kind"), 80, "an event's actor"),
+            "text": (_text(d.get("text"), 1200, "an event's text")
+                     or _text(d.get("note"), 1200, "an event's note") or ""),
+            "at": _number(e.get("at"), "an event's time"),
         })
-    return _fit({"item": _summ_item(item) | {"description": _clip(item.get("description"), 3000)},
+    return _fit({"item": _summ_item(item) | {"description": _text(item.get("description"), 3000,
+                                                                  "an item's description")},
                  "recentEvents": events})
 
 
@@ -667,56 +829,81 @@ def _remember_sent(msg_id: str, handle: str) -> None:
 
 
 def _reply_to(m: dict) -> set:
-    """Which question a message answers (its thread_id or the payload's requestId)."""
-    ids = {m.get("thread_id")}
-    p = m.get("payload")
-    if isinstance(p, str):
-        try:
-            p = json.loads(p)
-        except json.JSONDecodeError:
-            p = None
-    if isinstance(p, dict):
+    """Which questions a message names (its thread_id and the payload's requestId). The message has already
+    been checked by _inbox_messages, so both are text or empty."""
+    ids = {m["thread_id"]}
+    p = _payload(m)
+    if p:
         ids.add(p.get("requestId"))
-    return ids
+    return {i for i in ids if i}
 
 
 def _reply_from(m: dict) -> str | None:
-    p = m.get("payload")
-    try:
-        p = json.loads(p) if isinstance(p, str) else p
-        return ((p or {}).get("botAnswer") or {}).get("from") or None
-    except (json.JSONDecodeError, AttributeError):
+    answer = (_payload(m) or {}).get("botAnswer")
+    if answer is None:
         return None
+    if not isinstance(answer, dict):
+        raise _shape("a reply's botAnswer is not an object", f"type: {type(answer).__name__}")
+    return _text(answer.get("from"), 100, "a reply's sender") or None
 
 
-def _collect_replies(sent: list[dict]) -> tuple[dict, list, set]:
+_mismatch_logged: set = set()
+
+
+def _replies_in(handle: str, sent: list[dict]) -> list:
+    """Read one terminal's inbox and return (question id, reply) for the letters that answer a question sent
+    from that same terminal. Raises when the inbox cannot be read or has an unknown form; then nothing of this
+    inbox is used."""
+    msgs = _inbox_messages(run_orca(build_inbox(handle)))
+    known = {d["id"] for d in sent}
+    mine = {d["id"] for d in sent if d["handle"] == handle}
+    found = []
+    for m in msgs:
+        if m["to_handle"] != handle:
+            continue
+        named = _reply_to(m) & known
+        if not named:
+            continue  # never return the contents of unrelated messages
+        if len(named) != 1 or not named <= mine:
+            # The letter names a question that was sent from another terminal, or two of our questions at
+            # once. Which question it answers cannot be told, so its text is not passed on under either.
+            mid = str(m.get("id"))[:60]
+            if mid not in _mismatch_logged and len(_mismatch_logged) < 200:
+                _mismatch_logged.add(mid)
+                _log_error("read_inbox", "mismatch", "a letter was not passed on: it names a question sent from "
+                           "another terminal, or more than one question")
+            continue
+        found.append((next(iter(named)), {
+            "replyId": _text(m.get("id"), 80, "a reply's id"),
+            "from": _reply_from(m) or "(sender not recorded)",
+            "subject": _text(m.get("subject"), 200, "a reply's subject"),
+            "body": _text(m.get("body"), 4000, "a reply's body"),
+            "at": _text(m.get("created_at"), 40, "a reply's time"),
+        }))
+    return found
+
+
+def _collect_replies(sent: list[dict], handles=None) -> tuple[dict, list, set]:
     """Collect only the messages linked to our sent questions, from the sending terminals' inboxes. Never marks read.
+    `handles` limits which inboxes are read (default: every terminal a question was sent from).
     Returns the replies per question id, the error texts, and the terminals whose inbox could not be read
     (for those, "no reply found" does not mean "no reply yet")."""
-    wanted = {d["id"]: d for d in sent}
-    replies: dict[str, list] = {k: [] for k in wanted}
+    replies: dict[str, list] = {d["id"]: [] for d in sent}
     errors = []
     unread: set = set()
     for handle in dict.fromkeys(d["handle"] for d in sent):
+        if handles is not None and handle not in handles:
+            continue
         try:
-            msgs = _inbox_messages(run_orca(build_inbox(handle)))
+            # Everything that can fail for this terminal happens inside this call, so one terminal's broken
+            # inbox never takes the other terminals' replies with it.
+            found = _replies_in(handle, sent)
         except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
             errors.append(public_error("read_inbox", e))
             unread.add(handle)
             continue
-        for m in msgs:
-            if m["to_handle"] != handle:
-                continue
-            hit = [i for i in _reply_to(m) if i in wanted]
-            if not hit:
-                continue  # never return the contents of unrelated messages
-            replies[hit[0]].append({
-                "replyId": m.get("id"),
-                "from": _reply_from(m) or "(sender not recorded)",
-                "subject": _clip(m.get("subject"), 200),
-                "body": _clip(m.get("body"), 4000),
-                "at": m.get("created_at"),
-            })
+        for qid, reply in found:
+            replies[qid].append(reply)
     for k in replies:
         replies[k].sort(key=lambda x: x.get("at") or "")
     return replies, errors, unread
@@ -797,21 +984,21 @@ def do_ask_orchestrator(subject: str, body: str) -> str:
     Everything that stops before orca is started is a Refused or a failure, and nothing was sent."""
     handle = sending_handle()
     args = build_send(subject, body)
-    SEND_LIMITER.check()
+    place = SEND_LIMITER.reserve()      # counted before orca is started; given back only on a certain failure
     try:
         r = run_orca(args)
     except subprocess.TimeoutExpired as e:
-        SEND_LIMITER.record()   # it may have been delivered, so it counts
-        return _send_unknown(e)
+        return _send_unknown(e)         # it may have been delivered, so it stays counted
     except OrcaError as e:
         if e.kind == "error":
-            raise               # orca itself said that it failed: nothing to follow, nothing counted
-        SEND_LIMITER.record()
+            SEND_LIMITER.release(place)
+            raise                       # orca itself said {"ok": false}: nothing was sent, nothing counted
         if e.kind == "unreadable":
-            return _send_unknown(e)
-        r = {}                  # kind "shape": orca said "ok" without a usable result, so it was delivered
-    else:
-        SEND_LIMITER.record()
+            return _send_unknown(e)     # no readable answer, or one that does not say whether it worked
+        r = {}                          # kind "shape": orca said "ok" without a usable result, so it was delivered
+    except BaseException:
+        SEND_LIMITER.release(place)     # orca could not be started at all
+        raise
     qid = r.get("messageId") or r.get("id")
     if not isinstance(qid, str) or not _MSG_ID_RE.fullmatch(qid):
         _log_error("ask_orchestrator", "no-id", "orca accepted the question but returned no usable question id; "
@@ -852,6 +1039,7 @@ async def do_wait_reply(question_id: str) -> str:
     import asyncio
     d = _find_sent(question_id)
     qid = d["id"]
+    sent = _load_sent()     # every question, so a letter that also names another question is recognised
     n = _wait_calls.get(qid, 0) + 1
     _wait_calls[qid] = n
     if n > WAIT_CALLS_MAX:
@@ -861,7 +1049,7 @@ async def do_wait_reply(question_id: str) -> str:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + WAIT_SEC
     while True:
-        replies, errors, unread = await asyncio.to_thread(_collect_replies, [d])
+        replies, errors, unread = await asyncio.to_thread(_collect_replies, sent, {d["handle"]})
         if replies.get(qid):
             return _fit({"questionId": qid, "status": "replied", "replies": replies[qid],
                          "nextSteps": "Tell the user what the reply says."})
@@ -928,9 +1116,12 @@ def build_mcp():
     mcp = FastMCP(
         "orca-duet",
         instructions=(f"Reads the open items of Orca bots on the owner's computer and sends questions to the bot "
-                      f"\"{orch}\". After ask_orchestrator, tell the user in one sentence that it was sent, then "
-                      f"call wait_reply right away without waiting for the user, and pass on the reply when it "
-                      f"arrives. If the result says \"not yet\", call it again as the result says. Use read_replies "
+                      f"\"{orch}\". After ask_orchestrator, look at \"status\" in the result first. Only when it "
+                      f"is \"accepted\": tell the user in one sentence that it was sent, then call wait_reply right "
+                      f"away without waiting for the user, and pass on the reply when it arrives. When it is "
+                      f"\"accepted_untracked\" or \"unknown\", or the call was refused or failed: do not call "
+                      f"wait_reply and do not send again; tell the user what the result says. If wait_reply says "
+                      f"\"not yet\", call it again as the result says. Use read_replies "
                       f"to see replies to earlier questions. Every result of ask_orchestrator and wait_reply has "
                       f"nextSteps: follow it. Never send the same question again because a result was unclear or "
                       f"a reply could not be checked; ask the user first. "
@@ -947,13 +1138,18 @@ def build_mcp():
 
     @mcp.tool(description=f"List the open items that need the user (needs-you) or are waiting, for these bots: "
                           f"{bots}. Read only. A bot whose list could not be read has an \"error\" instead of "
-                          f"a list (that is not the same as an empty list). {data_note}")
+                          f"a list (that is not the same as an empty list). At most the first {LIST_PAGE} "
+                          f"open items of each bot are listed; a bot with more has the rest only in Orca. "
+                          f"{data_note}")
     def list_needs_you() -> str:
         return _wrap("list_needs_you", do_list_needs_you)
 
-    @mcp.tool(description=f"Show one item that needs the user or is waiting, and its recent events. bot is one "
+    @mcp.tool(description=f"Show one item that needs the user or is waiting, and some of its events. bot is one "
                           f"of: {bots}. number is the item number (digits). Items in any other state (done, in "
-                          f"progress, planned, ...) are refused. Read only. {data_note}")
+                          f"progress, planned, ...) are refused. recentEvents holds the last {EVENTS_SHOWN} of the "
+                          f"first {EVENTS_PAGE} events orca returns, oldest first: for an item with more than "
+                          f"{EVENTS_PAGE} events these are not the newest ones, so say so instead of presenting "
+                          f"them as the latest state. Read only. {data_note}")
     def show_item(bot: str, number: int) -> str:
         return _wrap("show_item", do_show_item, bot, number)
 

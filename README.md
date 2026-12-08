@@ -17,8 +17,8 @@ computer needs a way to be reached from the internet. This README uses Tailscale
 
 | Tool | What it does | Suggested permission in claude.ai |
 |---|---|---|
-| `list_needs_you` | Lists items that need you or are waiting, for the bots you configured | Always allow |
-| `show_item` | Shows one item that needs you or is waiting, and its recent events (bot name + item number). Items in any other state are refused | Always allow |
+| `list_needs_you` | Lists items that need you or are waiting, for the bots you configured (the first 50 of each bot) | Always allow |
+| `show_item` | Shows one item that needs you or is waiting, and some of its events (bot name + item number). Items in any other state are refused. See [How much is read](#how-much-is-read) | Always allow |
 | `ask_orchestrator` | Sends one question to your orchestrator bot. A line (`body_prefix`) is added at the top so the bot knows where it came from. Subject up to 100 characters, body up to 2000 | **Ask every time** |
 | `wait_reply` | Waits for the reply to a question it sent. One call waits up to 45 s, reading the inbox every 5 s; up to 8 calls per question (about 6 minutes). Read only | Always allow |
 | `read_replies` | Shows replies to earlier questions, grouped by question id. Does not wait. Read only | Always allow |
@@ -38,11 +38,28 @@ told what to do in `nextSteps`:
 |---|---|---|---|
 | `accepted` | `true` | Orca took the question and the server wrote down its id | Tell you, then wait for the reply with `wait_reply` |
 | `accepted_untracked` | `true` | Orca took the question, but the reply cannot be followed from claude.ai (orca gave no question id, or the sent list could not be written). The reply still arrives in Orca on your computer | Tell you; do not send it again; do not wait |
-| `unknown` | `null` | orca did not answer in time, or its answer could not be read. The question may or may not have arrived | Tell you to look in Orca; do not send it again unless you ask |
+| `unknown` | `null` | orca did not answer in time, its answer could not be read, or its answer did not say whether it worked (no plain `"ok": true` or `"ok": false`). The question may or may not have arrived | Tell you to look in Orca; do not send it again unless you ask |
 
 A call that stops before orca is started (bad input, send limit, server not started in an Orca terminal) is
-answered with `Refused: ...`, and nothing was sent. When orca itself answers that sending failed, the result is
-`Failed: ...`. Sends with an `unknown` outcome count toward `send_limit_per_hour`, because they may have arrived.
+answered with `Refused: ...`, and nothing was sent. When orca itself answers `"ok": false`, the result is
+`Failed: ...` and nothing was sent either. Sends with an `unknown` outcome count toward `send_limit_per_hour`,
+because they may have arrived. A place in the hourly limit is taken before orca is started and given back only
+when the send certainly failed, so two sends at the same moment cannot both use the last place.
+
+**If your own program reads the result, look at `status` first, not at `sent`.** In 0.1.0 `sent` was always
+`true` in a result; now it is `null` when the outcome is unknown, and a program that treats everything except
+`true` as "failed, send again" would send a question twice. A result that is not JSON starts with `Refused:` or
+`Failed:`; nothing was sent then.
+
+```python
+result = json.loads(text)             # text: what ask_orchestrator returned (JSON unless Refused/Failed)
+if result["status"] == "accepted":
+    wait_for(result["questionId"])    # the only case in which wait_reply is useful
+elif result["status"] == "accepted_untracked":
+    tell_user("Sent. The reply will arrive in Orca; it cannot be followed from here.")
+else:                                 # "unknown": sent is null. Do NOT send again by yourself
+    tell_user("Could not confirm that the question arrived. Please look in Orca.")
+```
 
 `wait_reply` and `read_replies` tell "no reply yet" apart from "the inbox could not be read": in the second
 case `wait_reply` returns `"status": "check failed"` at once instead of waiting, and `read_replies` shows
@@ -59,7 +76,21 @@ If Orca answers in a form this version does not know (for example after an Orca 
 missing field, another type), the tool returns an error such as `orca's answer did not have the expected form
 (no list of items)`. It never turns such an answer into "nothing is waiting for you"; a really empty list is
 still a normal answer. In `list_needs_you` the error is shown for the bot concerned and the other bots are
-still listed.
+still listed. The same error is returned when the list Orca answers for one bot holds an item of another bot,
+or an item without an owner name: nothing of that list is passed on. A field that should be text (a title, a
+description, an event's text, a reply's body) but arrives as something else is an error too; what is inside it
+is not passed on.
+
+### How much is read
+
+The server asks orca once per bot and once per item, and reads the one page orca answers:
+
+- `list_needs_you` returns at most the **first 50** open items of each bot. If a bot has more, the rest is
+  only visible in Orca; the result does not say that there are more.
+- `show_item` returns in `recentEvents` the **last 12 of the first 50 events** of the item, oldest first.
+  For an item with more than 50 events these are not the newest ones (events 39 to 50, not the latest).
+  Claude is told so in the tool description. To see the latest events of such an item, open it in Orca.
+- Replies are searched in the newest 100 letters of the inbox of each terminal a question was sent from.
 
 ## Requirements
 
@@ -158,7 +189,9 @@ stop it first or choose another `port`; otherwise the start fails with an "addre
 
 Replies from the orchestrator arrive in the inbox of the Orca terminal that sent the question. The server
 remembers each sent question id and that terminal (`sent.jsonl`, no subject or body), so replies can still be
-read after restarting the server in another tab.
+read after restarting the server in another tab. A letter is returned as a reply only when it lies in the inbox
+of the terminal its question was sent from and names that one question; a letter that names a question sent
+from another terminal, or two of your questions at once, is not returned (a line in `errors.log` says so).
 
 ## Stop
 
@@ -305,7 +338,9 @@ python server.py --new-key
   | a tool name | another word (an error type) | Unexpected error; the full text is in `errors.log` |
 - **Errors shown to Claude are short:** a fixed message and an error id, never the exception text, so local
   paths, your account name and command lines do not reach claude.ai. The full text is in `errors.log` under the
-  same id.
+  same id. An error code from orca is shown only when it is one of the codes listed in `server.py`
+  (`ORCA_ERROR_TEXT`, for example `invalid_argument` or `not_found`); any other code is replaced by a fixed
+  sentence and kept in `errors.log`, because a short word can also be a file, bot or terminal name.
 - **What Claude can see:** the titles, questions, descriptions and recent events of the items that need you
   or are waiting, of the bots you list in `bots`, and replies to questions this server sent. Items in any
   other state are not shown, even by number. Do not list bots whose items you do not want in claude.ai.
@@ -346,9 +381,12 @@ python check_live.py --send           # also sends one real test question (run i
 - `check_live.py` prints one `PASS` / `FAIL` / `SKIP` line per check and ends with exit code 0 when all passed
   (1 = a check failed, 2 = it could not start). It prints counts, item numbers and status words, never item text.
   It reads your config the same way the server does (`--config <path>` or `ORCA_DUET_CONFIG`); `--port <n>`
-  chooses another test port.
+  chooses another test port. One setting is not taken from your config: the door lock of the checked server is
+  set to a high limit, because the check presents a wrong key on purpose and a strict `auth_fail_limit` of your
+  own would lock the door before the check with the right key.
 - `check_live.py --seed <msg_id>@<term_handle>` puts an earlier question into the sent list first, so
-  `read_replies` and `wait_reply` can be checked without sending anything new.
+  `read_replies` and `wait_reply` can be checked without sending anything new. When the inbox cannot be read,
+  both checks are `FAIL` (`wait_reply` passes only with `replied`, `not yet` or `stopped waiting`).
 - `.github/workflows/tests.yml` runs the unit and end-to-end tests on Windows, macOS and Linux with Python 3.11
   to 3.14, and checks every pinned package for known vulnerabilities with `pip-audit`.
 
@@ -371,12 +409,17 @@ Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
   that were waiting could be opened with `show_item`; items that were done or in progress were refused;
   bots with nothing waiting gave an empty list. The states come back spelled `waiting`, `in_progress`, `done`
   and `needs_you`. No item was in the needs-you state at the time, so that spelling was seen only in the
-  history of items, not on a live item.
+  history of items, not on a live item. For the same reason the decisions of a live question were not seen
+  passing through the server: their form is taken from Orca's own program.
 - The limit to items that need you or are waiting, the checks of Orca's answers and the data-not-instructions
   note, each broken on purpose (19 variants): every variant made the tests fail.
 - The changes to sending and reply checking, each broken on purpose (14 variants: the Orca-terminal check, the
   three outcomes, the send limit for unknown outcomes, inbox failures, the tool description, the log notes):
   every variant made the tests fail.
+- The fixes made after a code review of the three points above (a send whose answer does not say whether it
+  worked, the owner of listed items, text fields in another type, replies tied to the sending terminal, the
+  fixed list of error codes, the send limit taken before orca is started, the changed instructions, the stricter
+  `check_live.py`), each broken on purpose (46 variants): every variant made the tests fail.
 - `pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-09.
 
 Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, Orca 1.4.291, mcp 1.30.0, uvicorn 0.55.0):

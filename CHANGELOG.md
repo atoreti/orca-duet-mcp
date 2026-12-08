@@ -49,11 +49,42 @@ virtual environment), start the server. Your key, config file and sent list are 
   `"not yet"` after waiting. `read_replies` shows `could not check: ...` for the questions whose inbox could not
   be read, instead of `no reply yet`.
 - New `note` values in `calls.log`: `send_unknown`, `untracked_no_id`, `untracked_not_saved`, `inbox_failed`.
+- An answer of orca to a send that does not say whether it worked (no plain `"ok": true` or `"ok": false`) is
+  now `unknown` as well, and counts toward the limit. Before, such an answer was taken for a failure, so Claude
+  could send the question a second time. **If your own program reads the result, look at `status` before
+  `sent`:** `sent` is `null` when the outcome is unknown (see "What `ask_orchestrator` reports" in the README).
+- A place in `send_limit_per_hour` is taken before orca is started and given back only when the send certainly
+  failed, so two sends at the same moment cannot both use the last place.
+- The server's instructions no longer tell Claude to wait for a reply after every send: only after a result
+  with `"status": "accepted"`.
+- `list_needs_you` checks that every item of a bot's list belongs to that bot. A list that holds another
+  bot's item, or an item without an owner name, is an error for that bot, and nothing of it is passed on.
+- A field that should be text (title, description, question, wait, an event's text, a reply's subject or body)
+  is passed on only when it is text or empty. In another type it is an error, and what is inside is not passed
+  on. Long titles are cut at 500 characters and "done means" at 3000 (they were not cut before). The decisions
+  of a question (what is asked and the replies offered) are passed on field by field in the form Orca 1.4.299
+  builds them; anything else inside a decision is left behind, and at most 20 decisions with 20 replies each
+  are passed on.
+- A letter is returned as a reply only when it lies in the inbox of the terminal its question was sent from and
+  names that one question. Before, with questions sent from two terminals, a letter in one inbox that named the
+  other terminal's question was shown as that question's reply.
+- The fields that link a letter to a question (`thread_id`, `payload`, `requestId`) are checked for their type.
+  An inbox with such a field in another type is reported as "could not check" for that terminal only; before,
+  it was read as "no reply yet", or the whole call failed and the other terminals' replies were lost.
+- An error code from orca is shown to Claude only when it is on a fixed list in `server.py`
+  (`ORCA_ERROR_TEXT`). Before, any code made of letters, digits and a few signs was passed on as it was.
+- The descriptions of `list_needs_you` and `show_item` and both READMEs now say how much is read: the first 50
+  open items of each bot, and the last 12 of the first 50 events of an item (not the newest ones when an item
+  has more than 50). What is read did not change.
 - `check_live.py` now prints one PASS / FAIL / SKIP line per check and ends with exit code 0 (all passed),
   1 (a check failed) or 2 (could not be set up). It no longer prints item titles, item text or replies:
   only counts, item numbers and status words. New option `--port` (default 8792).
   `show_item` is checked with the first open item it finds instead of always item 1.
   Its temporary folder (key and logs) is deleted when it ends.
+  A broken inbox now fails the check: `read_replies` fails when the inbox of a question could not be read, and
+  `wait_reply` passes only with `replied`, `not yet` or `stopped waiting`. The door lock of the checked server
+  is set to a high limit, so a strict `auth_fail_limit` of your own no longer makes the check with the right key
+  fail.
 
 ## 0.1.0 (2026-12-06)
 

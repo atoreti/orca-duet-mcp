@@ -147,6 +147,9 @@ def main(argv: list) -> int:
             return 0
         if send.get("mode") == "no_id":         # delivered, but no question id comes back
             return _answer({})
+        if send.get("mode") == "no_ok":         # delivered, but the answer does not say whether it worked
+            sys.stdout.write(json.dumps({"id": "fake", "result": {"messageId": qid}}))
+            return 0
         return _answer({"messageId": qid})
 
     if argv[:2] == ["orchestration", "inbox"]:
