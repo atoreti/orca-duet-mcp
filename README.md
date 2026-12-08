@@ -42,8 +42,10 @@ told what to do in `nextSteps`:
 
 A call that stops before orca is started (bad input, send limit, server not started in an Orca terminal) is
 answered with `Refused: ...`, and nothing was sent. When orca itself answers `"ok": false`, the result is
-`Failed: ...` and nothing was sent either. Sends with an `unknown` outcome count toward `send_limit_per_hour`,
-because they may have arrived. A place in the hourly limit is taken before orca is started and given back only
+`Failed: ...` and nothing was sent either; the same when the operating system could not start orca at all
+(not found, not allowed, or a part of its path is not a folder). Anything else that goes wrong once orca has been started is `unknown`,
+also an answer that looks like JSON but cannot be read. Sends with an `unknown` outcome count toward
+`send_limit_per_hour`, because they may have arrived. A place in the hourly limit is taken before orca is started and given back only
 when the send certainly failed, so two sends at the same moment cannot both use the last place.
 
 **If your own program reads the result, look at `status` first, not at `sent`.** In 0.1.0 `sent` was always
@@ -90,6 +92,9 @@ The server asks orca once per bot and once per item, and reads the one page orca
 - `show_item` returns in `recentEvents` the **last 12 of the first 50 events** of the item, oldest first.
   For an item with more than 50 events these are not the newest ones (events 39 to 50, not the latest).
   Claude is told so in the tool description. To see the latest events of such an item, open it in Orca.
+- A question in an item shows at most **20 decisions with 20 replies each**. When there are more, the
+  question (or the decision) has a `notShown` line that says how many are missing; open the item in Orca to
+  see all. Orca 1.4.299 itself allows 5 decisions with 8 replies each, so nothing is cut with that version.
 - Replies are searched in the newest 100 letters of the inbox of each terminal a question was sent from.
 
 ## Requirements
@@ -227,7 +232,9 @@ Replies from the orchestrator arrive in the inbox of the Orca terminal that sent
 remembers each sent question id and that terminal (`sent.jsonl`, no subject or body), so replies can still be
 read after restarting the server in another tab. A letter is returned as a reply only when it lies in the inbox
 of the terminal its question was sent from and names that one question; a letter that names a question sent
-from another terminal, or two of your questions at once, is not returned (a line in `errors.log` says so).
+from another terminal, or more than one question at once, is not returned (a line in `errors.log` says so).
+Every question id a letter carries is counted (`thread_id` and the `requestId` of its payload), also an id this
+server has no record of: a letter that names your question and some other one may be the answer to the other one.
 
 ## Stop
 

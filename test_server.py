@@ -350,11 +350,32 @@ class OrcaShapeTest(_Base):
         self.assertEqual(left[ORCH][0]["question"]["decisions"], [{"question": "Which day?",
                                                                    "replies": [{"label": "Friday"}]}])
         self.assertNotIn(SECRET_TEXT, json.dumps(left))
-        many = [{"question": f"q{n}", "replies": [{"label": f"r{m}"} for m in range(30)]} for n in range(30)]
+        # (only the first decision has many replies, so that the whole result stays under OUTPUT_MAX)
+        many = [{"question": f"q{n}", "replies": [{"label": f"r{m}"} for m in range(30 if n == 0 else 1)]}
+                for n in range(30)]
         item = _item(1, "waiting", question={"text": "Which one?", "decisions": many})
         got = self._list({ORCH: {"items": [item]}, BOT_B: {"items": []}, BOT_C: {"items": []}})[ORCH][0]
         self.assertEqual((len(got["question"]["decisions"]), len(got["question"]["decisions"][0]["replies"])),
                          (server.DECISIONS_MAX, server.DECISIONS_MAX))
+        # A cut is never silent: the result says how many are missing.
+        self.assertEqual(got["question"]["notShown"], "10 more decisions are not shown here (only the first 20 "
+                                                      "of 30). Open the item in Orca to see all.")
+        self.assertEqual(got["question"]["decisions"][0]["notShown"],
+                         "10 more replies are not shown here (only the first 20 of 30). "
+                         "Open the item in Orca to see all.")
+        for n_dec, n_rep, dec_note, rep_note in ((20, 20, False, False), (21, 20, True, False), (20, 21, False, True),
+                                                 (5, 8, False, False)):
+            exact = [{"question": f"q{n}", "replies": [{"label": f"r{m}"} for m in range(n_rep if n == 0 else 1)]}
+                     for n in range(n_dec)]
+            item = _item(1, "waiting", question={"text": "Which one?", "decisions": exact})
+            q = self._list({ORCH: {"items": [item]}, BOT_B: {"items": []}, BOT_C: {"items": []}})[ORCH][0]["question"]
+            with self.subTest(decisions=n_dec, replies=n_rep):
+                self.assertEqual("notShown" in q, dec_note)
+                self.assertEqual("notShown" in q["decisions"][0], rep_note)
+                self.assertEqual(len(q["decisions"]), min(n_dec, 20))
+                self.assertEqual(len(q["decisions"][0]["replies"]), min(n_rep, 20))
+                self.assertEqual([r["label"] for r in q["decisions"][0]["replies"]][-1], f"r{min(n_rep, 20) - 1}")
+                self.assertNotIn("notShown", q["decisions"][-1])
         long_one = _item(1, "waiting", title="t" * 600, doneMeans="d" * 3100)
         out = self._list({ORCH: {"items": [long_one]}, BOT_B: {"items": []}, BOT_C: {"items": []}})
         self.assertEqual(out[ORCH][0]["title"], "t" * 500 + "...(cut)")
@@ -763,9 +784,13 @@ class SendLimiterTest(_Base):
         server.configure(test_config(send_limit_per_hour=1))
         try:
             with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": H1}):
-                with mock.patch.object(server, "run_orca", side_effect=RuntimeError("down")):
-                    with self.assertRaises(RuntimeError):
-                        server.do_ask_orchestrator("s", "b")
+                # Certain failures: orca said no, or the operating system could not start it.
+                for certain in (server.OrcaError("orca said no", kind="error"), FileNotFoundError(2, "no orca"),
+                                PermissionError(13, "denied"), NotADirectoryError(20, "not a folder")):
+                    with self.subTest(certain=type(certain).__name__), \
+                            mock.patch.object(server, "run_orca", side_effect=certain):
+                        with self.assertRaises(type(certain)):
+                            server.do_ask_orchestrator("s", "b")
                 with mock.patch.object(server, "run_orca", return_value={"messageId": "msg_lim000002"}) as ro:
                     server.do_ask_orchestrator("s", "b")
                     self.assertEqual(ro.call_count, 1)
@@ -965,6 +990,58 @@ class SendOutcomeTest(_Base):
         finally:
             server.configure(test_config())
 
+    def test_answer_that_python_cannot_read_is_unknown_and_stays_counted(self):
+        """orca has run and printed something that is JSON by its looks, but reading it raises (a number with
+        thousands of digits is refused by Python). The question may have arrived."""
+        huge = '{"ok": true, "result": {"messageId": "' + self.QID + '", "n": ' + "9" * 5000 + "}}"
+        with self.assertRaises(ValueError):
+            json.loads(huge)                                    # the case this test is about
+        deep = "[" * 100000 + "]" * 100000
+        for stdout in (huge, deep):
+            server.configure(test_config(send_limit_per_hour=1))
+            fake = mock.Mock(stdout=stdout, stderr="", returncode=0)
+            with self.subTest(stdout=stdout[:30]), mock.patch("subprocess.run", return_value=fake) as run:
+                out = self._ask()
+                d = self._assert_no_resend_hint(out)
+                self.assertEqual((d["sent"], d["status"], d["questionId"]), (None, "unknown", ""))
+                self.assertIn("could not read orca's output", d["reason"])
+                self.assertEqual((_last_log()["ok"], _last_log()["note"]), (False, "send_unknown"))
+                self.assertTrue(self._ask().startswith("Refused: send limit"))      # the place was kept
+                self.assertEqual(run.call_count, 1)
+                with self.assertRaises(server.OrcaError) as cm:                     # the read tools: unreadable
+                    server.run_orca(server.build_list(ORCH))
+                self.assertEqual(cm.exception.kind, "unreadable")
+        server.configure(test_config())
+
+    def test_anything_that_goes_wrong_after_orca_was_started_is_unknown_and_stays_counted(self):
+        """Only "the operating system could not start orca" is a certain failure. Any other exception may have
+        come after orca ran, so it is "unknown" and uses up the send."""
+        for exc in (ValueError("bad number " + SECRET_PATH), MemoryError(), OSError(32, "broken pipe"),
+                    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"), RuntimeError("something " + SECRET_PATH),
+                    KeyError("result")):
+            server.configure(test_config(send_limit_per_hour=1))
+            with self.subTest(exc=type(exc).__name__), mock.patch("subprocess.run", side_effect=exc) as run:
+                out = self._ask()
+                d = self._assert_no_resend_hint(out)
+                self.assertEqual((d["sent"], d["status"]), (None, "unknown"))
+                self.assertNotIn("secret-folder", out)
+                self.assertEqual(server._load_sent(), [])
+                self.assertTrue(self._ask().startswith("Refused: send limit"))      # the place was kept
+                self.assertEqual(run.call_count, 1)
+        server.configure(test_config())
+
+    def test_orca_that_could_not_be_started_is_a_failure_and_does_not_count(self):
+        for exc in (FileNotFoundError(2, "not found", SECRET_PATH), PermissionError(13, "denied", SECRET_PATH),
+                    NotADirectoryError(20, "not a folder", SECRET_PATH)):
+            server.configure(test_config(send_limit_per_hour=1))
+            with self.subTest(exc=type(exc).__name__), mock.patch("subprocess.run", side_effect=exc):
+                out = self._ask()
+                self.assertTrue(out.startswith("Failed:"), out)
+                self.assertNotIn("secret-folder", out)
+            with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}):
+                self.assertEqual(json.loads(self._ask())["status"], "accepted")     # the place was given back
+        server.configure(test_config())
+
     def test_orca_not_starting_is_a_failure(self):
         with mock.patch("subprocess.run", side_effect=FileNotFoundError(2, "not found", SECRET_PATH)):
             out = self._ask()
@@ -1029,6 +1106,17 @@ class SendToolListingTest(_Base):
         self.assertIn("At most the first 50 open items of each bot", tools["list_needs_you"])
         self.assertIn("the last 12 of the first 50 events orca returns, oldest first", tools["show_item"])
         self.assertIn("these are not the newest ones", tools["show_item"])
+        for tool in ("list_needs_you", "show_item"):
+            self.assertIn('at most 20 decisions with 20 replies each; "notShown" says when some are missing',
+                          tools[tool])
+        self.assertEqual(server.DECISIONS_MAX, 20)
+        here = Path(server.__file__).resolve().parent
+        for name, limit in (("README.md", "**20 decisions with 20 replies each**"),
+                            ("README.ja.md", "**問い20件、1件につき答え20件まで**")):
+            doc = (here / name).read_text(encoding="utf-8")
+            with self.subTest(name):
+                self.assertIn(limit, doc)
+                self.assertIn("`notShown`", doc)
         self.assertEqual((server.LIST_PAGE, server.EVENTS_PAGE, server.EVENTS_SHOWN), (50, 50, 12))
 
     def test_listed_with_the_reason_outside_an_orca_terminal(self):
@@ -1154,6 +1242,42 @@ class RepliesTest(_Base):
                 self.assertNotIn("WRONG-TERMINAL", waited)
                 self.assertIn("the real reply to B", asyncio.run(server.do_wait_reply(b)))
         self.assertIn("a letter was not passed on", server.CFG.error_file.read_text(encoding="utf-8"))
+
+    def test_letter_that_also_names_a_question_not_in_the_sent_list_is_not_returned(self):
+        """Question A is in the sent list. A letter that names A and, in its other field, a question this
+        server does not know (never recorded, or pushed out of the list) may be the answer to that other
+        question, so its text is not shown under A. Both directions, in read_replies and in wait_reply."""
+        a, other = "msg_aaaaaa111", "msg_zzzzzz999"
+        server._remember_sent(a, H1)
+        for name, letter in (
+                ("thread ours, payload other", _reply(H1, a, "OTHER-QUESTION text 1", "msg_w1")
+                 | {"payload": json.dumps({"requestId": other, "botAnswer": {"from": ORCH}})}),
+                ("thread other, payload ours", _reply(H1, other, "OTHER-QUESTION text 2", "msg_w2")
+                 | {"payload": json.dumps({"requestId": a, "botAnswer": {"from": ORCH}})}),
+                ("payload id of another kind", _reply(H1, a, "OTHER-QUESTION text 3", "msg_w3")
+                 | {"payload": json.dumps({"requestId": "request-77"})})):
+            with self.subTest(name), mock.patch.object(server, "run_orca", return_value={"messages": [letter]}):
+                out = server._wrap("read_replies", server.do_read_replies)
+                self.assertEqual(json.loads(out)["questions"][0]["replies"], "no reply yet")
+                with mock.patch.object(server, "POLL_SEC", 0.01), mock.patch.object(server, "WAIT_SEC", 0.05):
+                    waited = asyncio.run(server.do_wait_reply(a))
+                self.assertIn('"not yet"', waited)
+                self.assertNotIn("OTHER-QUESTION", out + waited)
+        self.assertIn("a letter was not passed on", server.CFG.error_file.read_text(encoding="utf-8"))
+
+    def test_letter_that_names_only_our_question_is_returned_in_each_of_its_forms(self):
+        """The forms a real reply has: the same id in both fields (what Orca 1.4.299 sends), or in one only."""
+        a = "msg_aaaaaa111"
+        server._remember_sent(a, H1)
+        for name, letter in (
+                ("both fields", _reply(H1, a, "reply one") | {"payload": json.dumps({"requestId": a})}),
+                ("thread only", _reply(H1, a, "reply two")),
+                ("thread and a payload without an id", _reply(H1, a, "reply three")
+                 | {"payload": json.dumps({"botAnswer": {"from": ORCH}})}),
+                ("payload only", _reply(H1, None, "reply four") | {"payload": json.dumps({"requestId": a})})):
+            with self.subTest(name), mock.patch.object(server, "run_orca", return_value={"messages": [letter]}):
+                got = json.loads(server._wrap("read_replies", server.do_read_replies))["questions"][0]["replies"]
+                self.assertEqual([r["body"] for r in got], [letter["body"]])
 
     def test_letter_naming_two_questions_of_one_terminal_is_not_returned(self):
         """Both questions were sent from the same terminal. A letter whose thread names one of them and whose

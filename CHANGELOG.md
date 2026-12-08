@@ -88,6 +88,19 @@ virtual environment), start the server. Your key, config file and sent list are 
 - The fields that link a letter to a question (`thread_id`, `payload`, `requestId`) are checked for their type.
   An inbox with such a field in another type is reported as "could not check" for that terminal only; before,
   it was read as "no reply yet", or the whole call failed and the other terminals' replies were lost.
+- A letter that names one of your questions together with another question id is not returned either, also
+  when the other id is one this server has no record of (never written down, or pushed out of the sent list).
+  Every id a letter carries is counted (`thread_id` and the payload's `requestId`). Before, only the ids in the
+  sent list were counted, so such a letter was shown under your question although it may answer the other one.
+  A real reply of Orca 1.4.299 carries the same id in both places and is returned as before.
+- A send in which something goes wrong after orca was started is now `unknown` and keeps its place in
+  `send_limit_per_hour`, whatever went wrong (for example an answer that looks like JSON but cannot be read).
+  Only "the operating system could not start orca" (not found, not allowed, or a part of its path is not a folder) and a plain
+  `"ok": false` give the place back. Before, such an error gave the place back although the question may have
+  arrived. An answer that cannot be read is "unreadable" for the read tools as well, instead of an internal error.
+- When a question has more than 20 decisions, or a decision more than 20 replies, the result now says so in a
+  `notShown` line (`10 more decisions are not shown here (only the first 20 of 30). ...`). Before, the rest was
+  left out without a word. The tool descriptions and both READMEs name the limit.
 - An error code from orca is shown to Claude only when it is on a fixed list in `server.py`
   (`ORCA_ERROR_TEXT`). Before, any code made of letters, digits and a few signs was passed on as it was.
 - The descriptions of `list_needs_you` and `show_item` and both READMEs now say how much is read: the first 50
