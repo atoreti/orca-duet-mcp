@@ -3098,6 +3098,38 @@ class KeyFileTest(_Base):
         self.assertIn("is not a text file", str(cm.exception))
         self.assertNotIn("marker", str(cm.exception))
 
+    def test_no_key_is_made_through_a_link_to_a_file_that_is_not_there(self):
+        """Windows makes a new file where such a link points, POSIX refuses. The start refuses on both, as
+        --check says it will; --new-key puts a real file in the place of the link."""
+        self.kf.parent.mkdir(parents=True)
+        target = self.kf.parent / "elsewhere-key"
+        self.kf.write_bytes(b"a-key-behind-a-link\n")
+        with mock.patch.object(server.os.path, "islink", lambda p: Path(p) == self.kf):
+            self.assertEqual(server.ensure_key(), "a-key-behind-a-link")    # a link to a real key is used as before
+        self.kf.unlink()
+        with mock.patch.object(server.os.path, "islink", lambda p: Path(p) == self.kf), \
+                mock.patch.object(server, "_write_new") as write:
+            with self.assertRaises(server.KeyFileError) as cm:
+                server.ensure_key()
+            write.assert_not_called()
+        self.assertIn("it is a link to a file that is not there", str(cm.exception))
+        self.assertIn("--new-key", str(cm.exception))
+        self.assertEqual(server.key_file_state()[0], "none")            # (no real link here: nothing was made)
+        try:
+            os.symlink(target, self.kf)                                 # the real thing, where links can be made
+        except OSError:
+            return
+        with self.assertRaises(server.KeyFileError):
+            server.ensure_key()
+        self.assertFalse(target.exists())                               # nothing was written where the link points
+        self.assertEqual(server.key_file_state(), ("bad", "it is a link to a file that is not there"))
+        target.write_bytes(b"a-key-behind-a-link\n")
+        self.assertEqual(server.ensure_key(), "a-key-behind-a-link")    # a real link to a real key: as before
+        target.unlink()
+        new = server.ensure_key(rotate=True)
+        self.assertFalse(os.path.islink(self.kf) or target.exists())
+        self.assertEqual((server.ensure_key(), server.key_file_state()), (new, ("ok", "")))
+
     def test_the_start_stops_with_one_line_when_the_key_file_cannot_be_used(self):
         import io
         self.kf.parent.mkdir(parents=True)

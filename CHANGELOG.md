@@ -26,7 +26,8 @@ virtual environment), start the server. Your key, config file and sent list are 
   To tell that, it sends one request without a key, and only to this computer: only when opening the port
   failed with "address already in use" on an address this computer has. With any other `host` or error it
   connects to nothing and fails with the reason. A key file that is empty, not text, unreadable, a folder
-  or a link to a file that is gone is a `FAIL` (only "no key file yet" is normal).
+  or a link to a file that is gone is a `FAIL` (only "no key file yet" is normal). The server does not start
+  with such a link either (on Windows it made the key where the link points).
 - `--check`, `--new-key` and `--show-config` cannot be combined: two of them together are a usage error (exit
   code 2) before the settings are read, and the key file is not touched. `--show-config` also prints where
   the settings come from (`settings`).

@@ -571,6 +571,11 @@ def ensure_key(rotate: bool = False) -> str:
             raise
         return key
     try:
+        if os.path.islink(kf) and not os.path.exists(kf):
+            # POSIX refuses to make a file through such a link; Windows would make the key where the link
+            # points. The same on both, and the same as --check says: the server does not start with it.
+            raise KeyFileError(f"the key file {kf} cannot be used: it is a link to a file that is not there. "
+                               f"Look at what is there; `python server.py --new-key` puts a new key in its place")
         key = secrets.token_urlsafe(48)
         _write_new(kf, key)
         return key
