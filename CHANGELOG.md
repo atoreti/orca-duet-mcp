@@ -171,7 +171,8 @@ virtual environment), start the server. Your key, config file and sent list are 
   of the config file is made before the file is copied, the commands are typed in a terminal tab inside Orca,
   copying the key on macOS and Linux, the connector URL written out (`https://<machine>.<tailnet>.ts.net/mcp`;
   the old wording could lead to a URL without the `/`), what opening the way in does (said before the
-  command, after a pointer to "Security"), and a new section "Try it" with the first things to ask. The
+  command, after a pointer to "Security"), that the `off` command Tailscale prints after it is not the one
+  to use (it names no path), and a new section "Try it" with the first things to ask. The
   Japanese README now has the settings table and a table of the words it uses.
 - New section "Stop exposing it" in both READMEs: stopping the server does not close the way in from the
   internet, because `tailscale funnel --bg` keeps running across restarts of the computer. It tells you to

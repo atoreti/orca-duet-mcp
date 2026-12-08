@@ -3050,6 +3050,25 @@ class FirstReadDocsTest(unittest.TestCase):
                     self.assertNotIn(ph, steps)
                 self.assertEqual(steps.count(".ts.net/mcp"), 2)     # the form, and what its end looks like
 
+    def test_the_off_command_tailscale_prints_after_the_way_in_is_opened_is_not_to_be_run(self):
+        """`tailscale funnel --bg` ends its output with "To disable the proxy, run: ..." and an `off` that names
+        no path (Tailscale 1.106.4, messageForPort). The step that opens the way in says so, after its
+        command, and sends the reader to the section that closes one path. The printed command is not quoted
+        (test_every_off_command_names_the_path)."""
+        says = {"README.md": ("## Make it reachable", "**Do not run the command of that line.**", "It is an `off` without a path",
+                              "To close the way in, use the steps of\n   [Stop exposing it](#stop-exposing-it)."),
+                "README.ja.md": ("## 外から届くようにする", "**その行の命令は打たないでください。**", "道を書かない `off` で",
+                                 "閉じる時は「外への道を閉じる」の節の手順を使います。")}
+        for name, (heading, do_not, why, instead) in says.items():
+            text = self._section(name, heading)
+            steps = text[:text.index("\n### ")]
+            step = steps[steps.index("\n3. "):steps.index("\n4. ")]
+            with self.subTest(doc=name):
+                self.assertEqual(step.count("`To disable the proxy, run:`"), 1)
+                order = [step.index(ph) for ph in ("tailscale funnel --bg 8791", "`To disable the proxy, run:`",
+                                                   do_not, why, instead)]
+                self.assertEqual(order, sorted(order))
+
     def test_the_key_can_be_copied_on_each_system_and_the_first_things_to_ask_are_given(self):
         says = {"README.md": ("## Add it to claude.ai", "### Try it", "### Replacing the key",
                               ("also an empty\n   one", "cannot choose one of the item's answers and cannot change\n   its state",

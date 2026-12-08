@@ -199,7 +199,7 @@ orca-duet MCP 0.1.1: listening on http://127.0.0.1:8791/mcp (Ctrl+C to stop).
 
 1. <https://login.tailscale.com/start> でアカウントを作る(無料の Personal で足ります)。
 2. Tailscale を入れてログインする(Windows: `winget install --id Tailscale.Tailscale -e`)。`tailscale status` で確かめる。
-3. **先に `tailscale serve status` を見る。** Tailscale で何も出していない PC では `No serve config` と出ます。Funnel は番号(ポート番号)ごとに入ります。この PC の 443 番で Tailscale が出している物は、今まで tailnet の中だけ(tailnet only)だった道も含めて、全部がインターネットから届くようになります。443 番の下に外へ出したくない物が1つでもあれば、ここで止めてください。次の命令は、このサーバーを 443 番の道 `/` に置き、すでにある `/` の1件を置き換えます。見た後、サーバーを起動したまま、別の端末のタブで `tailscale funnel --bg 8791` を打つ。**この命令で開いた道は、サーバーを止めても、PC を起動し直しても、閉じる命令を打つまで開いたままです**(「外への道を閉じる」の節)。初めての時は Funnel(と HTTPS の証明書)を有効にするリンクが出るので、開いて有効にし、同じ命令をもう一度打つ。
+3. **先に `tailscale serve status` を見る。** Tailscale で何も出していない PC では `No serve config` と出ます。Funnel は番号(ポート番号)ごとに入ります。この PC の 443 番で Tailscale が出している物は、今まで tailnet の中だけ(tailnet only)だった道も含めて、全部がインターネットから届くようになります。443 番の下に外へ出したくない物が1つでもあれば、ここで止めてください。次の命令は、このサーバーを 443 番の道 `/` に置き、すでにある `/` の1件を置き換えます。見た後、サーバーを起動したまま、別の端末のタブで `tailscale funnel --bg 8791` を打つ。**この命令で開いた道は、サーバーを止めても、PC を起動し直しても、閉じる命令を打つまで開いたままです**(「外への道を閉じる」の節)。初めての時は Funnel(と HTTPS の証明書)を有効にするリンクが出るので、開いて有効にし、同じ命令をもう一度打つ。命令が通ると、Tailscale は出力の最後に `To disable the proxy, run:` で始まる行を出します。**その行の命令は打たないでください。** 道を書かない `off` で、Tailscale が 443 番で出している物を全部選びます。閉じる時は「外への道を閉じる」の節の手順を使います。
 4. `tailscale funnel status` に `https://<機器の名前>.<tailnet の名前>.ts.net` の形の住所が出る。コネクタの URL は、その後ろに `/mcp` を付けた `https://<機器の名前>.<tailnet の名前>.ts.net/mcp` です(末尾が `.ts.net/mcp` になる。`/` を重ねない)。
 
 ### 外への道を閉じる
@@ -451,7 +451,7 @@ python check_live.py --send           # 本当に1件送る(Orca の端末のタ
 - 版 0.1.1 での本番の道(claude.ai → Funnel → Orca)。
 - 版 0.1.1 での本物の Orca への送信(送信の試験は偽の orca だけ)と、判断待ちの状態にある本物の項目とその問い。
 - 1.106.4 以外の Tailscale の版。
-- Funnel を止める操作。「外への道を閉じる」の節の命令(`tailscale funnel --https=443 --set-path=/ off`、道を書かない `off` がその番号の道を全部選び、確かめてくるのは道が2本以上の時だけであること、`off` が行き先を見ないこと、足す命令が同じ道の1件を置き換えること、Funnel が番号ごとに入ること、`reset` が消す範囲)と、何も出していない時の `No serve config` の表示は、Tailscale の公式の説明と 1.106.4 のソースから取りました。この版では打っていません。状態の行の形と、`tailscale funnel status` と `tailscale serve status` が同じ1件を表示することは、1台の PC で見ました。
+- Funnel を止める操作。「外への道を閉じる」の節の命令(`tailscale funnel --https=443 --set-path=/ off`、道を書かない `off` がその番号の道を全部選び、確かめてくるのは道が2本以上の時だけであること、`off` が行き先を見ないこと、足す命令が同じ道の1件を置き換えること、Funnel が番号ごとに入ること、`reset` が消す範囲)と、何も出していない時の `No serve config` の表示、`funnel --bg` の直後に出る `To disable the proxy` の行は、Tailscale の公式の説明と 1.106.4 のソースから取りました。この版では打っていません。状態の行の形と、`tailscale funnel status` と `tailscale serve status` が同じ1件を表示することは、1台の PC で見ました。
 - 「鍵の替え方」の手順の通し(claude.ai を相手に)。動いているサーバーが古い鍵を持ち続け、起動し直すと新しい鍵だけを受け付けることは、試験で確かめています。コネクタの削除と足し直しは 0.1.0 の時に行い、この版ではやり直していません。
 - 正しくない鍵の新しい数え方を、claude.ai を相手に確かめること。claude.ai が同じ鍵をくり返すことは 0.1.0 の時に見ました。そういうコネクタが締め出しを起こさなくなったことは、自分で打った要求でしか確かめていません。
 - claude.ai からの要求に `Origin` の見出しが付くか、付くなら何か。0.1.1 は `calls.log` に記録しますが、本番の道の記録はまだ誰も見ていません。

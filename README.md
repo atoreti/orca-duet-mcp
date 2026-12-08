@@ -304,6 +304,10 @@ tailscale funnel --bg 8791
    you run the command that closes it** ([Stop exposing it](#stop-exposing-it)).
    The first time, Tailscale prints a link to enable Funnel (and HTTPS certificates) for your tailnet.
    Open it, enable, and run the command again.
+   When the command has worked, Tailscale ends its output with a line that starts with
+   `To disable the proxy, run:`. **Do not run the command of that line.** It is an `off` without a path,
+   which takes everything Tailscale serves on port 443. To close the way in, use the steps of
+   [Stop exposing it](#stop-exposing-it).
 4. `tailscale funnel status` shows an address like `https://<machine>.<tailnet>.ts.net`.
    The connector URL is that address plus `/mcp`, for example `https://my-pc.example-tailnet.ts.net/mcp`
    (it ends in `.ts.net/mcp`; do not double the `/`).
@@ -750,7 +754,8 @@ Not checked yet:
 - Turning Funnel off. The commands in "Stop exposing it" (`tailscale funnel --https=443 --set-path=/ off`,
   that `off` without a path takes every path of the port and asks only when there are several, that `off`
   does not look at the destination, that adding an entry replaces one at the same path, that Funnel is on for a whole
-  port, what `reset` clears, and the `No serve config` line of an empty status) were taken from Tailscale's documentation and from the source of version 1.106.4; they were not run
+  port, what `reset` clears, the `No serve config` line of an empty status, and the `To disable the proxy` line
+  after `funnel --bg`) were taken from Tailscale's documentation and from the source of version 1.106.4; they were not run
   for this version. The form of the status line and that `tailscale funnel status` and
   `tailscale serve status` list the same entry were seen on one computer.
 - The steps in "Replacing the key" as a whole, against claude.ai. That a running server keeps the old key and
