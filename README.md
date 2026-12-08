@@ -184,7 +184,7 @@ Setting `ORCA_DUET_CONFIG` once in the terminal avoids this.
 | `bots` | `[]` (= orchestrator only) | `ORCA_DUET_BOTS` (comma separated) | Bots Claude may read |
 | `orca_exe` | auto (`orca` on PATH, then `%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`) | `ORCA_DUET_ORCA_EXE` | Path to the orca CLI |
 | `host` / `port` | `127.0.0.1` / `8791` | `ORCA_DUET_HOST` / `ORCA_DUET_PORT` | Where the server listens |
-| `state_dir` | `~/.config/orca-duet-mcp` | `ORCA_DUET_STATE_DIR` | Key, call log, sent question ids |
+| `state_dir` | `~/.config/orca-duet-mcp` | `ORCA_DUET_STATE_DIR` | Key, call log, sent question ids. Use a folder that holds nothing else (the default is one): the server uses a `key` file and adds to log files that are already there |
 | `body_prefix` | `Request from Duet (claude.ai):` | `ORCA_DUET_BODY_PREFIX` | First line of every question |
 | `auth_fail_limit` / `auth_fail_window_sec` / `auth_lockout_sec` | `5` / `60` / `300` | `ORCA_DUET_AUTH_...` | Door lock after failed attempts (see Security) |
 | `send_limit_per_hour` | `20` | `ORCA_DUET_SEND_LIMIT_PER_HOUR` | Max questions per rolling hour; `0` = read only |
@@ -255,25 +255,49 @@ tailscale funnel --bg 8791
 
    The first time, Tailscale prints a link to enable Funnel (and HTTPS certificates) for your tailnet.
    Open it, enable, and run the command again.
+   The command puts this server at the path `/` of port 443. If `tailscale funnel status` already shows a
+   line for `/` that you made for something else, the command would replace that entry: do not run it before
+   you have decided what to do with the other one.
 4. `tailscale funnel status` shows a URL like `https://<machine>.<tailnet>.ts.net/`.
    The connector URL is that URL plus `mcp`, for example `https://my-pc.example-tailnet.ts.net/mcp`.
 
 ### Stop exposing it
 
+Look first at what is there:
+
 ```sh
-tailscale funnel --https=443 off
+tailscale funnel status
+```
+
+This tool's entry is the line that has **both** the path `/` and the destination `http://127.0.0.1:8791`,
+under your address without a port number (that is port 443):
+
+```text
+https://my-pc.example-tailnet.ts.net (Funnel on)
+|-- / proxy http://127.0.0.1:8791
+```
+
+Only when that line is there, close that one path, and look again:
+
+```sh
+tailscale funnel --https=443 --set-path=/ off
 tailscale funnel status      # must no longer show a line that ends in 127.0.0.1:8791
 ```
 
+- **If that line is not there, do not run the `off` command.** When no line ends in `127.0.0.1:8791`, this
+  tool's entry is already gone and there is nothing to close. When the line for `/` shows another
+  destination, that entry belongs to something else: `off` does not look at the destination, it removes
+  whatever is at the path you name.
+- **Keep `--set-path=/` in the command.** Without a path, `off` takes everything Tailscale serves on port 443
+  and asks only when there is more than one path. If this tool's entry were already gone and a single entry
+  of another use were left, it would be removed without a question.
+- If you exposed the server in another way (another `port` in your settings, another HTTPS port, another
+  path), the line shows your values: check the line with them, and use them in the command.
 - **Stopping the server does not close the way in.** `tailscale funnel --bg 8791` keeps running in the
   background: it survives closing the terminal, restarting Tailscale and restarting the computer (Tailscale's
   documentation, "Effects of rebooting and restarting"). Until you turn it off, your public address keeps
   pointing at port 8791 of this computer, and whatever listens there later is reachable from the internet.
-- `off` removes what Tailscale serves on port 443 of this computer. That is the one entry
-  `tailscale funnel --bg 8791` made (it shows as `/ proxy http://127.0.0.1:8791` in `tailscale funnel status`
-  and in `tailscale serve status`; both list the same entry).
-- If you serve other paths on port 443 yourself, Tailscale asks before it removes them all. Answer no and name
-  only this entry: `tailscale funnel --https=443 --set-path=/ off`.
+- `tailscale funnel status` and `tailscale serve status` list the same entry.
 - **`tailscale funnel reset` is not the way to stop this server.** It clears the whole Serve and Funnel
   configuration of the computer, also entries you made for other things. Use it only when nothing else on this
   computer uses Serve or Funnel.
@@ -322,11 +346,13 @@ Three things to know first:
 
 **If the key may have leaked** (someone else may hold it), close the way in first:
 
-1. Close the way in from the internet: `tailscale funnel --https=443 off`
-   (see [Stop exposing it](#stop-exposing-it)).
+1. Close the way in from the internet, in the two steps of [Stop exposing it](#stop-exposing-it): look at
+   `tailscale funnel status`, and only when it shows this tool's line (`/ proxy http://127.0.0.1:8791`) run
+   `tailscale funnel --https=443 --set-path=/ off`. Write down the destination the line showed.
 2. Stop the server (`Ctrl+C`).
 3. Make the new key: `python server.py --new-key`
-4. Start the server again, then expose it again: `tailscale funnel --bg 8791`
+4. Start the server again, then expose it again to the destination you wrote down in step 1:
+   `tailscale funnel --bg 8791` (your port instead of 8791 if the line showed another one).
 5. In claude.ai, delete the connector and add it again with the new key.
 6. Look at `calls.log` in `state_dir` for tool calls you did not make (time and tool name; a call that got in
    has `"ok": true`), and in Orca for questions to your bot that you did not send.
@@ -371,7 +397,7 @@ Try it in a chat: "Do I have any Orca items waiting for me?", "Show item 1 of Or
 |---|---|---|
 | Tool results: titles, questions, recent events and descriptions of the items that need you or are waiting, of the bots in `bots`, and replies to questions this server sent (long texts are cut) | Anthropic (claude.ai), when Claude calls a tool | Remove bots from `bots`; stop the server; remove the connector |
 | The questions Claude sends to your orchestrator | Stay on your computer (written by Claude in claude.ai, delivered to Orca locally) | Set `send_limit_per_hour = 0`, or set `ask_orchestrator` to ask every time and decline |
-| HTTPS requests from claude.ai and the server's answers | Pass through Tailscale's Funnel relay to your computer | `tailscale funnel --https=443 off` |
+| HTTPS requests from claude.ai and the server's answers | Pass through Tailscale's Funnel relay to your computer | Close this tool's Funnel entry (see [Stop exposing it](#stop-exposing-it)) |
 | The key | Stored in your claude.ai connector settings | Replace it (see [Replacing the key](#replacing-the-key)); remove the connector |
 
 The server itself makes no outgoing network connections: it only listens, and runs the local `orca` command.
@@ -469,35 +495,56 @@ before use, and use the server at your own responsibility (see also the no-warra
 
 Remove only what this tool added: the one Funnel entry, the connector, and the files it wrote.
 
-1. **Close the way in from the internet first:**
+1. **Close the way in from the internet first.** Look at what is there:
 
    ```sh
-   tailscale funnel --https=443 off
+   tailscale funnel status
+   ```
+
+   Only when it shows this tool's line, with both the path `/` and the destination `http://127.0.0.1:8791`
+   (`|-- / proxy http://127.0.0.1:8791`), close that one path and look again:
+
+   ```sh
+   tailscale funnel --https=443 --set-path=/ off
    tailscale funnel status      # must no longer show a line that ends in 127.0.0.1:8791
    ```
 
-   Do this even if you stopped the server long ago: `tailscale funnel --bg` keeps running across restarts of
-   the computer. Do not use `tailscale funnel reset` unless nothing else on this computer uses Serve or Funnel
+   Look also when you stopped the server long ago: `tailscale funnel --bg` keeps running across restarts of
+   the computer. If the line is not there, do not run `off` (it would remove an entry of another use).
+   Do not use `tailscale funnel reset` unless nothing else on this computer uses Serve or Funnel
    (it clears all of it). Details: [Stop exposing it](#stop-exposing-it).
 2. Stop the server (`Ctrl+C` in its tab).
 3. In claude.ai, remove the `orca-duet` connector (where you added it; see "Add it to claude.ai").
 4. Delete the files this tool wrote. There are four, all in `state_dir` (default `~/.config/orca-duet-mcp`,
-   on Windows `%USERPROFILE%\.config\orca-duet-mcp`), plus the config file if you made one:
+   on Windows `%USERPROFILE%\.config\orca-duet-mcp`), plus the config file if you made one.
+   `python server.py --show-config`, run with the same `--config` and `ORCA_DUET_*` settings you start the
+   server with, prints the folder and the config file in use.
 
-   | File | What it is |
-   |---|---|
-   | `key` | The key |
-   | `calls.log` | One line per request (time, tool name, success, a short reason) |
-   | `errors.log` | Full text of errors (may contain local paths) |
-   | `sent.jsonl` | Ids of the questions sent, the sending terminal and the time |
-   | `config.toml` | Your settings, if you made the file (default place: the same folder; otherwise where `--config` or `ORCA_DUET_CONFIG` points) |
+   | File | What it is | How to tell that it is this tool's |
+   |---|---|---|
+   | `key` | The key | One line of 64 characters (letters, digits, `-`, `_`), and the path is the one the server prints at each start as `Key file:` |
+   | `calls.log` | One line per request (time, tool name, success, a short reason) | Every line is a JSON object that starts with `{"at": "<time>", "tool": "`, and `tool` is one of the five tool names or `(auth)` |
+   | `errors.log` | Full text of errors (may contain local paths) | Every line is a JSON object with the four fields `at`, `tool`, `id` and `detail` |
+   | `sent.jsonl` | Ids of the questions sent, the sending terminal and the time | Every line is a JSON object with the three fields `id` (`msg_...`), `handle` (`term_...`) and `at` |
+   | `config.toml` | Your settings, if you made the file (default place: the same folder; otherwise where `--config` or `ORCA_DUET_CONFIG` points) | You made it yourself |
 
-   With the default place, delete these five files and then the folder `orca-duet-mcp` if it is empty. If you
-   set `state_dir` to a folder that also holds other things, delete only the four files there, not the folder.
+   What to delete depends on what else is in the folder:
+
+   - **The folder holds only this tool's files** (the default place, or a folder you made for this tool):
+     delete the files of the table, then the folder if it is empty.
+   - **The folder also holds other things** (you set `state_dir` to a folder you use for something else as
+     well): a name does not tell who made a file. The server reads a `key` file that was already there, and
+     adds its lines to a `calls.log`, `errors.log` or `sent.jsonl` that was already there. Open each file and
+     delete it only when the right column of the table fits all of it. A file that was there before you first
+     started this server, or that has lines of another kind in it, is not only this tool's: leave it (or take
+     out this tool's lines by hand). Do not delete the folder.
+
    The server writes nothing else and nowhere else. (The logs and the sent list grow by one line per call,
    error or question and are never trimmed. Deleting them while the server is stopped is also safe when you
    keep using it; the server then forgets earlier questions, so `read_replies` no longer finds their replies.)
-5. Delete this folder (it contains `.venv`).
+5. Delete the folder of this tool (it contains `.venv`), if it holds only what came with this tool and the
+   `.venv` you made in it. If you keep other things in it, or put the tool's files into a folder you use for
+   something else as well, delete only the tool's own files and `.venv`.
 6. If you installed Tailscale only for this, uninstall it from your system's app settings.
 
 What these steps leave as it is:
@@ -611,10 +658,12 @@ Not checked yet:
 - Sending with version 0.1.1 against a real Orca (only the fake orca was used for sending), and a real item
   in the needs-you state with its question.
 - Tailscale versions other than 1.106.4.
-- Turning Funnel off. The commands in "Stop exposing it" (`tailscale funnel --https=443 off`, the question
-  Tailscale asks when several paths share port 443, `--set-path=/`, and what `reset` clears) were taken from
-  Tailscale's documentation and from the source of version 1.106.4; they were not run for this version. That
-  `tailscale funnel status` and `tailscale serve status` list the same entry was seen on one computer.
+- Turning Funnel off. The commands in "Stop exposing it" (`tailscale funnel --https=443 --set-path=/ off`,
+  that `off` without a path takes every path of the port and asks only when there are several, that `off`
+  does not look at the destination, that adding an entry replaces one at the same path, and what `reset`
+  clears) were taken from Tailscale's documentation and from the source of version 1.106.4; they were not run
+  for this version. The form of the status line and that `tailscale funnel status` and
+  `tailscale serve status` list the same entry were seen on one computer.
 - The steps in "Replacing the key" as a whole, against claude.ai. That a running server keeps the old key and
   that a restarted one accepts only the new key is covered by a test; deleting and re-adding the connector was
   done for 0.1.0, not for this version.

@@ -135,16 +135,23 @@ virtual environment), start the server. Your key, config file and sent list are 
 ### Documentation
 
 - New section "Stop exposing it" in both READMEs: stopping the server does not close the way in from the
-  internet, because `tailscale funnel --bg` keeps running across restarts of the computer. It gives the command
-  that removes only what this tool added (`tailscale funnel --https=443 off`) and says why
-  `tailscale funnel reset` is not the command to use (it clears every Serve and Funnel entry of the computer).
+  internet, because `tailscale funnel --bg` keeps running across restarts of the computer. It tells you to
+  look at `tailscale funnel status` first and, only when the line of this tool is there (path `/` and
+  destination `http://127.0.0.1:8791`, both), to close that one path with
+  `tailscale funnel --https=443 --set-path=/ off`. It says why the path has to be named (without it, `off`
+  takes everything on port 443, also a single entry of another use) and why `tailscale funnel reset` is not
+  the command to use (it clears every Serve and Funnel entry of the computer).
   **If you stopped using this server but never turned Funnel off, do it now.**
 - "Replacing the key" is rewritten: the server has to be stopped and started for a new key to count, and the
   steps differ when the key may have leaked (close the way in first, then replace, then look at `calls.log`)
   and for a routine replacement (delete the connector first).
 - "Uninstall" now starts with turning Funnel off and lists every file the server writes (`key`, `calls.log`,
   `errors.log`, `sent.jsonl`, and `config.toml` if you made one) instead of telling you to delete the whole
-  folder. A test compares this list with the code.
+  folder. A test compares this list with the code. For a `state_dir` that also holds other things, it says
+  how to tell that a file is this tool's (the server uses a `key` and adds to logs that were already there,
+  so the name does not tell) and to leave what cannot be told; the tool's own folder is deleted only when it
+  holds nothing else. The settings table and `config.example.toml` now say to give `state_dir` a folder of
+  its own.
 - The Tailscale commands in these sections were taken from Tailscale's documentation and the source of
   version 1.106.4. They were not run for this version (see "What has been tested").
 

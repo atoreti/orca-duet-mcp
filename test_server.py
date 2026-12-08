@@ -2177,7 +2177,8 @@ class RemovalDocsTest(unittest.TestCase):
     HERE = Path(__file__).resolve().parent
     DOCS = {"README.md": ("## Uninstall", "### Stop exposing it", "### Replacing the key"),
             "README.ja.md": ("## 消し方", "### 外への道を閉じる", "### 鍵の替え方")}
-    OFF = "tailscale funnel --https=443 off"
+    OFF = "tailscale funnel --https=443 --set-path=/ off"     # names the one path; never the whole port
+    LINE = "/ proxy http://127.0.0.1:8791"                    # what `tailscale funnel status` shows for this tool
 
     def _section(self, name, heading):
         """The text from a heading that starts with `heading` to the next heading of the same or a higher level."""
@@ -2218,6 +2219,70 @@ class RemovalDocsTest(unittest.TestCase):
                 self.assertLess(first_step, text.index(self.OFF))
                 self.assertLess(text.index(self.OFF), text.index("\n2. "))
 
+    def test_every_off_command_names_the_path(self):
+        """`off` without a path takes every path of the port, and asks only when there are several
+        (Tailscale 1.106.4, removeWebServe). So no document may offer it without --set-path."""
+        import re
+        for name in ("README.md", "README.ja.md", "CHANGELOG.md", "SECURITY.md", "docs/prepublish-checklist.md"):
+            text = (self.HERE / name).read_text(encoding="utf-8")
+            offs = re.findall(r"tailscale (?:funnel|serve)[^`\n]*?\boff\b", text)
+            with self.subTest(doc=name):
+                for cmd in offs:
+                    self.assertEqual(cmd, self.OFF)
+                self.assertNotIn("--https=443 off", text)
+        for name in self.DOCS:
+            text = (self.HERE / name).read_text(encoding="utf-8")
+            self.assertGreaterEqual(text.count(self.OFF), 3, name)       # stop, leaked key, uninstall
+
+    def test_the_status_is_looked_at_before_anything_is_closed(self):
+        """In each of the three places: first the status, then this tool's line (path and destination), and
+        only then the command. The command is never in the same block as the first status."""
+        import re
+        for name, sections in self.DOCS.items():
+            for heading in sections:
+                text = self._section(name, heading)
+                with self.subTest(doc=name, section=heading):
+                    status, line, off = (text.index("tailscale funnel status"), text.index(self.LINE),
+                                         text.index(self.OFF))
+                    self.assertLess(status, line)
+                    self.assertLess(line, off)
+            for block in re.findall(r"```sh\n(.*?)```", (self.HERE / name).read_text(encoding="utf-8"), re.S):
+                if self.OFF in block:
+                    with self.subTest(doc=name, block=block[:40]):
+                        # the block with the command starts with the command: the look before it is a step of
+                        # its own, so that the three lines cannot be pasted in one go
+                        self.assertTrue(block.lstrip().startswith(self.OFF), block)
+                        self.assertIn("tailscale funnel status", block.split(self.OFF)[1])    # look again
+        says = {"README.md": ("do not run the `off` command", "does not look at the destination",
+                              "Keep `--set-path=/` in the command", "Only when that line is there",
+                              "to the destination you wrote down in step 1", "the command would replace that entry"),
+                "README.ja.md": ("`off` の命令を打たないでください", "行き先を見ずに", "`--set-path=/` は外さないでください",
+                                 "その行がある時だけ", "手順1で控えた行き先へ", "その1件を置き換えます")}
+        for name, phrases in says.items():
+            text = (self.HERE / name).read_text(encoding="utf-8")
+            for ph in phrases:
+                with self.subTest(doc=name, phrase=ph):
+                    self.assertIn(ph, text)
+
+    def test_shared_folder_only_files_whose_origin_can_be_told_are_deleted(self):
+        says = {"README.md": ("How to tell that it is this tool's", "a name does not tell who made a file",
+                              "that was already there", "leave it", "Do not delete the folder",
+                              "if it holds only what came with this tool", "Use a folder that holds nothing else"),
+                "README.ja.md": ("この道具の物だと確かめる方法", "名前だけでは、誰が作ったファイルかは分かりません",
+                                 "前からあった", "残します", "フォルダは消しません", "だけの時です",
+                                 "ほかの物が入っていないフォルダにしてください")}
+        for name, phrases in says.items():
+            text = (self.HERE / name).read_text(encoding="utf-8")
+            for ph in phrases:
+                with self.subTest(doc=name, phrase=ph):
+                    self.assertIn(ph, text)
+            unin = self._section(name, self.DOCS[name][0])
+            self.assertNotIn("delete only the four files there", unin)          # the old advice: by name
+            self.assertNotIn("そこの4つのファイルだけを消し", unin)
+            self.assertIn("--show-config", unin)
+        self.assertIn("Use a folder that holds nothing else",
+                      (self.HERE / "config.example.toml").read_text(encoding="utf-8"))
+
     def test_stop_exposing_and_key_sections_exist_and_name_the_off_command(self):
         for name, (_, stop, key) in self.DOCS.items():
             with self.subTest(doc=name):
@@ -2257,6 +2322,58 @@ class RemovalDocsTest(unittest.TestCase):
         for name in self.DOCS:
             text = (self.HERE / name).read_text(encoding="utf-8")
             self.assertIsNone(re.search(r"(?m)^\s*(rm |rmdir |del |Remove-Item )", text), name)
+
+
+class OriginOfFilesTest(_Base):
+    """What the READMEs give as the way to tell this tool's files, and the reason they give for looking,
+    checked against what the code really writes."""
+
+    def setUp(self):
+        import tempfile
+        self._dir = tempfile.TemporaryDirectory(prefix="orca-duet-origin-", dir=_TMP)
+        server.configure(test_config(state_dir=self._dir.name))
+
+    def tearDown(self):
+        server.configure(test_config())
+        self._dir.cleanup()
+
+    def test_the_marks_the_readmes_name_are_what_the_code_writes(self):
+        import re
+        server.ensure_key()
+        self.assertRegex(server.CFG.key_file.read_text(encoding="utf-8"), r"\A[A-Za-z0-9_-]{64}\Z")
+        server.log_call("list_needs_you", True)
+        server.log_call("(auth)", False, "wrong_key")
+        server._log_error("show_item", "e1", "detail")
+        server._remember_sent("msg_aaaaaa111", H1)
+        for line in server.CFG.log_file.read_text(encoding="utf-8").splitlines():
+            self.assertTrue(line.startswith('{"at": "'), line)
+            self.assertRegex(line, r'^\{"at": "[^"]+", "tool": "')
+        self.assertEqual([list(json.loads(ln)) for ln in server.CFG.error_file.read_text(encoding="utf-8").splitlines()],
+                         [["at", "tool", "id", "detail"]])
+        sent = [json.loads(ln) for ln in server.CFG.sent_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([list(d) for d in sent], [["id", "handle", "at"]])
+        self.assertTrue(sent[0]["id"].startswith("msg_") and sent[0]["handle"].startswith("term_"))
+        # the tool names the README calls "the five tool names or (auth)"
+        src = (Path(server.__file__).resolve().parent / "server.py").read_text(encoding="utf-8")
+        self.assertEqual(sorted(set(re.findall(r'log_call\("([^"]+)"', src))), ["(auth)"])
+        wrapped = sorted(set(re.findall(r'_wrap\("([^"]+)"', src)))       # every other line: a tool's name
+        self.assertEqual(wrapped, sorted(t.name for t in asyncio.run(server.build_mcp().list_tools())))
+        self.assertEqual(len(wrapped), 5)
+
+    def test_files_that_were_there_before_are_used_and_added_to(self):
+        """The reason the READMEs give: a name does not tell who made a file."""
+        server.CFG.state_path.mkdir(parents=True, exist_ok=True)
+        foreign = "a line of another program\n"
+        for f in (server.CFG.log_file, server.CFG.error_file, server.CFG.sent_file):
+            f.write_text(foreign, encoding="utf-8", newline="\n")
+        server.CFG.key_file.write_text("a-key-that-was-here-before\n", encoding="utf-8", newline="\n")
+        self.assertEqual(server.ensure_key(), "a-key-that-was-here-before")
+        server.log_call("list_needs_you", True)
+        server._log_error("show_item", "e1", "detail")
+        server._remember_sent("msg_aaaaaa111", H1)
+        for f in (server.CFG.log_file, server.CFG.error_file, server.CFG.sent_file):
+            lines = f.read_text(encoding="utf-8").splitlines()
+            self.assertEqual((lines[0], len(lines)), (foreign.strip(), 2), f.name)
 
 
 HOME = str(Path.home())

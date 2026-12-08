@@ -26,6 +26,7 @@ host = "127.0.0.1"
 port = 8791
 
 # Folder for the key, the call log and the list of sent question ids. Empty = ~/.config/orca-duet-mcp
+# Use a folder that holds nothing else: the server uses a key file and adds to log files that are already there.
 # This does not move the config file: it is still read from ~/.config/orca-duet-mcp/config.toml or --config.
 state_dir = ""
 
