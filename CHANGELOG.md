@@ -88,6 +88,20 @@ virtual environment), start the server. Your key, config file and sent list are 
 - `--new-key` now says that a server that is running keeps the old key until it is stopped and started again,
   and that the connector has to be deleted and added again. What the command does did not change.
 
+- **The same wrong key now counts once for the door lock.** A wrong Bearer key that is sent again within
+  `auth_fail_window_sec` is not counted again; a different wrong key is, and a key in the URL or a key that is
+  not sent as `Bearer` still counts every time. Before, claude.ai retrying one old key 5 times locked the owner
+  out for `auth_lockout_sec`. Each refused request still has its line in `calls.log`. To tell that a key is the
+  same, the server keeps a keyed digest of at most `auth_fail_limit` wrong keys, in memory, for the window
+  only. **If you lowered `auth_fail_limit` because you counted on repeats of one key, nothing changes for
+  guessing: different keys lock the door as before.**
+- The screen of the server now shows a short `door:` line when requests are refused and when a lockout starts
+  (time, number of requests, the reason in fixed words; never the key, the URL, a header or a body). Refusals
+  are added up: at most one line a minute, and one in ten minutes while they all came without a key.
+- `calls.log` has a new field `origin` on tool calls that passed the key: `null` without an `Origin` header,
+  else a short plain form of its value. Nothing is refused because of it; it is a record to find out what
+  claude.ai sends. **If your own program reads `calls.log`, it will see this extra field.**
+
 ### Documentation
 
 - New section "Stop exposing it" in both READMEs: stopping the server does not close the way in from the

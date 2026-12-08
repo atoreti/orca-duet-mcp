@@ -162,7 +162,7 @@ Setting `ORCA_DUET_CONFIG` once in the terminal avoids this.
 | `host` / `port` | `127.0.0.1` / `8791` | `ORCA_DUET_HOST` / `ORCA_DUET_PORT` | Where the server listens |
 | `state_dir` | `~/.config/orca-duet-mcp` | `ORCA_DUET_STATE_DIR` | Key, call log, sent question ids |
 | `body_prefix` | `Request from Duet (claude.ai):` | `ORCA_DUET_BODY_PREFIX` | First line of every question |
-| `auth_fail_limit` / `auth_fail_window_sec` / `auth_lockout_sec` | `5` / `60` / `300` | `ORCA_DUET_AUTH_...` | Door lock after wrong keys (see Security) |
+| `auth_fail_limit` / `auth_fail_window_sec` / `auth_lockout_sec` | `5` / `60` / `300` | `ORCA_DUET_AUTH_...` | Door lock after failed attempts (see Security) |
 | `send_limit_per_hour` | `20` | `ORCA_DUET_SEND_LIMIT_PER_HOUR` | Max questions per rolling hour; `0` = read only |
 
 ## Start
@@ -295,21 +295,26 @@ with the old key in between:
 2. Stop the server, run `python server.py --new-key`, start the server again.
 3. In claude.ai, add the connector again with the new key.
 
-**If connecting fails right after a replacement**, look at the last lines of `calls.log`. A connector that still
-holds the old key locks the door after a single request (see Security), and while the door is locked even the
-new key is refused (`"note": "locked"`). Wait `auth_lockout_sec` (default 300 seconds, 5 minutes), or stop and
-start the server (the lock is kept in memory only), then delete and re-add the connector.
+**If connecting fails right after a replacement**, look at the screen of the server and at the last lines of
+`calls.log`. A connector that still holds the old key gets `wrong_key` each time it tries: delete it and add it
+again with the new key. That one old key counts once for the door lock, however often claude.ai repeats it, so
+it does not lock the door by itself (in 0.1.0 a single request from such a connector did). If the lines say
+`locked`, other failed attempts reached the limit together with it, and while the door is locked even the new
+key is refused: wait `auth_lockout_sec` (default 300 seconds, 5 minutes), or stop and start the server (the lock
+is kept in memory only).
 
 ### If claude.ai cannot connect
 
 claude.ai's message does not say why. With a wrong key it was only "could not connect ... check the server URL
-and that the server is running" (seen in the Japanese desktop app). Look at the last lines of `calls.log` in `state_dir`:
+and that the server is running" (seen in the Japanese desktop app). The screen of the server shows a short
+`door:` line when it refuses a request (see "Refused requests show on the server's screen" under Security).
+For each request, look at the last lines of `calls.log` in `state_dir`:
 
 | Last lines of `calls.log` | Meaning | What to do |
 |---|---|---|
 | `"tool": "(auth)"` with `"note": "wrong_key"` | The key reached the server but is not the right one | Copy the key again and paste it at once (see the clipboard note above) |
 | `"tool": "(auth)"` with `"note": "no_key"` | A request came without any key | If every try gives `no_key`, check that the key was entered as an API key for this connector (single `no_key` lines can also come from other requests, such as scanners) |
-| `"tool": "(auth)"` with `"note": "locked"` | The door is locked after wrong keys | Wait `auth_lockout_sec` seconds (default 300), or restart the server, then try again. If five `wrong_key` lines come right before it within a few seconds, claude.ai retried an old key by itself: replace the key in the connector (delete and re-add) only after the wait |
+| `"tool": "(auth)"` with `"note": "locked"` | The door is locked after failed attempts (the screen of the server shows `door: LOCKED` with the time it began) | Wait `auth_lockout_sec` seconds (default 300), or restart the server, then try again. Several `wrong_key` lines within a few seconds are claude.ai retrying one key by itself; they count as one attempt |
 | No new line at the time you tried | The request did not reach the server | Check that the server is running, Funnel is on, and the URL ends in `/mcp` |
 
 All `note` values are listed under "What it stores" in the Security section.
@@ -341,14 +346,35 @@ before use, and use the server at your own responsibility (see also the no-warra
   Only the key stands between them and the tools. Expose it only while you need it, and stop Funnel when done.
 - **One key protects everything.** It is 48 random bytes, compared in constant time, accepted only in the
   `Authorization: Bearer` header. Requests with a key-like word in the URL are refused.
-- **Repeated wrong keys lock the door.** After `auth_fail_limit` wrong keys within `auth_fail_window_sec`,
-  every request, even with the right key, gets HTTP 429 for `auth_lockout_sec`. Requests without any key get
-  401 but do not count, so random scanners cannot lock you out. Someone who keeps guessing *can* keep you
-  locked out; if that happens, change the Funnel URL or stop Funnel.
-  **claude.ai retries a refused key by itself:** in testing it sent the same wrong key 5 times within about
-  5 seconds (seen twice), which is exactly the default `auth_fail_limit`. So one request from a connector that
-  still holds an old key is enough to lock the door for `auth_lockout_sec` (default 5 minutes). When you
-  replace the key, delete the connector first when you can (see [Replacing the key](#replacing-the-key)).
+- **Repeated failed attempts lock the door.** After `auth_fail_limit` failed attempts within
+  `auth_fail_window_sec`, every request, even with the right key, gets HTTP 429 for `auth_lockout_sec`. (The
+  attempt that reaches the limit still gets 401; 429 starts with the next request.) What counts as an attempt:
+
+  | Request | Counted |
+  |---|---|
+  | A wrong key | Once per key. The same wrong key sent again within the window is not counted again; a different wrong key is |
+  | A key-like word in the URL, or an `Authorization` header that is not `Bearer` | Every time |
+  | No key at all | Never (401 only), so random scanners cannot lock you out |
+
+  Someone who keeps guessing *can* keep you locked out; if that happens, change the Funnel URL or stop Funnel.
+
+  **Why the same wrong key counts once.** claude.ai retries a refused key by itself: in testing with 0.1.0 it
+  sent the same wrong key 5 times within about 5 seconds (seen twice), exactly the default `auth_fail_limit`.
+  One request from a connector that still held an old key therefore locked the owner out for 5 minutes.
+  Repeating one key is not guessing. Guessing needs different keys, and each of those counts as before.
+  To tell that a key is the same one, the server keeps a keyed digest of each counted wrong key (HMAC-SHA-256
+  with a random value made when the server starts): at most `auth_fail_limit` of them, in memory only, for
+  `auth_fail_window_sec`. It never keeps a wrong key itself. A request with the right key and the start of a
+  lockout clear them. When you replace the key, still delete the connector first when you can
+  (see [Replacing the key](#replacing-the-key)).
+- **Refused requests show on the server's screen.** The tab where you started the server prints one short line
+  with the time, the number of requests and the reason in fixed words, for example
+  `[14:03:07] door: refused 1 request (1 with a wrong key). One line each in calls.log.` It never prints the
+  key, the URL, a header or a body. So that strangers knocking do not scroll the screen away: the first refusal
+  after a quiet time is printed at once, later ones are added up into one line, at most one line a minute (one
+  in ten minutes while all of them came without any key). A sum that is waiting is printed when the next
+  request arrives. The start of a lockout is always printed at once
+  (`door: LOCKED for 300 seconds, after 5 failed attempts within 60 seconds. ...`).
 - **Sending is capped.** At most `send_limit_per_hour` questions per rolling hour (`0` makes the server read only).
   `wait_reply` is capped per question.
 - **If the key may have leaked, replace it at once**, in the order given in
@@ -356,7 +382,12 @@ before use, and use the server at your own responsibility (see also the no-warra
   again, re-add the connector. The order matters: `--new-key` alone changes only the key file, and a server
   that keeps running goes on accepting the old key.
 - **What it stores** (in `state_dir`, outside this folder by default): the key; `calls.log` with one line per
-  request: time, tool name, success, and for failures a short reason code `note` (no key, no message text);
+  request: time, tool name, success, and for failures a short reason code `note` (no key, no message text).
+  For a tool call that passed the key it also has `origin`: `null` when the request carried no `Origin`
+  header, else the value of that header, cut to 80 characters and with everything that is not a visible ASCII
+  character replaced by `?` (a value that contains the key is not kept). No other header is stored, and nothing
+  is stored of the `Origin` of a refused request. The server does not refuse anything because of `Origin`;
+  this version only records it, to find out on the real route what claude.ai sends;
   `sent.jsonl` with question ids, the sending terminal handle and time (no subject or body); `errors.log` with
   the full text of errors, which may contain local paths. `.gitignore` keeps these out of git if you point
   `state_dir` here.
@@ -366,7 +397,7 @@ before use, and use the server at your own responsibility (see also the no-warra
   | `tool` | `note` | Meaning |
   |---|---|---|
   | `(auth)` | `no_key` | Request without any key; refused with 401, not counted for the lock |
-  | `(auth)` | `wrong_key` | Bearer key that is not the right one; 401, counted |
+  | `(auth)` | `wrong_key` | Bearer key that is not the right one; 401. Every such request has a line, but the same wrong key counts once within the window |
   | `(auth)` | `not_bearer` | `Authorization` header that is not `Bearer`; 401, counted |
   | `(auth)` | `key_in_url` | A key-like word in the URL (even with the right header); 401, counted |
   | `(auth)` | `locked` | Refused with 429 because the door is locked |
@@ -490,6 +521,14 @@ Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
   worked, the owner of listed items, text fields in another type, replies tied to the sending terminal, the
   fixed list of error codes, the send limit taken before orca is started, the changed instructions, the stricter
   `check_live.py`), each broken on purpose (46 variants): every variant made the tests fail.
+- The door lock, the lines on the server's screen and the `Origin` record, against the real server process
+  with our own requests (`DoorLockTest`, `OriginRecordTest` in `test_e2e.py`): one wrong key sent 10 times does
+  not lock, 3 different wrong keys do, the lockout shows on the screen without any key, and a tool call's
+  `Origin` reaches `calls.log`.
+- The new counting of wrong keys, the screen lines and the `Origin` record, each broken on purpose (29 variants:
+  no folding, folding of every key, keeping the key instead of a keyed digest, no bound, no forgetting, counting
+  requests without a key, a line per refusal, keeping the full or a foreign header, ...): every variant made
+  the tests fail.
 - `pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-09.
 
 Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, Orca 1.4.291, mcp 1.30.0, uvicorn 0.55.0):
@@ -526,6 +565,10 @@ Not checked yet:
 - The steps in "Replacing the key" as a whole, against claude.ai. That a running server keeps the old key and
   that a restarted one accepts only the new key is covered by a test; deleting and re-adding the connector was
   done for 0.1.0, not for this version.
+- The new counting of wrong keys against claude.ai itself. That claude.ai repeats the *same* key was seen
+  with 0.1.0; that such a connector no longer locks the door is tested with our own requests only.
+- Whether requests from claude.ai carry an `Origin` header, and which. 0.1.1 records it in `calls.log`; no
+  record from the real route has been looked at yet.
 - `read_replies` through claude.ai (it was not called during the test above).
 - Cloning from GitHub (the repository was not public when this was written).
 

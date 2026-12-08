@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextvars
 import dataclasses
 import datetime as _dt
 import hmac
@@ -111,8 +112,9 @@ class Config:
     state_dir: str = ""
     # Put at the top of every message sent to the orchestrator, so it knows where the message came from.
     body_prefix: str = "Request from Duet (claude.ai):"
-    # Door lock: after auth_fail_limit wrong keys within auth_fail_window_sec,
+    # Door lock: after auth_fail_limit failed attempts within auth_fail_window_sec,
     # refuse every request (even with the right key) for auth_lockout_sec.
+    # The same wrong key sent again within the window is one attempt, not several.
     auth_fail_limit: int = 5
     auth_fail_window_sec: int = 60
     auth_lockout_sec: int = 300
@@ -234,18 +236,28 @@ def configure(cfg: Config) -> None:
 # ---------------------------------------------------------------- limits
 
 class AuthLimiter:
-    """Locks the door after too many wrong keys.
+    """Locks the door after too many failed attempts.
 
-    Only requests that present a credential (wrong key, non-Bearer scheme, key in URL) count.
+    What counts as an attempt:
+    - a wrong key, once per key: the same wrong key sent again within the window is not counted again.
+      A connector that still holds an old key repeats that one key (claude.ai retries by itself), and that
+      must not lock out the person who owns the door. Guessing means different keys, and each new one counts.
+    - a key in the URL, and a key that is not sent as "Bearer": every time.
     Requests with no key at all get 401 but do not count, so random scanners cannot lock you out.
     While locked, every request is refused with 429, even one with the right key
     (otherwise guessing would still work during the lock).
+
+    To tell "the same wrong key" this keeps, for the window only, a keyed digest (HMAC-SHA-256 with a random
+    value made when the server starts) of each wrong key that was counted: never the key itself, at most
+    `limit` of them, in memory only.
     """
 
     def __init__(self, limit: int, window_sec: float, lockout_sec: float, clock=time.monotonic):
         self.limit, self.window, self.lockout = limit, window_sec, lockout_sec
         self._clock = clock
         self._fails: collections.deque = collections.deque()
+        self._seen: dict[bytes, float] = {}  # digest of a counted wrong key -> when it was counted
+        self._salt = secrets.token_bytes(32)
         self._locked_until = 0.0
         self._lock = threading.Lock()
 
@@ -254,19 +266,111 @@ class AuthLimiter:
         with self._lock:
             return max(0.0, self._locked_until - self._clock())
 
-    def failure(self) -> None:
+    def failure(self, wrong_key: bytes | None = None) -> str:
+        """Count one failed attempt. Pass the presented key only for a wrong Bearer key.
+
+        Returns "repeat" (that wrong key was already counted within the window: not counted again),
+        "locked" (this attempt reached the limit and the lockout starts now) or "counted"."""
         with self._lock:
             now = self._clock()
-            self._fails.append(now)
             while self._fails and now - self._fails[0] > self.window:
                 self._fails.popleft()
+            for d in [d for d, at in self._seen.items() if now - at > self.window]:
+                del self._seen[d]
+            if wrong_key is not None:
+                d = hmac.new(self._salt, wrong_key, "sha256").digest()
+                if d in self._seen:
+                    return "repeat"
+                while len(self._seen) >= self.limit:  # cannot grow past the limit, whatever is sent
+                    del self._seen[next(iter(self._seen))]
+                self._seen[d] = now
+            self._fails.append(now)
             if len(self._fails) >= self.limit:
                 self._locked_until = now + self.lockout
                 self._fails.clear()
+                self._seen.clear()
+                return "locked"
+            return "counted"
 
     def success(self) -> None:
         with self._lock:
             self._fails.clear()
+            self._seen.clear()
+
+
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+class DoorNotices:
+    """Short lines on the screen of the server (stderr) about requests the door refused, so that the person
+    who started it sees why claude.ai cannot connect without opening calls.log.
+
+    A line holds the time, how many requests, and one of five fixed phrases. Never the key, the URL, a header
+    or a body. calls.log still has one line per request.
+
+    Strangers knocking must not make the screen scroll away, so only these are printed:
+    - a lockout: at once, always;
+    - refusals: the first one after a quiet time at once, later ones added up into one line. At most one line
+      per `every` seconds, and per `quiet_every` seconds while every refused request came without any key
+      (that is what scanners send).
+    A sum that is waiting is printed when the next request arrives after that time; there is no timer.
+    """
+
+    WORDS = {
+        "wrong_key": "with a wrong key",
+        "key_in_url": "with a key in the URL",
+        "not_bearer": "with a key not sent as 'Bearer'",
+        "no_key": "without a key",
+        "locked": "while the door was locked",
+    }
+
+    def __init__(self, every: float = 60.0, quiet_every: float = 600.0, clock=time.monotonic, emit=None):
+        self.every, self.quiet_every = every, quiet_every
+        self._clock = clock
+        self._emit = emit
+        self._counts: collections.Counter = collections.Counter()
+        self._last: float | None = None
+        self._lock = threading.Lock()
+
+    def _say(self, text: str) -> None:
+        line = f"[{_dt.datetime.now().strftime('%H:%M:%S')}] door: {text}"
+        try:
+            if self._emit:
+                self._emit(line)
+            else:
+                print(line, file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass  # a closed screen must not break the door
+
+    def _flush(self, now: float) -> None:
+        if not self._counts:
+            return
+        gap = self.quiet_every if set(self._counts) == {"no_key"} else self.every
+        if self._last is not None and now - self._last < gap:
+            return
+        total = sum(self._counts.values())
+        parts = ", ".join(f"{self._counts[r]} {w}" for r, w in self.WORDS.items() if self._counts[r])
+        self._say(f"refused {_count(total, 'request')} ({parts}). One line each in calls.log.")
+        self._counts.clear()
+        self._last = now
+
+    def refused(self, reason: str) -> None:
+        with self._lock:
+            self._counts[reason if reason in self.WORDS else "wrong_key"] += 1
+            self._flush(self._clock())
+
+    def locked(self, limit: int, window: float, lockout: float) -> None:
+        with self._lock:
+            self._say(f"LOCKED for {_count(int(lockout), 'second')}, after {_count(limit, 'failed attempt')} "
+                      f"within {_count(int(window), 'second')}. Until then every request gets 429, also one with the right "
+                      f"key. If this was your own connector with an old key: delete it in claude.ai and add it "
+                      f"again. Restarting this server opens the door at once.")
+            self._last = self._clock()
+
+    def passed(self) -> None:
+        with self._lock:
+            self._flush(self._clock())
 
 
 class SendLimiter:
@@ -333,8 +437,33 @@ def ensure_key(rotate: bool = False) -> str:
     return kf.read_text(encoding="utf-8").strip()
 
 
+# The Origin header of the request that is being handled, for calls.log. Set by the door for requests that
+# passed the key; "not a request" everywhere else (unit tests, refused requests).
+_NO_REQUEST = object()
+_ORIGIN: contextvars.ContextVar = contextvars.ContextVar("orca_duet_origin", default=_NO_REQUEST)
+ORIGIN_MAX = 80
+_ORIGIN_PLAIN_RE = re.compile(r"[^\x21-\x7e]")
+
+
+def origin_for_log(headers, key: bytes = b"") -> str | None:
+    """What calls.log keeps of the Origin header: None when the request had none, else its value cut to
+    ORIGIN_MAX characters, with everything that is not a visible ASCII character replaced by "?".
+    A value that contains the key is not kept at all. No other header is looked at.
+
+    This only records. Nothing is refused because of it: the record is there to find out, on the real route,
+    whether requests from claude.ai carry an Origin at all."""
+    for k, v in headers or []:
+        if k.lower() == b"origin":
+            if key and key in v:
+                return "(not kept: it contained the key)"
+            text = _ORIGIN_PLAIN_RE.sub("?", v.decode("latin-1"))
+            return text if len(text) <= ORIGIN_MAX else text[:ORIGIN_MAX] + "..."
+    return None
+
+
 def log_call(tool: str, ok: bool, note: str = "") -> None:
-    """One line per call. Never writes the key, subjects or bodies (note is a short reason code)."""
+    """One line per call. Never writes the key, subjects or bodies (note is a short reason code).
+    For a tool call that came through the door, also what origin_for_log() kept of its Origin header."""
     try:
         CFG.state_path.mkdir(parents=True, exist_ok=True)
         rec = {
@@ -344,6 +473,9 @@ def log_call(tool: str, ok: bool, note: str = "") -> None:
         }
         if note:
             rec["note"] = note[:80]
+        origin = _ORIGIN.get()
+        if origin is not _NO_REQUEST:
+            rec["origin"] = origin
         with CFG.log_file.open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
@@ -1190,12 +1322,14 @@ _URL_KEY_RE = re.compile(r"(key|token|auth|bearer|secret|password)", re.I)
 
 class BearerGate:
     """ASGI door. HTTP requests without the right Bearer key get 401 and never reach the app.
-    After too many wrong keys, every request gets 429 until the lockout ends."""
+    After too many failed attempts, every request gets 429 until the lockout ends (see AuthLimiter).
+    The attempt that reaches the limit still gets 401; 429 starts with the next request."""
 
-    def __init__(self, app, key: str, limiter: AuthLimiter | None = None):
+    def __init__(self, app, key: str, limiter: AuthLimiter | None = None, notices: DoorNotices | None = None):
         self.app = app
         self._key = key.encode("utf-8")
         self.limiter = limiter or AuthLimiter(CFG.auth_fail_limit, CFG.auth_fail_window_sec, CFG.auth_lockout_sec)
+        self.notices = notices or DoorNotices()
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -1203,15 +1337,25 @@ class BearerGate:
         wait = self.limiter.retry_after()
         if wait > 0:
             log_call("(auth)", False, "locked")
+            self.notices.refused("locked")
             return await self._deny(send, 429, b'{"error":"too_many_failed_attempts"}',
                                     [(b"retry-after", str(int(wait) + 1).encode())])
-        reason = self._check(scope)
+        reason, presented = self._check(scope)
         if reason:
+            counted = ""
             if reason != "no_key":
-                self.limiter.failure()
+                # Only a wrong Bearer key is told apart by its value. A key in the URL and a key that is not
+                # sent as Bearer count every time.
+                counted = self.limiter.failure(presented if reason == "wrong_key" else None)
             log_call("(auth)", False, reason)
+            if counted == "locked":
+                self.notices.locked(self.limiter.limit, self.limiter.window, self.limiter.lockout)
+            else:
+                self.notices.refused(reason)
             return await self._deny(send, 401, b'{"error":"unauthorized"}', [(b"www-authenticate", b"Bearer")])
         self.limiter.success()
+        self.notices.passed()
+        _ORIGIN.set(origin_for_log(scope.get("headers"), self._key))
         return await self.app(scope, receive, send)
 
     @staticmethod
@@ -1220,22 +1364,24 @@ class BearerGate:
                     "headers": [(b"content-type", b"application/json"), *extra]})
         await send({"type": "http.response.body", "body": body})
 
-    def _check(self, scope) -> str:
+    def _check(self, scope) -> tuple[str, bytes]:
+        """("", b"") for the right key, else the reason and, for a wrong Bearer key, the key that was sent."""
         qs = scope.get("query_string", b"").decode("latin-1")
         if qs and _URL_KEY_RE.search(qs):
-            return "key_in_url"
+            return "key_in_url", b""
         auth = b""
         for k, v in scope.get("headers", []):
             if k.lower() == b"authorization":
                 auth = v
                 break
         if not auth:
-            return "no_key"
+            return "no_key", b""
         if not auth[:7].lower() == b"bearer ":
-            return "not_bearer"
-        if not hmac.compare_digest(auth[7:].strip(), self._key):
-            return "wrong_key"
-        return ""
+            return "not_bearer", b""
+        presented = auth[7:].strip()
+        if not hmac.compare_digest(presented, self._key):
+            return "wrong_key", presented
+        return "", b""
 
 
 def build_app(key: str):

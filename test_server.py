@@ -56,7 +56,8 @@ class IsolationTest(unittest.TestCase):
         from starlette.testclient import TestClient
         before = server.default_state_dir() / "calls.log"
         size = before.stat().st_size if before.exists() else None
-        TestClient(server.BearerGate(lambda *a: None, "k" * 64)).post("/mcp")
+        quiet = server.DoorNotices(emit=lambda line: None)
+        TestClient(server.BearerGate(lambda *a: None, "k" * 64, notices=quiet)).post("/mcp")
         self.assertTrue((server.CFG.state_path / "calls.log").exists())
         after = before.stat().st_size if before.exists() else None
         self.assertEqual(size, after)
@@ -622,6 +623,89 @@ class AuthLimiterTest(unittest.TestCase):
         lim.success()
         lim.failure()
         self.assertEqual(lim.retry_after(), 0)
+
+    def test_same_wrong_key_counts_once_within_the_window(self):
+        clk = FakeClock()
+        lim = server.AuthLimiter(3, 60, 300, clock=clk)
+        self.assertEqual(lim.failure(b"old-key"), "counted")
+        for _ in range(20):
+            clk.t += 1
+            self.assertEqual(lim.failure(b"old-key"), "repeat")
+        self.assertEqual(lim.retry_after(), 0)
+        self.assertEqual(len(lim._fails), 1)
+
+    def test_different_wrong_keys_each_count_and_lock(self):
+        clk = FakeClock()
+        lim = server.AuthLimiter(3, 60, 300, clock=clk)
+        self.assertEqual(lim.failure(b"guess-1"), "counted")
+        self.assertEqual(lim.failure(b"guess-2"), "counted")
+        self.assertEqual(lim.failure(b"guess-1"), "repeat")
+        self.assertEqual(lim.failure(b"guess-2"), "repeat")
+        self.assertEqual(lim.retry_after(), 0)
+        self.assertEqual(lim.failure(b"guess-3"), "locked")
+        self.assertAlmostEqual(lim.retry_after(), 300)
+
+    def test_attempts_without_a_key_value_count_every_time(self):
+        """A key in the URL and a non-Bearer key are passed without a value: no folding."""
+        lim = server.AuthLimiter(3, 60, 300, clock=FakeClock())
+        self.assertEqual([lim.failure(), lim.failure(), lim.failure()], ["counted", "counted", "locked"])
+
+    def test_same_wrong_key_counts_again_after_the_window(self):
+        clk = FakeClock()
+        lim = server.AuthLimiter(2, 60, 300, clock=clk)
+        self.assertEqual(lim.failure(b"old-key"), "counted")
+        clk.t += 60
+        self.assertEqual(lim.failure(b"old-key"), "repeat")   # still inside the window
+        clk.t += 1
+        self.assertEqual(lim.failure(b"old-key"), "counted")  # the first one is forgotten, so this is 1 of 2
+        self.assertEqual(lim.retry_after(), 0)
+        self.assertEqual(lim.failure(b"another"), "locked")
+
+    def test_one_repeated_key_and_guesses_in_between_still_lock(self):
+        """Repeating one key does not buy extra guesses: the new keys count."""
+        lim = server.AuthLimiter(3, 60, 300, clock=FakeClock())
+        got = [lim.failure(k) for k in (b"a", b"a", b"b", b"a", b"b", b"c")]
+        self.assertEqual(got, ["counted", "repeat", "counted", "repeat", "repeat", "locked"])
+
+    def test_lockout_and_success_forget_the_keys_that_were_counted(self):
+        clk = FakeClock()
+        lim = server.AuthLimiter(2, 60, 300, clock=clk)
+        lim.failure(b"a")
+        self.assertEqual(lim.failure(b"b"), "locked")
+        self.assertEqual(lim._seen, {})
+        clk.t += 301
+        self.assertEqual(lim.failure(b"a"), "counted")  # not "repeat": the lockout wiped what was kept
+        lim.success()
+        self.assertEqual(lim._seen, {})
+        self.assertEqual(lim.failure(b"a"), "counted")
+
+    def test_what_is_kept_is_a_keyed_digest_and_never_more_than_the_limit(self):
+        clk = FakeClock()
+        lim = server.AuthLimiter(4, 60, 300, clock=clk)
+        wrong = [b"wrong-key-number-%d" % i for i in range(3)]
+        for w in wrong:
+            lim.failure(w)
+        self.assertEqual(len(lim._seen), 3)
+        for d in lim._seen:
+            self.assertEqual(len(d), 32)
+            for w in wrong:
+                self.assertNotIn(w, d)
+        import hashlib
+        self.assertNotIn(hashlib.sha256(wrong[0]).digest(), lim._seen)  # keyed, not a plain hash
+        other = server.AuthLimiter(4, 60, 300, clock=clk)
+        other.failure(wrong[0])
+        self.assertTrue(set(other._seen).isdisjoint(lim._seen))  # another server start, another digest
+        # Whatever is sent, the table cannot outgrow the limit.
+        big = server.AuthLimiter(1000, 60, 300, clock=clk)
+        big.limit = 5
+        for i in range(50):
+            big._seen[b"x%d" % i] = clk.t
+        big.failure(b"one more")
+        self.assertLessEqual(len(big._seen), 5)
+        # Old entries leave with the window.
+        clk.t += 61
+        lim.failure(b"late")
+        self.assertEqual(len(lim._seen), 1)
 
 
 class SendLimiterTest(_Base):
@@ -1236,8 +1320,13 @@ class GateTest(unittest.TestCase):
         self.key = "k" * 64
         self.clock = FakeClock()
         self.limiter = server.AuthLimiter(3, 60, 300, clock=self.clock)
-        self.client = TestClient(server.BearerGate(self._inner_app, self.key, self.limiter))
+        self.lines = []
+        self.notices = server.DoorNotices(every=60, quiet_every=600, clock=self.clock, emit=self.lines.append)
+        self.client = TestClient(server.BearerGate(self._inner_app, self.key, self.limiter, self.notices))
         self.reached = 0
+
+    def _wrong(self, key="nope"):
+        return self.client.post("/mcp", headers={"Authorization": "Bearer " + key}).status_code
 
     async def _inner_app(self, scope, receive, send):
         self.reached += 1
@@ -1268,17 +1357,228 @@ class GateTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self.reached, 1)
 
-    def test_lockout_after_wrong_keys(self):
-        for _ in range(3):
-            self.assertEqual(self.client.post("/mcp", headers={"Authorization": "Bearer nope"}).status_code, 401)
+    def test_lockout_after_different_wrong_keys(self):
+        """Guessing = different keys. The one that reaches the limit still gets 401; 429 starts with the next."""
+        for k in ("guess-1", "guess-2", "guess-3"):
+            self.assertEqual(self._wrong(k), 401)
         r = self._good()
         self.assertEqual(r.status_code, 429)
         self.assertGreater(int(r.headers["retry-after"]), 0)
-        self.assertEqual(self.client.post("/mcp", headers={"Authorization": "Bearer nope"}).status_code, 429)
+        self.assertEqual(self._wrong("guess-4"), 429)
         self.assertEqual(self.reached, 0)
-        self.clock.t += 301
+        self.clock.t += 299
+        self.assertEqual(self._good().status_code, 429)
+        self.clock.t += 2
         self.assertEqual(self._good().status_code, 200)
         self.assertEqual(self.reached, 1)
+
+    def test_the_same_wrong_key_again_and_again_does_not_lock(self):
+        """A connector that still holds an old key repeats that one key. The owner must still get in."""
+        for _ in range(12):
+            self.assertEqual(self._wrong("the-old-key"), 401)
+        self.assertEqual(self._good().status_code, 200)
+        self.assertEqual(self.reached, 1)
+
+    def test_two_keys_repeated_do_not_lock_but_a_third_one_does(self):
+        for k in ("a", "b", "a", "b", "a", "b"):
+            self.assertEqual(self._wrong(k), 401)
+        self.assertEqual(self.limiter.retry_after(), 0)
+        self.assertEqual(self._wrong("c"), 401)
+        self.assertEqual(self._good().status_code, 429)
+
+    def test_same_wrong_key_differs_by_spaces_only_is_the_same_key(self):
+        for _ in range(4):
+            self.assertEqual(self.client.post("/mcp", headers={"Authorization": "Bearer   nope  "}).status_code, 401)
+            self.assertEqual(self.client.post("/mcp", headers={"Authorization": "bearer nope"}).status_code, 401)
+        self.assertEqual(self._good().status_code, 200)
+
+    def test_not_bearer_counts_every_time_even_with_the_same_value(self):
+        for _ in range(3):
+            self.assertEqual(self.client.post("/mcp", headers={"Authorization": "Basic same"}).status_code, 401)
+        self.assertEqual(self._good().status_code, 429)
+
+    def test_right_key_starts_the_count_again(self):
+        self._wrong("a")
+        self._wrong("b")
+        self.assertEqual(self._good().status_code, 200)
+        self._wrong("a")
+        self._wrong("b")
+        self.assertEqual(self._good().status_code, 200)
+
+    def test_after_the_lockout_the_same_key_counts_as_a_new_attempt(self):
+        for k in ("a", "b", "c"):
+            self._wrong(k)
+        self.clock.t += 301
+        self.assertEqual(self._wrong("a"), 401)
+        self.assertEqual(self._wrong("b"), 401)
+        self.assertEqual(self.limiter.retry_after(), 0)
+        self.assertEqual(self._wrong("c"), 401)
+        self.assertEqual(self._good().status_code, 429)
+
+    # ---- what the screen of the server shows
+
+    def test_screen_first_refusal_at_once_then_one_sum_per_minute(self):
+        self._wrong("old")
+        self.assertEqual(len(self.lines), 1)
+        self.assertIn("door: refused 1 request (1 with a wrong key)", self.lines[0])
+        for _ in range(7):
+            self.clock.t += 1
+            self._wrong("old")
+        self.client.post("/mcp")
+        self.assertEqual(len(self.lines), 1)       # nothing more within the minute
+        self.clock.t += 60
+        self.client.post("/mcp")                   # the next request brings the sum
+        self.assertEqual(len(self.lines), 2)
+        self.assertIn("refused 9 requests (7 with a wrong key, 2 without a key)", self.lines[1])
+
+    def test_screen_requests_without_a_key_do_not_scroll_the_screen(self):
+        """What scanners send: at most one line in ten minutes."""
+        for _ in range(100):
+            self.client.post("/mcp")
+            self.clock.t += 5.99
+        self.assertEqual(len(self.lines), 1)
+        self.assertIn("refused 1 request (1 without a key)", self.lines[0])
+        self.clock.t += 7
+        self.client.post("/mcp")
+        self.assertEqual(len(self.lines), 2)
+        self.assertIn("refused 100 requests (100 without a key)", self.lines[1])
+
+    def test_screen_lockout_is_shown_at_once_and_refusals_while_locked_are_summed(self):
+        self._wrong("a")
+        self._wrong("b")
+        self.assertEqual(len(self.lines), 1)
+        self._wrong("c")
+        self.assertEqual(len(self.lines), 2)
+        self.assertIn("LOCKED for 300 seconds, after 3 failed attempts within 60 seconds", self.lines[1])
+        self.assertIn("also one with the right key", self.lines[1])
+        for _ in range(5):
+            self._good()
+        self.assertEqual(len(self.lines), 2)
+        self.clock.t += 61
+        self._good()
+        self.assertEqual(len(self.lines), 3)
+        self.assertIn("1 with a wrong key", self.lines[2])           # "b", summed after the first line
+        self.assertIn("6 while the door was locked", self.lines[2])
+
+    def test_screen_a_request_that_passes_brings_a_waiting_sum(self):
+        self._wrong("a")
+        self._wrong("a")
+        self.clock.t += 61
+        self.assertEqual(self._good().status_code, 200)
+        self.assertEqual(len(self.lines), 2)
+        self.assertIn("refused 1 request (1 with a wrong key)", self.lines[1])
+        self.clock.t += 61
+        self._good()
+        self.assertEqual(len(self.lines), 2)       # nothing waiting, nothing printed
+
+    def test_screen_never_shows_the_key_the_url_or_a_header(self):
+        secret_path = "/mcp/private-path-marker"
+        self.client.post(secret_path + "?token=url-key-marker", headers={"User-Agent": "agent-marker"})
+        self.clock.t += 61
+        self.client.post(secret_path, headers={"Authorization": "Bearer wrong-key-marker", "Origin": "origin-marker"})
+        self.clock.t += 61
+        self.client.post(secret_path, headers={"Authorization": "Basic basic-marker"})
+        self.clock.t += 61
+        self.client.post(secret_path, headers={"Authorization": "Bearer another-wrong-marker"})
+        self.clock.t += 61
+        self._good()
+        shown = "\n".join(self.lines)
+        self.assertGreaterEqual(len(self.lines), 4)
+        for marker in ("marker", self.key, "/mcp", "token=", "Authorization", "Basic "):
+            self.assertNotIn(marker, shown)
+        for line in self.lines:
+            self.assertRegex(line, r"^\[\d\d:\d\d:\d\d\] door: (refused \d+ requests? \(|LOCKED for \d+ seconds)")
+            self.assertLess(len(line), 400)
+
+    def test_screen_default_goes_to_stderr_and_a_closed_screen_does_not_break_the_door(self):
+        import io
+        from starlette.testclient import TestClient
+        err = io.StringIO()
+        client = TestClient(server.BearerGate(self._inner_app, self.key, server.AuthLimiter(3, 60, 300)))
+        with mock.patch.object(sys, "stderr", err):
+            self.assertEqual(client.post("/mcp").status_code, 401)
+        self.assertIn("door: refused 1 request (1 without a key)", err.getvalue())
+
+        def broken(line):
+            raise OSError("screen is gone")
+        client = TestClient(server.BearerGate(self._inner_app, self.key, server.AuthLimiter(3, 60, 300),
+                                              server.DoorNotices(emit=broken)))
+        self.assertEqual(client.post("/mcp").status_code, 401)
+        self.assertEqual(client.post("/mcp", headers={"Authorization": "Bearer " + self.key}).status_code, 200)
+
+    # ---- the Origin header in calls.log (a record only; nothing is refused because of it)
+
+    def _logged_by_the_app(self, headers):
+        """Send one request with the right key; the app behind the door writes a call line, as a tool does."""
+        seen = []
+
+        async def app(scope, receive, send):
+            server.log_call("probe", True)
+            seen.append(server._ORIGIN.get())
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+        from starlette.testclient import TestClient
+        log = server.CFG.log_file
+        if log.exists():
+            log.unlink()
+        client = TestClient(server.BearerGate(app, self.key, server.AuthLimiter(3, 60, 300), self.notices))
+        r = client.post("/mcp", headers={"Authorization": "Bearer " + self.key, **headers})
+        self.assertEqual(r.status_code, 200)   # whatever the Origin is, the request passes
+        rec = [json.loads(ln) for ln in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rec), 1)
+        self.assertEqual(seen, [rec[0]["origin"]])
+        return rec[0], log.read_text(encoding="utf-8")
+
+    def test_origin_is_recorded_for_a_call_that_passed_the_key(self):
+        rec, _ = self._logged_by_the_app({"Origin": "https://claude.ai"})
+        self.assertEqual(rec, {"at": rec["at"], "tool": "probe", "ok": True, "origin": "https://claude.ai"})
+
+    def test_no_origin_is_recorded_as_null_and_an_empty_one_as_empty(self):
+        rec, raw = self._logged_by_the_app({})
+        self.assertIn("origin", rec)
+        self.assertIsNone(rec["origin"])
+        self.assertIn('"origin": null', raw)
+        rec, _ = self._logged_by_the_app({"Origin": ""})
+        self.assertEqual(rec["origin"], "")
+        rec, _ = self._logged_by_the_app({"Origin": "null"})   # what browsers send for an opaque origin
+        self.assertEqual(rec["origin"], "null")
+        rec, raw = self._logged_by_the_app({"Referer": "https://referer-marker.test/"})   # not an Origin
+        self.assertIsNone(rec["origin"])
+        self.assertNotIn("marker", raw)
+
+    def test_origin_is_cut_and_only_plain_characters_are_kept(self):
+        rec, raw = self._logged_by_the_app({"Origin": "https://" + "a" * 300})
+        self.assertEqual(rec["origin"], ("https://" + "a" * 300)[:80] + "...")
+        self.assertEqual(server.origin_for_log([(b"Origin", b"https://ex ample\x7f\xe3\x81\x82\t.test")]),
+                         "https://ex?ample?????.test")
+
+    def test_origin_that_holds_the_key_is_not_kept_and_no_other_header_is(self):
+        rec, raw = self._logged_by_the_app({"Origin": "https://x.test/?k=" + self.key, "Cookie": "cookie-marker",
+                                            "User-Agent": "agent-marker", "X-Forwarded-For": "203.0.113.9",
+                                            "Referer": "https://referer-marker.test/"})
+        self.assertEqual(rec["origin"], "(not kept: it contained the key)")
+        for marker in (self.key, "marker", "203.0.113.9", "Bearer"):
+            self.assertNotIn(marker, raw)
+        self.assertEqual(sorted(rec), ["at", "ok", "origin", "tool"])
+
+    def test_refused_requests_and_calls_outside_a_request_have_no_origin_field(self):
+        log = server.CFG.log_file
+        if log.exists():
+            log.unlink()
+        self.client.post("/mcp", headers={"Origin": "https://stranger.test"})
+        self.client.post("/mcp", headers={"Origin": "https://stranger.test", "Authorization": "Bearer nope"})
+        server.log_call("direct", True)
+        raw = log.read_text(encoding="utf-8")
+        self.assertEqual(len(raw.splitlines()), 3)
+        self.assertNotIn("origin", raw)
+        self.assertNotIn("stranger", raw)
+
+    def test_origin_does_not_leak_from_one_request_into_the_next(self):
+        rec, _ = self._logged_by_the_app({"Origin": "https://first.test"})
+        self.assertEqual(rec["origin"], "https://first.test")
+        rec, _ = self._logged_by_the_app({})
+        self.assertIsNone(rec["origin"])
+        self.assertIs(server._ORIGIN.get(), server._NO_REQUEST)
 
     def test_missing_key_does_not_lock(self):
         for _ in range(10):

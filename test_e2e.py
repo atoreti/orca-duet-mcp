@@ -188,14 +188,15 @@ class LiveServer:
         return "".join(p.read_text(encoding="utf-8") for p in self.state.glob("*.log"))
 
     # -- an MCP client
-    def mcp(self, fn):
-        """Open a real MCP session over HTTP with the key and run `await fn(session)`."""
+    def mcp(self, fn, headers: dict | None = None):
+        """Open a real MCP session over HTTP with the key and run `await fn(session)`.
+        `headers` are extra HTTP headers for every request of that session."""
         import httpx
         from mcp import ClientSession
         from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
         async def go():
-            async with create_mcp_http_client(headers={"Authorization": f"Bearer {self.key}"},
+            async with create_mcp_http_client(headers={"Authorization": f"Bearer {self.key}", **(headers or {})},
                                               timeout=httpx.Timeout(30, read=120)) as http:
                 async with streamable_http_client(self.url, http_client=http) as (r, w, _):
                     async with ClientSession(r, w) as s:
@@ -203,21 +204,28 @@ class LiveServer:
                         return await fn(s)
         return asyncio.run(go())
 
-    def call(self, tool: str, **args) -> str:
+    def call(self, tool: str, *, http_headers: dict | None = None, **args) -> str:
         async def one(s):
             res = await s.call_tool(tool, args)
             assert len(res.content) == 1, res.content
             return res.content[0].text
-        return self.mcp(one)
+        return self.mcp(one, http_headers)
+
+    def call_lines(self) -> list:
+        """calls.log, one dict per line."""
+        p = self.state / "calls.log"
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
 
 
 class _Live(unittest.TestCase):
     in_orca_terminal = True
     config = ""
+    auth_fail_limit = 1000
 
     @classmethod
     def setUpClass(cls):
-        cls.srv = LiveServer(in_orca_terminal=cls.in_orca_terminal, config=cls.config).start()
+        cls.srv = LiveServer(in_orca_terminal=cls.in_orca_terminal, config=cls.config,
+                             auth_fail_limit=cls.auth_fail_limit).start()
 
     @classmethod
     def tearDownClass(cls):
@@ -281,6 +289,96 @@ class DoorTest(_Live):
         for text in (self.srv.log_text(), self.srv.output()):
             self.assertNotIn(self.srv.key, text)
             self.assertNotIn("y" * 64, text)
+
+
+class DoorLockTest(_Live):
+    """The lock of the real server: one wrong key repeated does not lock, different wrong keys do,
+    and the screen of the server says so without showing a key."""
+    auth_fail_limit = 3
+    config = "auth_fail_window_sec = 60\nauth_lockout_sec = 1\n"
+
+    def _status(self, key):
+        return http_status(self.srv.url, {"authorization": "Bearer " + key})
+
+    def _open_again(self):
+        deadline = time.monotonic() + 10
+        while self._status(self.srv.key) == 429 and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertEqual(self._status(self.srv.key), 200)
+
+    def test_one_wrong_key_repeated_does_not_lock_the_owner_out(self):
+        self._open_again()
+        for _ in range(10):
+            self.assertEqual(self._status("the-old-key-of-a-connector"), 401)
+        self.assertEqual(self._status(self.srv.key), 200)
+        self.assertIn("Choose the release date", self.srv.call("list_needs_you"))
+
+    def test_different_wrong_keys_lock_and_the_screen_says_so(self):
+        self._open_again()
+        for i in range(3):
+            self.assertEqual(self._status(f"a-guess-number-{i}"), 401)   # the third one still gets 401
+        self.assertEqual(self._status(self.srv.key), 429)                # and now even the right key is refused
+        self.assertEqual(self._status("a-guess-number-9"), 429)
+        self._open_again()                                               # auth_lockout_sec = 1
+        printed = self.srv.output()
+        self.assertRegex(printed, r"\[\d\d:\d\d:\d\d\] door: refused 1 request \(1 with")
+        self.assertIn("door: LOCKED for 1 second, after 3 failed attempts within 60 seconds", printed)
+        for hidden in (self.srv.key, "a-guess-number", "the-old-key", "Bearer ", "authorization"):
+            self.assertNotIn(hidden, printed)
+        notes = [c.get("note") for c in self.srv.call_lines() if c["tool"] == "(auth)"]
+        self.assertIn("locked", notes)
+        self.assertGreaterEqual(notes.count("wrong_key"), 3)
+
+    def test_key_in_the_url_counts_every_time(self):
+        self._open_again()
+        for _ in range(3):
+            self.assertEqual(http_status(self.srv.url + "?token=the-same-value"), 401)
+        self.assertEqual(self._status(self.srv.key), 429)
+        self._open_again()
+
+
+class OriginRecordTest(_Live):
+    """calls.log keeps whether a tool call carried an Origin header, and a short form of it. A record only:
+    the call is served whatever the Origin is."""
+
+    def _last(self):
+        return self.srv.call_lines()[-1]
+
+    def test_origin_of_a_tool_call_is_recorded(self):
+        out = self.srv.call("list_needs_you", http_headers={"Origin": "https://claude.ai"})
+        self.assertIn("Choose the release date", out)
+        self.assertEqual(self._last()["tool"], "list_needs_you")
+        self.assertEqual(self._last()["origin"], "https://claude.ai")
+
+    def test_call_without_an_origin_is_recorded_as_null(self):
+        self.srv.call("list_needs_you")
+        last = self._last()
+        self.assertEqual(last["tool"], "list_needs_you")
+        self.assertIn("origin", last)
+        self.assertIsNone(last["origin"])
+
+    def test_any_origin_is_served_and_only_a_short_plain_form_is_kept(self):
+        odd = "https://" + "x" * 200 + ".example"
+        self.assertIn("Choose the release date", self.srv.call("show_item", http_headers={"Origin": odd}, bot=LEAD, number=1))
+        self.assertEqual(self._last()["origin"], odd[:80] + "...")
+        self.srv.call("read_replies", http_headers={"Origin": "null", "Referer": "https://referer-marker.test/",
+                                                    "Cookie": "cookie-marker=1", "User-Agent": "agent-marker"})
+        self.assertEqual(self._last()["origin"], "null")
+        self.assertNotIn("marker", self.srv.log_text())
+
+    def test_refused_request_keeps_no_origin(self):
+        before = len(self.srv.call_lines())
+        self.assertEqual(http_status(self.srv.url, {"origin": "https://stranger.example"}), 401)
+        new = self.srv.call_lines()[before:]
+        self.assertEqual([c["tool"] for c in new], ["(auth)"])
+        self.assertNotIn("origin", new[0])
+        self.assertNotIn("stranger", self.srv.log_text())
+
+    def test_async_tool_records_the_origin_too(self):
+        out = self.srv.call("wait_reply", http_headers={"Origin": "https://claude.ai"}, question_id="msg_unknown01")
+        self.assertIn("Refused", out)
+        last = self._last()
+        self.assertEqual((last["tool"], last["origin"]), ("wait_reply", "https://claude.ai"))
 
 
 class ToolsTest(_Live):

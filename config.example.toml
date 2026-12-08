@@ -32,8 +32,10 @@ state_dir = ""
 # Line put at the top of every question, so the bot knows the message came from claude.ai.
 body_prefix = "Request from Duet (claude.ai):"
 
-# Door lock: after auth_fail_limit wrong keys within auth_fail_window_sec seconds,
+# Door lock: after auth_fail_limit failed attempts within auth_fail_window_sec seconds,
 # every request (even with the right key) is refused with 429 for auth_lockout_sec seconds.
+# A wrong key counts once per key: the same wrong key sent again within the window is not counted again.
+# A key in the URL and a key that is not sent as "Bearer" count every time.
 # Requests that carry no key at all are refused with 401 but do not count.
 auth_fail_limit = 5
 auth_fail_window_sec = 60
