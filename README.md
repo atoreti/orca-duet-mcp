@@ -364,7 +364,11 @@ Three things to know first:
 2. Stop the server (`Ctrl+C`).
 3. Make the new key: `python server.py --new-key`
 4. Start the server again. Expose it again only if you closed it in step 1, and with exactly the three
-   things you wrote down. For port 443, path `/` and `127.0.0.1:8791` that is `tailscale funnel --bg 8791`.
+   things you wrote down. **Right before you do, look at `tailscale serve status` again.** Stop if anything
+   under the port you wrote down has to stay private (an entry added while the way in was closed becomes
+   public too), or if the path you wrote down has an entry now (it belongs to something else, and the
+   command would replace it).
+   For port 443, path `/` and `127.0.0.1:8791` the command is `tailscale funnel --bg 8791`.
    With another public port or path, use the command you first exposed it with, not this one: this one
    replaces whatever is at `/` on port 443.
 5. In claude.ai, delete the connector and add it again with the new key.

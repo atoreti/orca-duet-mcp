@@ -175,7 +175,7 @@ virtual environment), start the server. Your key, config file and sent list are 
   the command to use (it clears every Serve and Funnel entry of the computer). The setup step now says to
   look at `tailscale serve status` first: Funnel is switched on for the whole port 443, so a path that was
   tailnet-only becomes public too. After a leaked key, the way in is opened again only if it was closed, and
-  with the same public port, path and destination.
+  with the same public port, path and destination, after a second look at `tailscale serve status`.
   **If you stopped using this server but never turned Funnel off, do it now.**
 - "Replacing the key" is rewritten: the server has to be stopped and started for a new key to count, and the
   steps differ when the key may have leaked (close the way in first, then replace, then look at `calls.log`)

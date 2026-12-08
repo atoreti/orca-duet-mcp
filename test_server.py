@@ -2772,6 +2772,28 @@ class RemovalDocsTest(unittest.TestCase):
             k = self._section(name, self.DOCS[name][2])
             self.assertLess(k.index(self.OFF), k.index("tailscale funnel --bg 8791"))
 
+    def test_the_leaked_key_steps_look_again_right_before_the_way_in_is_opened_again(self):
+        """While the path was closed, a private entry may have been added on the port, or the path given to
+        something else. So step 4 looks again and names the two cases to stop at, before its command, and in
+        words that also fit another port or path (the ones written down in step 1)."""
+        says = {"README.md": ("**Right before you do, look at `tailscale serve status` again.**", "Stop if",
+                              "under the port you wrote down has to stay private",
+                              "an entry added while the way in was closed becomes\n   public too",
+                              "the path you wrote down has an entry now", "command would replace it"),
+                "README.ja.md": ("**出し直す直前に、もう一度 `tailscale serve status` を見る。**", "出し直さずに止めてください",
+                                 "控えた番号の下に外へ出したくない物が1つでもある時",
+                                 "閉じている間に足された物も、インターネットから届くようになります",
+                                 "控えた道に何かがもうある時", "命令がそれを置き換えます")}
+        for name, (look, stop, *rest) in says.items():
+            k = self._section(name, self.DOCS[name][2])
+            step = k[k.index("\n4. "):k.index("\n5. ")]             # step 4 of the leaked-key steps (the first list)
+            with self.subTest(doc=name):
+                self.assertEqual(k.count("tailscale funnel --bg 8791"), 1)      # the one command that opens it again
+                command = step.index("tailscale funnel --bg 8791")
+                for ph in (look, stop, *rest):
+                    self.assertIn(ph, step)
+                    self.assertLess(step.index(ph), command, ph)
+
     def test_shared_folder_only_files_whose_origin_can_be_told_are_deleted(self):
         says = {"README.md": ("How to tell that it is this tool's", "a name does not tell who made a file",
                               "that was already there", "leave it", "Do not delete the folder",
