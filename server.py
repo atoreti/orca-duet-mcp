@@ -176,7 +176,9 @@ class Config:
         if not _is_host(self.host):
             # The value is not shown: what was put there by mistake may be a URL with a user name and a key.
             raise ConfigError("host must be a host name or an IP address, for example 127.0.0.1: no scheme, no "
-                              "user name, no port, no path (the value is not shown here)")
+                              "user name, no port, no path, no \"_\" in a name; after \"%\" in an IPv6 address only "
+                              "the number or name of a network interface of this computer (the value is not "
+                              "shown here)")
         if not isinstance(self.port, int) or isinstance(self.port, bool) or not (1 <= self.port <= 65535):
             raise ConfigError("port must be an integer between 1 and 65535")
         if not isinstance(self.body_prefix, str) or not self.body_prefix.strip() or _CTRL_RE.search(self.body_prefix):
@@ -190,19 +192,33 @@ class Config:
             raise ConfigError("send_limit_per_hour must be an integer of 0 or more")
 
 
-_HOST_NAME_RE = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-                           r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
+_HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+# Labels with dots between, at most 253 characters, and one dot at the end is allowed (a fully qualified name).
+_HOST_NAME_RE = re.compile(rf"(?=.{{1,253}}\.?\Z){_HOST_LABEL}(?:\.{_HOST_LABEL})*\.?")
+
+
+def _is_interface(scope: str) -> bool:
+    """True when the text names a network interface of this computer, by its number or its name."""
+    try:
+        known = socket.if_nameindex()
+    except (AttributeError, OSError):
+        return False
+    return any(scope in (str(number), name) for number, name in known)
 
 
 def _is_host(host) -> bool:
-    """A host name (letters, digits and hyphens in labels, dots between) or an IP address, and nothing else."""
+    """A host name (letters, digits and hyphens in labels, dots between) or an IP address, and nothing else.
+    Python reads any text after "%" in an IPv6 address as the interface it belongs to ("fe80::1%eth0"); such
+    an address is a host only when that text really is an interface of this computer, so nothing else can
+    pass through the check there and be printed with the host."""
     if not isinstance(host, str):
         return False
     try:
-        ipaddress.ip_address(host)
-        return True
+        ip = ipaddress.ip_address(host)
     except ValueError:
         return bool(_HOST_NAME_RE.fullmatch(host))
+    scope = getattr(ip, "scope_id", None)
+    return scope is None or _is_interface(scope)
 
 
 _FIELDS = {f.name: f for f in dataclasses.fields(Config)}
@@ -214,6 +230,17 @@ def default_config_path() -> Path:
     return default_state_dir() / "config.toml"
 
 
+def _nothing_there(path) -> bool:
+    """True only when there is nothing at the path, not even a link whose target is gone. Raises OSError when
+    that cannot be told (no access). Path.exists() is not used for this: from Python 3.14 on it answers False
+    also for a path it may not look at."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    return False
+
+
 def load_config(path: str | os.PathLike | None = None, env: dict | None = None) -> Config:
     """Defaults < config file (TOML) < environment variables (ORCA_DUET_<FIELD>)."""
     env = os.environ if env is None else env
@@ -221,8 +248,15 @@ def load_config(path: str | os.PathLike | None = None, env: dict | None = None) 
     explicit = path or env.get(ENV_PREFIX + "CONFIG")
     cfg_path = Path(explicit).expanduser() if explicit else default_config_path()
     try:
-        there = cfg_path.exists()
-        text = cfg_path.read_text(encoding="utf-8") if there else ""
+        # The file is read, not asked about first: only "there is no such file" leads to the built-in
+        # defaults (which allow sending). A file that is there but cannot be read must stop the start.
+        there = True
+        try:
+            text = cfg_path.read_text(encoding="utf-8")
+        except (FileNotFoundError, NotADirectoryError):
+            if not _nothing_there(cfg_path):
+                raise
+            there, text = False, ""
     except UnicodeDecodeError as e:
         raise ConfigError(f"cannot read {cfg_path}: {e}") from e
     except OSError as e:
@@ -267,7 +301,11 @@ def settings_source(path: str | os.PathLike | None = None, env: dict | None = No
     explicit = path or env.get(ENV_PREFIX + "CONFIG")
     cfg_path = Path(explicit).expanduser() if explicit else default_config_path()
     from_env = sorted(ENV_PREFIX + name.upper() for name in _FIELDS if env.get(ENV_PREFIX + name.upper()) is not None)
-    if cfg_path.exists():
+    try:
+        there = not _nothing_there(cfg_path)
+    except OSError:
+        there = True                        # load_config() does not take such a path for "no config file" either
+    if there:
         line = f"read from {cfg_path}"
         if from_env:
             line += f"; these environment variables replace what the file says: {', '.join(from_env)}"
@@ -570,8 +608,21 @@ ORIGIN_OTHER = "(other: not kept)"
 # An origin as a browser sends it: scheme "://" host, and a port when it is not the usual one. No user name,
 # no path, no query, no fragment.
 _ORIGIN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,30}://"
-                        r"(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]{2,45}\])"
-                        r"(?::[0-9]{1,5})?")
+                        r"(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[(?P<v6>[0-9A-Fa-f:.]{2,45})\])"
+                        r"(?::(?P<port>[0-9]{1,5}))?")
+
+
+def _is_plain_origin(text: str) -> bool:
+    """The form above, and what stands in brackets is an IPv6 address, and the port is a port number."""
+    m = _ORIGIN_RE.fullmatch(text)
+    if not m:
+        return False
+    if m["v6"] is not None:
+        try:
+            ipaddress.IPv6Address(m["v6"])
+        except ValueError:
+            return False
+    return m["port"] is None or 1 <= int(m["port"]) <= 65535
 
 
 def origin_for_log(headers, key: bytes = b"") -> str | None:
@@ -596,7 +647,7 @@ def origin_for_log(headers, key: bytes = b"") -> str | None:
         return v.decode("ascii")
     if len(v) <= ORIGIN_MAX and not (key and key in v):
         text = v.decode("latin-1")
-        if _ORIGIN_RE.fullmatch(text):
+        if _is_plain_origin(text):
             return text
     return ORIGIN_OTHER
 
@@ -1722,7 +1773,12 @@ def key_file_state() -> tuple[str, str]:
     try:
         mode = os.stat(kf).st_mode
     except FileNotFoundError:
-        return "none", ""
+        try:
+            if _nothing_there(kf):
+                return "none", ""
+        except OSError as e:
+            return "bad", f"it cannot be looked at ({type(e).__name__})"
+        return "bad", "it is a link to a file that is not there"
     except OSError as e:
         return "bad", f"it cannot be looked at ({type(e).__name__})"
     if not stat.S_ISREG(mode):

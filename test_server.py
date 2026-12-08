@@ -1673,6 +1673,7 @@ class GateTest(unittest.TestCase):
     def test_a_plain_origin_is_kept_as_it_is(self):
         for origin in ("https://claude.ai", "http://localhost:3000", "https://[::1]:8443", "https://a.b-c.example:65535",
                        "HTTPS://Example.COM", "chrome-extension://abcdefghijklmnopabcdefghijklmnop", "http://10.0.0.7",
+                       "https://x.test:1", "http://[2001:db8::1]", "http://[::ffff:192.0.2.1]:80",
                        "https://" + "a" * 72):                                   # 80 characters: the longest kept
             with self.subTest(origin=origin):
                 rec, _ = self._logged_by_the_app({"Origin": origin})
@@ -1685,7 +1686,9 @@ class GateTest(unittest.TestCase):
         for odd in ("https://someone:PASS-marker@host.test", "https://host.test/path-marker",
                     "https://host.test/?token=QUERY-marker", "https://host.test#frag-marker", "https://host.test/",
                     "Bearer TOKEN-marker", "token-marker", "https://" + "a" * 73, "https://" + "a" * 300,
-                    "https://ex ample-marker.test", "https://host-marker.test:", "https://host-marker.test:123456",
+                    "https://host.test:65536", "https://host.test:99999", "https://host.test:0", "https://[::1]:0",
+                    "http://[1.2.3.4]", "http://[::::]", "http://[12345::1]", "http://[:]", "http://[1:2:3]:80",
+                    "http://[::1::2]", "http://[ffff.ffff]", "https://ex ample-marker.test", "https://host-marker.test:", "https://host-marker.test:123456",
                     "://host-marker.test", "https://", "https://-marker.test", "null-marker", "NULL", "*",
                     "https://host-marker.test,https://other.test", "https://host_marker.test"):
             with self.subTest(origin=odd[:40]):
@@ -2433,42 +2436,141 @@ class CheckCommandTest(_Base):
         cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text('orchestrator = "SECRET-config-marker"\n', encoding="utf-8")
         denied = PermissionError(13, "denied SECRET-config-marker", str(cfg))
-        for what in ("read_text", "exists"):
-            real = getattr(Path, what)
+        real = Path.read_text
 
-            def fail(path, *a, _real=real, **kw):
-                if Path(path) == cfg:
-                    raise denied
-                return _real(path, *a, **kw)
-            with self.subTest(what), mock.patch.object(Path, what, fail):
-                with self.assertRaises(server.ConfigError) as cm:
-                    server.load_config(str(cfg), env={})
-                self.assertEqual(str(cm.exception), f"cannot read {cfg} (PermissionError)")
+        def fail(path, *a, **kw):
+            if Path(path) == cfg:
+                raise denied
+            return real(path, *a, **kw)
+        # Python 3.14: Path.exists() answers False for a path it may not look at. The settings must not be
+        # taken for "no config file" then, neither for a named file nor for the default one.
+        for exists in (Path.exists, lambda path, **kw: False):
+            for path, default in ((str(cfg), None), (None, cfg)):
+                with self.subTest(exists=exists is Path.exists, default=bool(default)), \
+                        mock.patch.object(Path, "read_text", fail), mock.patch.object(Path, "exists", exists), \
+                        mock.patch.object(server, "default_config_path", lambda: default or cfg):
+                    with self.assertRaises(server.ConfigError) as cm:
+                        server.load_config(path, env={"ORCA_DUET_STATE_DIR": str(self.state / "elsewhere")})
+                    self.assertEqual(str(cm.exception), f"cannot read {cfg} (PermissionError)")
+                    self.assertIn(f"read from {cfg}", server.settings_source(path, env={}))
+
+    def test_only_a_config_file_that_is_really_not_there_leads_to_the_defaults(self):
+        missing = self.state / "no-such.toml"
+        with mock.patch.object(server, "default_config_path", lambda: missing):
+            self.assertEqual(server.load_config(None, env={}).send_limit_per_hour, 20)
+            self.assertIn("no config file", server.settings_source(None, env={}))
+        with self.assertRaises(server.ConfigError) as cm:
+            server.load_config(str(missing), env={})                    # a file that was named must be there
+        self.assertIn("config file not found", str(cm.exception))
+        # a link whose target is gone is not "no config file": the one who made it wanted settings
+        real_read, real_lstat = Path.read_text, os.lstat
+
+        def read(path, *a, **kw):
+            if Path(path) == missing:
+                raise FileNotFoundError(2, "gone", str(missing))
+            return real_read(path, *a, **kw)
+
+        def lstat(path, *a, **kw):
+            if Path(os.fspath(path)) == missing:
+                return real_lstat(self.state.parent)                    # something is there (the link itself)
+            return real_lstat(path, *a, **kw)
+        with mock.patch.object(Path, "read_text", read), mock.patch.object(server.os, "lstat", lstat), \
+                mock.patch.object(server, "default_config_path", lambda: missing):
+            with self.assertRaises(server.ConfigError) as cm:
+                server.load_config(None, env={})
+            self.assertEqual(str(cm.exception), f"cannot read {missing} (FileNotFoundError)")
+
+    def test_a_path_that_may_not_be_looked_at_is_never_taken_for_nothing_there(self):
+        """Reading says "not found", and looking at the path itself is not allowed: it cannot be told that
+        nothing is there, so neither the config file nor the key file counts as missing."""
+        self.state.mkdir(parents=True, exist_ok=True)
+        cfg, key = self.state / "c.toml", self.state / "key"
+        real_read, real_lstat = Path.read_text, os.lstat
+
+        def read(path, *a, **kw):
+            if Path(path) == cfg:
+                raise FileNotFoundError(2, "gone", str(cfg))
+            return real_read(path, *a, **kw)
+
+        def lstat(path, *a, **kw):
+            if Path(os.fspath(path)) in (cfg, key):
+                raise PermissionError(13, "denied", os.fspath(path))
+            return real_lstat(path, *a, **kw)
+        with mock.patch.object(Path, "read_text", read), mock.patch.object(server.os, "lstat", lstat),                 mock.patch.object(server, "default_config_path", lambda: cfg):
+            self.assertFalse(server._nothing_there(self.state))
+            with self.assertRaises(PermissionError):
+                server._nothing_there(cfg)
+            with self.assertRaises(server.ConfigError) as cm:
+                server.load_config(None, env={})
+            self.assertEqual(str(cm.exception), f"cannot read {cfg} (PermissionError)")
+            self.assertIn(f"read from {cfg}", server.settings_source(None, env={}))
+            server.configure(test_config(state_dir=str(self.state)))
+            try:
+                self.assertEqual(server.key_file_state(), ("bad", "it cannot be looked at (PermissionError)"))
+            finally:
+                server.configure(test_config())
+
+    def test_key_file_that_is_a_link_to_nothing_is_a_failure_not_none_yet(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        key = self.state / "key"
+        real_lstat = os.lstat
+
+        def lstat(path, *a, **kw):
+            if Path(os.fspath(path)) == key:
+                return real_lstat(self.state)                           # the link is there; os.stat finds no target
+            return real_lstat(path, *a, **kw)
+        with mock.patch.object(server.os, "lstat", lstat):
+            code, out, err, _ = self._check()
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("cannot be used: it is a link to a file that is not there.", self._key_line(out)[0])
+        try:
+            os.symlink(self.state / "target-that-is-not-there", key)    # the real thing, where links can be made
+        except OSError:
+            return
+        code, out, err, _ = self._check()
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("cannot be used: it is a link to a file that is not there.", self._key_line(out)[0])
 
     # ---- host (second review)
 
     def test_host_must_be_a_host_name_or_an_ip_address(self):
         for good in ("127.0.0.1", "localhost", "0.0.0.0", "::1", "::", "192.168.1.5", "my-pc.example-tailnet.ts.net",
-                     "MY-PC", "fe80::1"):
+                     "MY-PC", "fe80::1", "my-pc.example-tailnet.ts.net.", "localhost.", "a." + "b" * 63 + ".c.",
+                     ("x" * 63 + ".") * 3 + "y" * 61 + "."):                       # 253 characters and the dot
             with self.subTest(good=good):
                 self.assertEqual(test_config(host=good).host, good)
         for bad in ("http://user:SECRET-host-marker@host.test:8791/x", "user:SECRET-host-marker@host.test",
                     "host.test:8791", "host.test/SECRET-host-marker", "", " 127.0.0.1", "127.0.0.1 ", "[::1]",
                     "a b", "host_name.test", "-x.test", "x-.test", "*.test", "a..b", "x" * 254, 8791, None, True,
-                    ["127.0.0.1"], "127.0.0.1\n"):
+                    ["127.0.0.1"], "127.0.0.1\n", ".", "host.test..", ".host.test", "a..b.", "a." + "b" * 64 + ".c.",
+                    ("x" * 63 + ".") * 3 + "y" * 62 + ".", "host_name.test.", "-x.test.",
+                    "fe80::1%SECRET-host-marker", "::1%SECRET-host-marker token=abc", "fe80::1%", "127.0.0.1%1"):
             with self.subTest(bad=repr(bad)[:30]), self.assertRaises(server.ConfigError) as cm:
                 test_config(host=bad)
             self.assertIn("host must be a host name or an IP address", str(cm.exception))
             self.assertNotIn("marker", str(cm.exception))
             self.assertNotIn("host.test", str(cm.exception))
+        self.assertIn('no "_" in a name', str(cm.exception))            # the error says what to change
+        import socket
+        number, name = socket.if_nameindex()[0]                         # an interface this computer really has
+        for scope in (str(number), name):
+            self.assertEqual(test_config(host=f"fe80::1%{scope}").host, f"fe80::1%{scope}")
+        with mock.patch.object(socket, "if_nameindex", return_value=[(7, "eth0")]):
+            self.assertTrue(server._is_host("fe80::1%7") and server._is_host("fe80::1%eth0"))
+            for scope in ("8", "eth", "eth00", "7 ", "ETH0", "70"):
+                self.assertFalse(server._is_host(f"fe80::1%{scope}"), scope)
+        with mock.patch.object(socket, "if_nameindex", side_effect=OSError("cannot list")):
+            self.assertFalse(server._is_host("fe80::1%7"))              # cannot be checked: not accepted
+            self.assertTrue(server._is_host("fe80::1"))
         for bad_port in (True, False, "8791", 0, 65536, 8791.0):       # a yes/no is not a port number
             with self.subTest(port=repr(bad_port)), self.assertRaises(server.ConfigError):
                 test_config(port=bad_port)
 
     def test_bad_host_ends_with_2_and_its_value_is_never_printed(self):
-        bad = "http://someone:SECRET-host-marker@elsewhere.test:8791/mcp"
-        for argv in (("--check",), ("--show-config",), ()):
-            with self.subTest(argv=argv):
+        for bad, argv in [(b, a) for b in ("http://someone:SECRET-host-marker@elsewhere.test:8791/mcp",
+                                           "fe80::1%elsewhere-SECRET-host-marker")
+                          for a in (("--check",), ("--show-config",), ())]:
+            with self.subTest(bad=bad[:12], argv=argv):
                 code, out, err, asked = self._check(env={"ORCA_DUET_HOST": bad}, argv=argv)
                 self.assertEqual((code, out, asked), (2, "", []))
                 self.assertIn("Config error: host must be a host name or an IP address", err)
@@ -2640,21 +2742,47 @@ class RemovalDocsTest(unittest.TestCase):
                         self.assertIn("tailscale funnel status", block.split(self.OFF)[1])    # look again
         says = {"README.md": ("do not run the `off` command", "does not look at the destination",
                               "Keep `--set-path=/` in the command", "Only when that line is there",
-                              "to the destination you wrote down in step 1", "the command would replace that entry"),
+                              "Expose it again only if you closed it in step 1",
+                              "and with exactly the three\n   things you wrote down",
+                              "use the command you first exposed it with, not this one"),
                 "README.ja.md": ("`off` の命令を打たないでください", "行き先を見ずに", "`--set-path=/` は外さないでください",
-                                 "その行がある時だけ", "手順1で控えた行き先へ", "その1件を置き換えます")}
+                                 "その行がある時だけ", "外へ出し直すのは、手順1で閉じた時だけ",
+                                 "控えた3つとぴったり同じ形にする", "初めに外へ出した時の命令を使い、この命令は打たない")}
         for name, phrases in says.items():
             text = (self.HERE / name).read_text(encoding="utf-8")
             for ph in phrases:
                 with self.subTest(doc=name, phrase=ph):
                     self.assertIn(ph, text)
 
+    def test_setup_says_to_look_at_everything_on_the_port_before_funnel_is_switched_on(self):
+        """Funnel is on or off for a whole port (Tailscale: "the port will be completely public")."""
+        says = {"README.md": ("## Make it reachable", "**Look at `tailscale serve status` first.**",
+                              "also a path that was\n   \"tailnet only\" until now", "has to stay private, stop here",
+                              "replaces an entry for `/` that is already there"),
+                "README.ja.md": ("## 外から届くようにする", "**先に `tailscale serve status` を見る。**",
+                                 "tailnet の中だけ(tailnet only)だった道も含めて", "ここで止めてください",
+                                 "すでにある `/` の1件を置き換えます")}
+        for name, (heading, first, *rest) in says.items():
+            text = self._section(name, heading)
+            with self.subTest(doc=name):
+                self.assertLess(text.index(first), text.index("tailscale funnel --bg 8791"))    # before the command
+                for ph in rest:
+                    self.assertIn(ph, text)
+        for name in self.DOCS:      # the leaked-key steps: the three things are written down before the path is closed
+            k = self._section(name, self.DOCS[name][2])
+            self.assertLess(k.index(self.OFF), k.index("tailscale funnel --bg 8791"))
+
     def test_shared_folder_only_files_whose_origin_can_be_told_are_deleted(self):
         says = {"README.md": ("How to tell that it is this tool's", "a name does not tell who made a file",
                               "that was already there", "leave it", "Do not delete the folder",
-                              "if it holds only what came with this tool", "Use a folder that holds nothing else"),
+                              "only if you made it for this tool", "`.venv` only when you made it there for this tool",
+                              "a `.venv` that was there before, or whose origin you do not know",
+                              "The file does not tell: the server uses a `key` that was already there",
+                              "Use a folder that holds nothing else"),
                 "README.ja.md": ("この道具の物だと確かめる方法", "名前だけでは、誰が作ったファイルかは分かりません",
-                                 "前からあった", "残します", "フォルダは消しません", "だけの時です",
+                                 "前からあった", "残します", "フォルダは消しません", "この道具のために作ったフォルダで",
+                                 "`.venv` を消すのは、この道具のためにそこに作った時だけです",
+                                 "誰が作ったか分からない `.venv` は残します", "ファイルを見ても分かりません",
                                  "ほかの物が入っていないフォルダにしてください")}
         for name, phrases in says.items():
             text = (self.HERE / name).read_text(encoding="utf-8")
@@ -2744,14 +2872,20 @@ class CheckDocsTest(unittest.TestCase):
     """What both READMEs and the changelog say about --check, the three one-off options and `host`."""
 
     HERE = Path(__file__).resolve().parent
-    SAYS = {"README.md": ("only one of them can be given", "`no_key`, or `locked` while its door is locked",
+    SAYS = {"README.md": ("A name with `_` in it is refused: write the IP address, or another name of that computer "
+                          "without `_`", "One dot at the end of a name is allowed", "a port from 1 to 65535",
+                          "only one of them can be given", "`no_key`, or `locked` while its door is locked",
                           "it connects to nothing", "`host` is a host name or an IP address and nothing else",
-                          "or has a folder in its place is a `FAIL`", "and in `settings` where they come",
+                          "or is a link to a file that is gone is a `FAIL`", "and in `settings` where they come",
                           "and the address belongs to this computer"),
-            "README.ja.md": ("一緒には指定できません", "`no_key` か、締め出しの間なら `locked`", "どこにもつながず",
-                             "ホスト名か IP アドレスだけ", "のどれかなら `FAIL`", "`settings` の欄に",
+            "README.ja.md": ("IP アドレスか、その PC の下線の無い別の名前に書き直してください", "名前の末尾のドット1つは書けます",
+                             "1〜65535 のポート", "一緒には指定できません", "`no_key` か、締め出しの間なら `locked`", "どこにもつながず",
+                             "ホスト名か IP アドレスだけ", "行き先の消えたリンクである、のどれかなら `FAIL`", "`settings` の欄に",
                              "その住所がこの PC の物である時だけ"),
-            "CHANGELOG.md": ("cannot be combined", "**`host` must be a host name or an IP address.**",
+            "CHANGELOG.md": ("write the IP address, or another name of that computer without `_`",
+                             "One dot at\n  the end of a name is allowed", "only a file that is really not there",
+                             "or a link to a file that is gone is a `FAIL`", "a port from 1 to 65535",
+                             "cannot be combined", "**`host` must be a host name or an IP address.**",
                              "is a `Config error` with exit code 2", "and only to this computer",
                              "`Warning: host is set to ...`")}
 

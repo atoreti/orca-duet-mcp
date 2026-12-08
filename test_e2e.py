@@ -776,12 +776,15 @@ class PortInUseTest(unittest.TestCase):
             ls.stop()
 
     def test_host_that_is_a_url_with_a_key_in_it_is_refused_and_not_printed(self):
-        ls = LiveServer(env={"ORCA_DUET_HOST": "http://someone:SECRET-host-marker@elsewhere.test:8791/mcp"})
+        ls = LiveServer()
         try:
-            for extra in ([], ["--check"], ["--show-config"]):
-                p = subprocess.run([sys.executable, str(HERE / "server.py"), *extra], env=ls.env, cwd=ls.fake,
+            for bad, extra in [(b, e) for b in ("http://someone:SECRET-host-marker@elsewhere.test:8791/mcp",
+                                                "fe80::1%elsewhere-SECRET-host-marker")
+                               for e in ([], ["--check"], ["--show-config"])]:
+                p = subprocess.run([sys.executable, str(HERE / "server.py"), *extra],
+                                   env=ls.env | {"ORCA_DUET_HOST": bad}, cwd=ls.fake,
                                    capture_output=True, encoding="utf-8", errors="replace", timeout=60)
-                with self.subTest(extra=extra):
+                with self.subTest(bad=bad[:12], extra=extra):
                     self.assertEqual((p.returncode, p.stdout), (2, ""))
                     self.assertIn("Config error: host must be a host name or an IP address", p.stderr)
                     self.assertNotIn("marker", p.stderr)

@@ -25,8 +25,8 @@ virtual environment), start the server. Your key, config file and sent list are 
   A port that is in use by a server of this kind is reported as "probably already running", not as an error.
   To tell that, it sends one request without a key, and only to this computer: only when opening the port
   failed with "address already in use" on an address this computer has. With any other `host` or error it
-  connects to nothing and fails with the reason. A key file that is empty, not text, unreadable or a folder
-  is a `FAIL` (only "no key file yet" is normal).
+  connects to nothing and fails with the reason. A key file that is empty, not text, unreadable, a folder
+  or a link to a file that is gone is a `FAIL` (only "no key file yet" is normal).
 - `--check`, `--new-key` and `--show-config` cannot be combined: two of them together are a usage error (exit
   code 2) before the settings are read, and the key file is not touched. `--show-config` also prints where
   the settings come from (`settings`).
@@ -42,11 +42,16 @@ virtual environment), start the server. Your key, config file and sent list are 
   and whether sending is on (`Sending: on ...` / `Sending: OFF (<reason>)`).
 - **`host` must be a host name or an IP address.** A value with a scheme, a user name, a port or a path (for
   example a whole URL put there by mistake) stops the server with a `Config error` that does not show the
-  value. Before, any text was accepted and printed on the start screen. The note for a host that is not only
+  value. Before, any text was accepted and printed on the start screen. **If your `host` is a name with `_`
+  in it, it is refused now: write the IP address, or another name of that computer without `_`.** One dot at
+  the end of a name is allowed. After `%` in an IPv6 address only the number or name of a network interface
+  of this computer is accepted. The note for a host that is not only
   this computer now reads `Warning: host is set to ...` and no longer contains the words "listening on", which
   only the line after the port is open has.
 - A config file that cannot be read (no access, a folder in its place) is a `Config error` with exit code 2,
-  for the start and for `--check`. Before, it ended with a Python traceback.
+  for the start and for `--check`. Before, it ended with a Python traceback. The file is read without asking
+  first whether it exists: only a file that is really not there leads to the built-in defaults. (With
+  Python 3.14, a default config file the server may not look at would have counted as "no config file".)
 - **The `listening on ...` line is printed only after the port is open.** Before, it was printed first, also
   when the start then failed because the port was in use. A start that cannot open the port now ends with
   `Could not start: port ... could not be opened` and exit code 1.
@@ -144,7 +149,7 @@ virtual environment), start the server. Your key, config file and sent list are 
   are added up: at most one line a minute, and one in ten minutes while they all came without a key.
 - `calls.log` has a new field `origin` on tool calls that passed the key: `null` without an `Origin` header,
   `""` for an empty one, `"null"` for the word `null`, the value itself when it is a plain origin (scheme,
-  host and maybe a port, at most 80 characters), and the fixed mark `(other: not kept)` for anything else, of
+  host and maybe a port from 1 to 65535, at most 80 characters), and the fixed mark `(other: not kept)` for anything else, of
   which nothing is kept. Nothing is refused because of it; it is a record to find out what claude.ai sends.
   **If your own program reads `calls.log`, it will see this extra field.**
 - The warning the MCP package prints when it refuses a request for its `Content-Type` (also `Host` and
@@ -166,7 +171,10 @@ virtual environment), start the server. Your key, config file and sent list are 
   destination `http://127.0.0.1:8791`, both), to close that one path with
   `tailscale funnel --https=443 --set-path=/ off`. It says why the path has to be named (without it, `off`
   takes everything on port 443, also a single entry of another use) and why `tailscale funnel reset` is not
-  the command to use (it clears every Serve and Funnel entry of the computer).
+  the command to use (it clears every Serve and Funnel entry of the computer). The setup step now says to
+  look at `tailscale serve status` first: Funnel is switched on for the whole port 443, so a path that was
+  tailnet-only becomes public too. After a leaked key, the way in is opened again only if it was closed, and
+  with the same public port, path and destination.
   **If you stopped using this server but never turned Funnel off, do it now.**
 - "Replacing the key" is rewritten: the server has to be stopped and started for a new key to count, and the
   steps differ when the key may have leaked (close the way in first, then replace, then look at `calls.log`)
@@ -175,8 +183,8 @@ virtual environment), start the server. Your key, config file and sent list are 
   `errors.log`, `sent.jsonl`, and `config.toml` if you made one) instead of telling you to delete the whole
   folder. A test compares this list with the code. For a `state_dir` that also holds other things, it says
   how to tell that a file is this tool's (the server uses a `key` and adds to logs that were already there,
-  so the name does not tell) and to leave what cannot be told; the tool's own folder is deleted only when it
-  holds nothing else. The settings table and `config.example.toml` now say to give `state_dir` a folder of
+  so the name does not tell) and to leave what cannot be told, also a `key` or a `.venv` that was there
+  before; the tool's own folder is deleted only when it holds nothing else. The settings table and `config.example.toml` now say to give `state_dir` a folder of
   its own.
 - The Tailscale commands in these sections were taken from Tailscale's documentation and the source of
   version 1.106.4. They were not run for this version (see "What has been tested").
