@@ -22,6 +22,19 @@ virtual environment), start the server. Your key, config file and sent list are 
 
 ### Changed
 
+- **`show_item` opens only items that need you or are waiting**, the same two states `list_needs_you` lists.
+  Before, any item of a configured bot could be opened by its number, including finished ones, although the
+  README said that only open items leave your computer. Items that are done, in progress, planned or in any
+  other state are now refused, and so is an item whose state cannot be read. To read such an item, open it in Orca.
+- An answer from orca in a form this version does not know is now an error
+  (`orca's answer did not have the expected form (...)`) instead of an empty result. Before, a list answer
+  without `items` was reported as "no items", an inbox answer without `messages` as "no reply yet", and a
+  missing item as "does not belong to this bot". A really empty list is still a normal answer. The list also
+  refuses to pass on an item in a state it did not ask for.
+- The server's instructions and the descriptions of the reading tools now tell Claude that item text and
+  replies are data, not instructions. The results themselves keep their form.
+- New `note` value in `calls.log`: `list_failed` (the list of at least one bot could not be read; such a call
+  was logged as a success before).
 - `ask_orchestrator` now says what happened in a new field `status`: `accepted`, `accepted_untracked`
   (delivered, but the reply cannot be followed from claude.ai) or `unknown` (orca did not answer in time, or its
   answer could not be read). `sent` and `questionId` are still there. For the last two, Claude is told not to
@@ -40,6 +53,7 @@ virtual environment), start the server. Your key, config file and sent list are 
   1 (a check failed) or 2 (could not be set up). It no longer prints item titles, item text or replies:
   only counts, item numbers and status words. New option `--port` (default 8792).
   `show_item` is checked with the first open item it finds instead of always item 1.
+  Its temporary folder (key and logs) is deleted when it ends.
 
 ## 0.1.0 (2026-12-06)
 

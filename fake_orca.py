@@ -14,6 +14,16 @@ The folder named by the FAKE_ORCA_DIR environment variable holds:
 Answers use the envelope the real CLI prints with --json:
   {"id": ..., "ok": true, "result": {...}, "_meta": {...}}
   {"id": ..., "ok": false, "error": {"code": ..., "message": ...}, "_meta": {...}}
+
+The forms below follow what Orca 1.4.299 printed (field names and types only were looked at):
+- item statuses are spelled with an underscore in the output (needs_you, in_progress, waiting, planned, done),
+  while --status takes a hyphen or an underscore;
+- `bot item list` answers {"botId", "botName", "items": [...], "counts": {...}}, with "items": [] when nothing matches;
+- `bot item show` answers {"item": {...}, "events": [...]};
+- `orchestration inbox` answers {"messages": [...], "count": n};
+- an unknown bot is {"code": "invalid_argument"}, an unknown item number {"code": "not_found"}.
+What `orchestration send` answers was not tried against a real Orca (the tests must not send); the server reads
+"messageId" from it.
 """
 from __future__ import annotations
 
@@ -98,8 +108,12 @@ def main(argv: list) -> int:
             return _fail("invalid_argument", f"No bot named {name}")
         if sc.get("list_result") is not None:   # a result with another shape, as given
             return _answer(sc["list_result"])
-        want = (_opt(argv, "--status") or "").split(",")
-        return _answer({"items": [i for i in bots[name] if i.get("status") in want]})
+        want = {w.replace("-", "_") for w in (_opt(argv, "--status") or "").split(",")}
+        found = [i for i in bots[name] if i.get("status") in want]
+        counts = {}
+        for i in found:
+            counts[i["status"]] = counts.get(i["status"], 0) + 1
+        return _answer({"botId": f"bot_{name}", "botName": name, "items": found, "counts": counts})
 
     if argv[:3] == ["bot", "item", "show"]:
         if sc.get("show_result") is not None:
@@ -142,7 +156,8 @@ def main(argv: list) -> int:
         if inbox.get("result") is not None:
             return _answer(inbox["result"])
         box = _read(home / "outbox.json", {"sent": [], "replies": []})
-        return _answer({"messages": [*inbox.get("messages", []), *box["replies"]]})
+        messages = [*inbox.get("messages", []), *box["replies"]]
+        return _answer({"messages": messages, "count": len(messages)})
 
     return _fail("unknown_command", "the fake orca does not know this command")
 

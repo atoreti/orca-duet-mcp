@@ -11,7 +11,8 @@
 # written without the "bot:" in front (the server adds it).
 orchestrator = "Orchestrator"
 
-# Bots whose open items Claude may read (list_needs_you / show_item).
+# Bots whose items Claude may read (list_needs_you / show_item). Only items that need you or are waiting
+# are ever returned; items in any other state (done, in progress, planned) are not.
 # Leave empty to read only the orchestrator. The orchestrator is always included (listing it here too is fine).
 bots = []
 # bots = ["Orchestrator", "Research bot"]

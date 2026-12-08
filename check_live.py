@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -187,6 +188,13 @@ def main() -> int:
         print(f"Port {ns.port} is already in use on this computer. Choose another one with --port.", file=sys.stderr)
         return 2
     state = tempfile.mkdtemp(prefix="orca-duet-live-")
+    try:
+        return _run(ns, cfg, url, state)
+    finally:
+        shutil.rmtree(state, ignore_errors=True)    # the temporary key and logs are not kept
+
+
+def _run(ns, cfg, url: str, state: str) -> int:
     env = dict(os.environ, ORCA_DUET_STATE_DIR=state, ORCA_DUET_PORT=str(ns.port), ORCA_DUET_HOST="127.0.0.1",
                PYTHONIOENCODING="utf-8")
     if ns.config:

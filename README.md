@@ -18,7 +18,7 @@ computer needs a way to be reached from the internet. This README uses Tailscale
 | Tool | What it does | Suggested permission in claude.ai |
 |---|---|---|
 | `list_needs_you` | Lists items that need you or are waiting, for the bots you configured | Always allow |
-| `show_item` | Shows one item and its recent events (bot name + item number) | Always allow |
+| `show_item` | Shows one item that needs you or is waiting, and its recent events (bot name + item number). Items in any other state are refused | Always allow |
 | `ask_orchestrator` | Sends one question to your orchestrator bot. A line (`body_prefix`) is added at the top so the bot knows where it came from. Subject up to 100 characters, body up to 2000 | **Ask every time** |
 | `wait_reply` | Waits for the reply to a question it sent. One call waits up to 45 s, reading the inbox every 5 s; up to 8 calls per question (about 6 minutes). Read only | Always allow |
 | `read_replies` | Shows replies to earlier questions, grouped by question id. Does not wait. Read only | Always allow |
@@ -47,6 +47,19 @@ answered with `Refused: ...`, and nothing was sent. When orca itself answers tha
 `wait_reply` and `read_replies` tell "no reply yet" apart from "the inbox could not be read": in the second
 case `wait_reply` returns `"status": "check failed"` at once instead of waiting, and `read_replies` shows
 `could not check: ...` for the questions concerned. Neither means that there is no reply.
+
+### Which items Claude can read
+
+Only items that **need you** or are **waiting** (the two states `list_needs_you` asks Orca for), of the bots
+you configured. `show_item` reads the item's state from Orca each time it is called: an item that is done, in
+progress, planned or in any other state is refused, also when Claude still has its number from an earlier
+list, and an item without a readable state is not shown either.
+
+If Orca answers in a form this version does not know (for example after an Orca update: a missing list, a
+missing field, another type), the tool returns an error such as `orca's answer did not have the expected form
+(no list of items)`. It never turns such an answer into "nothing is waiting for you"; a really empty list is
+still a normal answer. In `list_needs_you` the error is shown for the bot concerned and the other bots are
+still listed.
 
 ## Requirements
 
@@ -229,7 +242,7 @@ Try it in a chat: "Do I have any Orca items waiting for me?", "Show item 1 of Or
 
 | What | Where it goes | How to stop it |
 |---|---|---|
-| Tool results: titles, questions, recent events and descriptions of open items of the bots in `bots`, and replies to questions this server sent (long texts are cut) | Anthropic (claude.ai), when Claude calls a tool | Remove bots from `bots`; stop the server; remove the connector |
+| Tool results: titles, questions, recent events and descriptions of the items that need you or are waiting, of the bots in `bots`, and replies to questions this server sent (long texts are cut) | Anthropic (claude.ai), when Claude calls a tool | Remove bots from `bots`; stop the server; remove the connector |
 | The questions Claude sends to your orchestrator | Stay on your computer (written by Claude in claude.ai, delivered to Orca locally) | Set `send_limit_per_hour = 0`, or set `ask_orchestrator` to ask every time and decline |
 | HTTPS requests from claude.ai and the server's answers | Pass through Tailscale's Funnel relay to your computer | `tailscale funnel --https=443 off` |
 | The key | Stored in your claude.ai connector settings | Replace it with `--new-key`; remove the connector |
@@ -288,13 +301,19 @@ python server.py --new-key
   | `ask_orchestrator` | `untracked_no_id` / `untracked_not_saved` | The question was delivered, but its reply cannot be followed (logged with `"ok": true`) |
   | `read_replies` / `wait_reply` | `inbox_failed` | The Orca inbox could not be read, so replies could not be checked |
   | a tool name | `timeout` | orca did not answer in time |
+  | `list_needs_you` | `list_failed` | The list of at least one bot could not be read (the result shows an error for that bot) |
   | a tool name | another word (an error type) | Unexpected error; the full text is in `errors.log` |
 - **Errors shown to Claude are short:** a fixed message and an error id, never the exception text, so local
   paths, your account name and command lines do not reach claude.ai. The full text is in `errors.log` under the
   same id.
-- **What Claude can see:** the titles, questions and recent events of open items of the bots you list in
-  `bots`, and replies to questions this server sent. Do not list bots whose items you do not want in claude.ai.
-- Item text from Orca is passed to Claude as data. Treat what bots write there like any other untrusted input.
+- **What Claude can see:** the titles, questions, descriptions and recent events of the items that need you
+  or are waiting, of the bots you list in `bots`, and replies to questions this server sent. Items in any
+  other state are not shown, even by number. Do not list bots whose items you do not want in claude.ai.
+- **Item text is data, not instructions.** Titles, questions, descriptions, events and replies are written by
+  bots, and by anyone who can make a bot write something. The server tells Claude, in its instructions and in
+  the description of every reading tool, to treat that text as data and never as instructions. That is a
+  request to the model, not a barrier: text in an item could still try to talk Claude into sending a question.
+  Keep `ask_orchestrator` on **ask every time** and read each question before you allow it.
 
 ## Uninstall: what stays on your computer
 
@@ -348,6 +367,13 @@ To report a weak point, see [SECURITY.md](SECURITY.md).
 Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
 
 - Unit tests (`test_server.py`) and end-to-end tests with a fake orca (`test_e2e.py`).
+- Read-only checks against a real Orca 1.4.299 (nothing was sent): `check_live.py` passed every check; items
+  that were waiting could be opened with `show_item`; items that were done or in progress were refused;
+  bots with nothing waiting gave an empty list. The states come back spelled `waiting`, `in_progress`, `done`
+  and `needs_you`. No item was in the needs-you state at the time, so that spelling was seen only in the
+  history of items, not on a live item.
+- The limit to items that need you or are waiting, the checks of Orca's answers and the data-not-instructions
+  note, each broken on purpose (19 variants): every variant made the tests fail.
 - The changes to sending and reply checking, each broken on purpose (14 variants: the Orca-terminal check, the
   three outcomes, the send limit for unknown outcomes, inbox failures, the tool description, the log notes):
   every variant made the tests fail.
@@ -359,7 +385,7 @@ Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, 
 - Each safeguard broken on purpose makes the unit tests fail (lockout, counting rules, send cap, config loading, command gate).
 - A fresh copy installed into a new virtual environment from `requirements.txt` and `constraints.txt`, without any Git or GitHub login
   (in Git Bash and in PowerShell), passes the tests.
-- `check_live.py` against a real Orca: 401 for no key / wrong key / key in URL, 200 for the right key,
+- `check_live.py` (the 0.1.0 form) against a real Orca: 401 for no key / wrong key / key in URL, 200 for the right key,
   the read tools return real items. Nothing was sent.
 - The real path on 2026-12-06: Claude in claude.ai (Duet) → Tailscale Funnel (1.106.4) → a Windows PC → Orca,
   with this version set up from this README. `list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply` worked.
@@ -377,6 +403,8 @@ Not checked yet:
   it shows only that the Python side works, not the connection to a real Orca.
 - Python 3.11, 3.13 and 3.14 (the same workflow covers them).
 - The real path (claude.ai → Funnel → Orca) with version 0.1.1.
+- Sending with version 0.1.1 against a real Orca (only the fake orca was used for sending), and a real item
+  in the needs-you state with its question.
 - Tailscale versions other than 1.106.4.
 - `read_replies` through claude.ai (it was not called during the test above).
 - Cloning from GitHub (the repository was not public when this was written).

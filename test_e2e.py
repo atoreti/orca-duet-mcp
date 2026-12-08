@@ -9,6 +9,7 @@ Run: python -m unittest test_e2e -v        (or `python -m unittest -v` for every
 import asyncio
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -50,11 +51,11 @@ def base_scenario():
     return {
         "bots": {
             LEAD: [
-                item(1, LEAD, "needs-you", "Choose the release date",
-                     question={"text": "Friday or Monday?", "decisions": ["Friday", "Monday"]}),
-                item(2, LEAD, "waiting", "Waiting for the test run"),
+                item(1, LEAD, "needs_you", "Choose the release date",
+                     question={"eventId": "e2", "text": "Friday or Monday?"}),
+                item(2, LEAD, "waiting", "Waiting for the test run", wait={"text": "the test run", "at": 1700000000000}),
                 item(3, LEAD, "done", "Finished long ago"),
-                item(4, LEAD, "in-progress", "Being worked on"),
+                item(4, LEAD, "in_progress", "Being worked on"),
             ],
             HELPER: [],
         },
@@ -171,6 +172,7 @@ class LiveServer:
                 self.proc.wait(timeout=15)
         if getattr(self, "out", None):
             self.out.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def log_text(self) -> str:
         return "".join(p.read_text(encoding="utf-8") for p in self.state.glob("*.log"))
@@ -259,6 +261,8 @@ class ToolsTest(_Live):
         self.assertEqual(sorted(tools), TOOLS)
         for t in tools.values():
             self.assertTrue(t.description.strip())
+        for name in ("list_needs_you", "show_item", "read_replies", "wait_reply"):
+            self.assertIn("not instructions to you", tools[name].description)
         self.assertEqual(sorted(tools["show_item"].inputSchema["required"]), ["bot", "number"])
         self.assertEqual(sorted(tools["ask_orchestrator"].inputSchema["required"]), ["body", "subject"])
         self.assertEqual(tools["wait_reply"].inputSchema["required"], ["question_id"])
@@ -270,9 +274,9 @@ class ToolsTest(_Live):
         out = json.loads(self.srv.call("list_needs_you"))
         self.assertEqual(sorted(out), sorted([LEAD, HELPER, GHOST]))
         self.assertEqual([(i["number"], i["status"], i["bot"]) for i in out[LEAD]],
-                         [(1, "needs-you", LEAD), (2, "waiting", LEAD)])
+                         [(1, "needs_you", LEAD), (2, "waiting", LEAD)])
         self.assertEqual(out[LEAD][0]["title"], "Choose the release date")
-        self.assertEqual(out[LEAD][0]["question"], {"text": "Friday or Monday?", "decisions": ["Friday", "Monday"]})
+        self.assertEqual(out[LEAD][0]["question"], {"text": "Friday or Monday?", "decisions": None})
         self.assertEqual(out[HELPER], [])                       # a bot with nothing open is an empty list
         self.assertIn("error", out[GHOST])                      # one failing bot does not hide the others
         self.assertIn("invalid_argument", out[GHOST]["error"])
@@ -285,6 +289,44 @@ class ToolsTest(_Live):
         self.assertEqual([(e["id"], e["actor"], e["text"]) for e in out["recentEvents"]],
                          [("e1", "bot", "first note"), ("e2", "owner", "second note")])
         self.assertEqual(self.calls(), [["bot", "item", "show", "1", "--json"]])
+
+    def test_only_items_that_need_you_or_wait_can_be_opened(self):
+        self.assertEqual(json.loads(self.srv.call("show_item", bot=LEAD, number=2))["item"]["status"], "waiting")
+        for number, text in ((3, "Finished long ago"), (4, "Being worked on")):
+            out = self.srv.call("show_item", bot=LEAD, number=number)
+            self.assertTrue(out.startswith("Refused:"), out)
+            self.assertIn("neither needs the user nor is waiting", out)
+            self.assertNotIn(text, out)
+            self.assertNotIn("description of item", out)
+
+    def test_item_closed_after_it_was_listed_is_refused(self):
+        listed = json.loads(self.srv.call("list_needs_you"))
+        self.assertIn(1, [i["number"] for i in listed[LEAD]])
+        sc = base_scenario()
+        sc["bots"][LEAD][0]["status"] = "done"
+        self.srv.set_scenario(sc)
+        out = self.srv.call("show_item", bot=LEAD, number=1)
+        self.assertTrue(out.startswith("Refused:"), out)
+        self.assertNotIn("Choose the release date", out)
+        self.assertNotIn("first note", out)
+
+    def test_list_in_an_unknown_form_is_an_error_not_an_empty_list(self):
+        sc = base_scenario()
+        sc["list_result"] = {"botName": LEAD, "entries": sc["bots"][LEAD][:2]}
+        self.srv.set_scenario(sc)
+        out = json.loads(self.srv.call("list_needs_you"))
+        for bot in (LEAD, HELPER):
+            self.assertIsInstance(out[bot], dict)
+            self.assertIn("expected form", out[bot]["error"])
+        self.assertNotIn("Choose the release date", json.dumps(out))
+
+    def test_show_in_an_unknown_form_is_an_error(self):
+        sc = base_scenario()
+        sc["show_result"] = {"entry": sc["bots"][LEAD][0], "events": []}
+        self.srv.set_scenario(sc)
+        out = self.srv.call("show_item", bot=LEAD, number=1)
+        self.assertTrue(out.startswith("Failed: orca's answer did not have the expected form"), out)
+        self.assertNotIn("Choose the release date", out)
 
     def test_show_item_refusals(self):
         self.assertTrue(self.srv.call("show_item", bot=HELPER, number=1).startswith("Refused:"))
@@ -410,6 +452,12 @@ class SendTest(_Live):
         self.assertNotIn("fake-secret-folder", read)
         self.assertNotIn("no reply yet", read)
 
+        sc["inbox"] = {"result": {"letters": [], "count": 0}}  # an inbox answer in an unknown form
+        self.srv.set_scenario(sc)
+        self.assertEqual(json.loads(self.srv.call("wait_reply", question_id=qid))["status"], "check failed")
+        mine = [q for q in json.loads(self.srv.call("read_replies"))["questions"] if q["questionId"] == qid][0]
+        self.assertIn("could not check", mine["replies"])
+
         self.srv.set_scenario(base_scenario())                  # the inbox works again: the reply is there
         mine = [q for q in json.loads(self.srv.call("read_replies"))["questions"] if q["questionId"] == qid][0]
         self.assertEqual([r["body"] for r in mine["replies"]], ["Still running."])
@@ -441,7 +489,7 @@ class OutsideOrcaTerminalTest(_Live):
     def test_reading_still_works(self):
         out = json.loads(self.srv.call("list_needs_you"))
         self.assertEqual([i["number"] for i in out[LEAD]], [1, 2])
-        self.assertIn('"questions": []', self.srv.call("read_replies"))
+        self.assertEqual(json.loads(self.srv.call("read_replies"))["questions"], [])
 
 
 class SendLimitTest(_Live):
@@ -461,6 +509,7 @@ class CheckLiveTest(unittest.TestCase):
 
     def _run(self, scenario, *extra):
         ls = LiveServer()                       # used for its folders, config and fake Orca; check_live starts the server
+        self.addCleanup(ls.stop)
         ls.set_scenario(scenario)
         env = {k: v for k, v in ls.env.items() if k not in ("ORCA_DUET_PORT", "ORCA_DUET_STATE_DIR")}
         p = subprocess.run([sys.executable, str(HERE / "check_live.py"), "--config", str(ls.config),
