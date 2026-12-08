@@ -22,6 +22,20 @@ virtual environment), start the server. Your key, config file and sent list are 
 
 ### Changed
 
+- `ask_orchestrator` now says what happened in a new field `status`: `accepted`, `accepted_untracked`
+  (delivered, but the reply cannot be followed from claude.ai) or `unknown` (orca did not answer in time, or its
+  answer could not be read). `sent` and `questionId` are still there. For the last two, Claude is told not to
+  send the question again and not to wait. Before, a delivered question could be reported as `Failed` (when the
+  sent list could not be written) or as sent with an empty question id, and Claude would retry or wait for nothing.
+  Sends with an `unknown` outcome now count toward `send_limit_per_hour`.
+- Started outside an Orca terminal, the server still starts, but `ask_orchestrator` now refuses each call with
+  the reason before orca is run (before, it ran orca and returned whatever came back). The tool stays in the tool
+  list, and its description says that it cannot send. The same applies when `ORCA_TERMINAL_HANDLE` has a form
+  this version does not know. With `send_limit_per_hour = 0` the description no longer says "At most 0 sends".
+- `wait_reply` returns `"status": "check failed"` at once when the Orca inbox cannot be read, instead of
+  `"not yet"` after waiting. `read_replies` shows `could not check: ...` for the questions whose inbox could not
+  be read, instead of `no reply yet`.
+- New `note` values in `calls.log`: `send_unknown`, `untracked_no_id`, `untracked_not_saved`, `inbox_failed`.
 - `check_live.py` now prints one PASS / FAIL / SKIP line per check and ends with exit code 0 (all passed),
   1 (a check failed) or 2 (could not be set up). It no longer prints item titles, item text or replies:
   only counts, item numbers and status words. New option `--port` (default 8792).

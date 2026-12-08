@@ -29,6 +29,25 @@ item, send a question, read the inbox); everything else is refused before orca i
 (`check_allowed` in `server.py`). The inbox is read with `orca orchestration inbox`, which does not mark
 messages read, and only messages linked to questions this server sent are returned.
 
+### What `ask_orchestrator` reports
+
+Once orca has been started with a question, the result has a `status` with one of three values, and Claude is
+told what to do in `nextSteps`:
+
+| `status` | `sent` | Meaning | What Claude is told |
+|---|---|---|---|
+| `accepted` | `true` | Orca took the question and the server wrote down its id | Tell you, then wait for the reply with `wait_reply` |
+| `accepted_untracked` | `true` | Orca took the question, but the reply cannot be followed from claude.ai (orca gave no question id, or the sent list could not be written). The reply still arrives in Orca on your computer | Tell you; do not send it again; do not wait |
+| `unknown` | `null` | orca did not answer in time, or its answer could not be read. The question may or may not have arrived | Tell you to look in Orca; do not send it again unless you ask |
+
+A call that stops before orca is started (bad input, send limit, server not started in an Orca terminal) is
+answered with `Refused: ...`, and nothing was sent. When orca itself answers that sending failed, the result is
+`Failed: ...`. Sends with an `unknown` outcome count toward `send_limit_per_hour`, because they may have arrived.
+
+`wait_reply` and `read_replies` tell "no reply yet" apart from "the inbox could not be read": in the second
+case `wait_reply` returns `"status": "check failed"` at once instead of waiting, and `read_replies` shows
+`could not check: ...` for the questions concerned. Neither means that there is no reply.
+
 ## Requirements
 
 - **Orca** installed, with at least one bot (the "orchestrator" you want to talk to). Find bot names with
@@ -105,7 +124,9 @@ Setting `ORCA_DUET_CONFIG` once in the terminal avoids this.
 ## Start
 
 **Start it in a terminal tab inside Orca** (not in an agent chat tab). orca needs to know which terminal is
-sending (`ORCA_TERMINAL_HANDLE`); started elsewhere, the read tools work but `ask_orchestrator` cannot send.
+sending (`ORCA_TERMINAL_HANDLE`). Started elsewhere, the server still starts and the read tools work;
+`ask_orchestrator` stays in the tool list, but it refuses every call with the reason, before orca is run,
+and its description tells Claude so. The start-up output has a `Note:` line when this is the case.
 Started inside an agent session, the server refuses to start, because messages would go out in that agent's name.
 
 ```sh
@@ -262,7 +283,10 @@ python server.py --new-key
   | `(auth)` | `not_bearer` | `Authorization` header that is not `Bearer`; 401, counted |
   | `(auth)` | `key_in_url` | A key-like word in the URL (even with the right header); 401, counted |
   | `(auth)` | `locked` | Refused with 429 because the door is locked |
-  | a tool name | `refused` | The tool refused the input (unknown bot, wrong number, send limit, ...) |
+  | a tool name | `refused` | The tool refused the input (unknown bot, wrong number, send limit, not in an Orca terminal, ...) |
+  | `ask_orchestrator` | `send_unknown` | orca was started but gave no readable answer; whether the question arrived is not known |
+  | `ask_orchestrator` | `untracked_no_id` / `untracked_not_saved` | The question was delivered, but its reply cannot be followed (logged with `"ok": true`) |
+  | `read_replies` / `wait_reply` | `inbox_failed` | The Orca inbox could not be read, so replies could not be checked |
   | a tool name | `timeout` | orca did not answer in time |
   | a tool name | another word (an error type) | Unexpected error; the full text is in `errors.log` |
 - **Errors shown to Claude are short:** a fixed message and an error id, never the exception text, so local
@@ -324,6 +348,9 @@ To report a weak point, see [SECURITY.md](SECURITY.md).
 Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
 
 - Unit tests (`test_server.py`) and end-to-end tests with a fake orca (`test_e2e.py`).
+- The changes to sending and reply checking, each broken on purpose (14 variants: the Orca-terminal check, the
+  three outcomes, the send limit for unknown outcomes, inbox failures, the tool description, the log notes):
+  every variant made the tests fail.
 - `pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-09.
 
 Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, Orca 1.4.291, mcp 1.30.0, uvicorn 0.55.0):

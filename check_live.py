@@ -135,7 +135,8 @@ async def _tool_checks(s, cfg, send, seed_ids, rep: Report) -> None:
     text = await call("show_item", {"bot": "not-a-configured-bot", "number": 1})
     rep.add("show_item refuses a bot that is not configured", _kind(text) == "refused")
     text = await call("ask_orchestrator", {"subject": "--type handoff", "body": "x"})
-    rep.add("ask_orchestrator refuses a bad subject", _kind(text) == "refused")
+    rep.add("ask_orchestrator refuses a bad subject" if send else
+            "ask_orchestrator refuses (a read-only run is started without an Orca terminal)", _kind(text) == "refused")
 
     text = await call("read_replies", {})
     read = _json(text)
@@ -156,11 +157,12 @@ async def _tool_checks(s, cfg, send, seed_ids, rep: Report) -> None:
             "subject": "orca-duet MCP test",
             "body": "This is a test. Please do nothing except reply that it arrived."})
         asked = _json(text)
-        ok = isinstance(asked, dict) and asked.get("sent") is True and bool(asked.get("questionId"))
+        ok = (isinstance(asked, dict) and asked.get("sent") is True and asked.get("status") == "accepted"
+              and bool(asked.get("questionId")))
         rep.add("ask_orchestrator sends one test question", ok,
                 f"question id {asked['questionId']}" if ok else
-                (f"sent={asked.get('sent')!r}, question id present: {bool(asked.get('questionId'))}"
-                 if isinstance(asked, dict) else _kind(text)))
+                (f"status {asked.get('status')!r}, sent={asked.get('sent')!r}, "
+                 f"question id present: {bool(asked.get('questionId'))}" if isinstance(asked, dict) else _kind(text)))
 
 
 def main() -> int:

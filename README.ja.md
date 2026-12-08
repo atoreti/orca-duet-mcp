@@ -21,6 +21,20 @@ claude.ai には**カスタムコネクタ**として足します。claude.ai �
 
 **できないこと**: 項目の書き換え・状態の変更・自動実行・BOT の作成・端末の作成・送り先に決めた BOT 以外への送信。打てる orca の命令は決まった4つの形(項目の一覧・項目1件・問いの送信・受信箱を読む)だけで、それ以外は orca を起動する前に断ります(`server.py` の `check_allowed`)。受信箱は既読にしない読み方(`orca orchestration inbox`)で読み、このサーバーが送った問いに結びつく手紙だけを返します。
 
+### `ask_orchestrator` が返す結果
+
+orca に問いを渡した後の結果は、`status` の3つの値のどれかになります。Claude がすることは結果の `nextSteps` に書いて返します。
+
+| `status` | `sent` | 意味 | Claude に伝えること |
+|---|---|---|---|
+| `accepted` | `true` | Orca が問いを受け付け、サーバーが問いの id を控えた | 使う人に知らせ、`wait_reply` で返事を待つ |
+| `accepted_untracked` | `true` | Orca は受け付けたが、返事を claude.ai から追えない(orca が問いの id を返さなかった、または控えに書けなかった)。返事は PC の Orca には届く | 使う人に知らせる。送り直さない。待たない |
+| `unknown` | `null` | orca が時間内に答えなかった、または答えを読めなかった。問いが届いたかどうかは分からない | Orca を見てもらうよう使う人に伝える。頼まれない限り送り直さない |
+
+orca を起動する前に止まった呼び出し(入力の誤り・送る数の上限・Orca の端末の外で起動した)は `Refused: ...` を返し、何も送っていません。orca 自身が「送れなかった」と答えた時は `Failed: ...` です。`unknown` の送信は、届いているかもしれないので `send_limit_per_hour` の数に入れます。
+
+`wait_reply` と `read_replies` は、「返事はまだ」と「受信箱を読めなかった」を分けて返します。読めなかった時、`wait_reply` は待たずにすぐ `"status": "check failed"` を返し、`read_replies` はその問いに `could not check: ...` と出します。どちらも「返事が無い」という意味ではありません。
+
 ## 要る物
 
 - **Orca**(話したい BOT が1つ以上あること)。BOT の名前は `orca bot list` で分かります。
@@ -67,7 +81,7 @@ python -m venv .venv
 
 ## 起動
 
-**Orca の中の端末のタブで起動します**(AI の会話のタブではありません)。orca は送り手の端末(`ORCA_TERMINAL_HANDLE`)が分からないと送れないため、ほかの場所で起動すると読む道具は動きますが `ask_orchestrator` は送れません。AI の会話の中で起動すると、そのエージェントの名で送ってしまうので、サーバーは起動を断ります。
+**Orca の中の端末のタブで起動します**(AI の会話のタブではありません)。orca は送り手の端末(`ORCA_TERMINAL_HANDLE`)が分からないと送れません。ほかの場所で起動しても、サーバーは起動し、読む道具は動きます。`ask_orchestrator` は道具の一覧に残りますが、呼ばれるたびに orca を打つ前に理由を付けて断り、道具の説明でも Claude にそう伝えます。その時は、起動の表示に `Note:` の行が出ます。AI の会話の中で起動すると、そのエージェントの名で送ってしまうので、サーバーは起動を断ります。
 
 ```sh
 cd orca-duet-mcp
@@ -162,7 +176,10 @@ claude.ai の表示は理由を言いません。鍵が違った時の表示は�
   | `(auth)` | `not_bearer` | `Authorization` の見出しが Bearer の形でない。401、数に入れる |
   | `(auth)` | `key_in_url` | URL に鍵らしき語がある(見出しの鍵が正しくても)。401、数に入れる |
   | `(auth)` | `locked` | 締め出しの最中なので 429 で断った |
-  | 道具の名前 | `refused` | 道具が入力を断った(知らない BOT・番号の形・送る数の上限など) |
+  | 道具の名前 | `refused` | 道具が入力を断った(知らない BOT・番号の形・送る数の上限・Orca の端末の外で起動した など) |
+  | `ask_orchestrator` | `send_unknown` | orca は起動したが、読める答えが返らなかった。問いが届いたかは分からない |
+  | `ask_orchestrator` | `untracked_no_id`・`untracked_not_saved` | 問いは届いたが、返事を追えない(`"ok": true` で残る) |
+  | `read_replies`・`wait_reply` | `inbox_failed` | Orca の受信箱を読めず、返事を確かめられなかった |
   | 道具の名前 | `timeout` | orca が時間内に答えなかった |
   | 道具の名前 | ほかの語(エラーの種類の名前) | 思わぬエラー。全文は `errors.log` に |
 - **Claude に見せるエラーは短い文だけです。** 決まった文とエラーの番号だけを返し、例外の文は返しません。PC の置き場・アカウントの名前・命令の行は claude.ai に渡りません。全文は同じ番号で `errors.log` に残ります。
@@ -199,6 +216,7 @@ python check_live.py --send           # 本当に1件送る(Orca の端末のタ
 版 0.1.1 で確かめた(Windows 11・Python 3.12・mcp 1.30.0・uvicorn 0.55.0):
 
 - 単体の試験(`test_server.py`)と、偽の orca を使う通しの試験(`test_e2e.py`)。
+- 送信と返事の確かめの直しを、1つずつわざと壊す(14通り: Orca の端末の中かの確かめ・3つの結果・結果が分からない送信の数え方・受信箱の失敗・道具の説明・記録の印)と、どれも試験が落ちる。
 - `constraints.txt` への `pip-audit`: 2026-12-09 の時点で既知の弱点なし。
 
 版 0.1.0 で確かめ、0.1.1 ではやり直していない(Windows 11・Python 3.12・Orca 1.4.291・mcp 1.30.0・uvicorn 0.55.0):

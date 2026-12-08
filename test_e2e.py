@@ -359,6 +359,90 @@ class SendTest(_Live):
         self.assertTrue(self.srv.call("wait_reply", question_id="msg_neversent01").startswith("Refused:"))
         self.assertEqual(self.calls(), [])
 
+    def _ask(self, send_mode):
+        sc = base_scenario()
+        sc["send"] = send_mode
+        self.srv.set_scenario(sc)
+        before = len(self.srv.outbox()["sent"])
+        out = self.srv.call("ask_orchestrator", subject="About item 2", body="Any news?")
+        return out, len(self.srv.outbox()["sent"]) - before
+
+    def test_delivered_without_a_question_id(self):
+        out, delivered = self._ask({"mode": "no_id"})
+        d = json.loads(out)
+        self.assertEqual((d["sent"], d["status"], d["questionId"]), (True, "accepted_untracked", ""))
+        self.assertIn("Do not send it again", d["nextSteps"])
+        self.assertNotIn("wait_reply(question_id", d["nextSteps"])
+        self.assertEqual(delivered, 1)
+
+    def test_delivered_but_the_answer_is_unreadable(self):
+        out, delivered = self._ask({"mode": "garbage"})
+        d = json.loads(out)
+        self.assertEqual((d["sent"], d["status"], d["questionId"]), (None, "unknown", ""))
+        self.assertIn("Do not send it again", d["nextSteps"])
+        self.assertEqual(delivered, 1)          # it did arrive: a resend would have doubled it
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_orca_says_the_send_failed(self):
+        out, delivered = self._ask({"mode": "error", "code": "bot_gone", "message": "see " + SECRET_PATH})
+        self.assertTrue(out.startswith("Failed:"))
+        self.assertIn("bot_gone", out)
+        self.assertNotIn("fake-secret-folder", out)
+        self.assertEqual(delivered, 0)
+
+    def test_broken_inbox_is_not_reported_as_no_reply(self):
+        out, _ = self._ask({"reply": "Still running."})
+        qid = json.loads(out)["questionId"]
+        sc = base_scenario()
+        sc["inbox"] = {"mode": "error", "code": "inbox_down", "message": "see " + SECRET_PATH}
+        self.srv.set_scenario(sc)
+
+        started = time.monotonic()
+        waited = json.loads(self.srv.call("wait_reply", question_id=qid))
+        self.assertEqual(waited["status"], "check failed")
+        self.assertLess(time.monotonic() - started, 20)         # it does not sit out the 45 seconds
+        self.assertIn("do not send it again", waited["nextSteps"])
+        self.assertIn("inbox_down", waited["errors"][0])
+
+        read = self.srv.call("read_replies")
+        mine = [q for q in json.loads(read)["questions"] if q["questionId"] == qid][0]
+        self.assertIn("could not check", mine["replies"])
+        self.assertNotIn("fake-secret-folder", read)
+        self.assertNotIn("no reply yet", read)
+
+        self.srv.set_scenario(base_scenario())                  # the inbox works again: the reply is there
+        mine = [q for q in json.loads(self.srv.call("read_replies"))["questions"] if q["questionId"] == qid][0]
+        self.assertEqual([r["body"] for r in mine["replies"]], ["Still running."])
+
+
+class OutsideOrcaTerminalTest(_Live):
+    """Started outside an Orca terminal: the server starts, reading works, the send tool stays listed
+    and refuses with the reason before orca is run."""
+    in_orca_terminal = False
+
+    def test_starts_and_says_so(self):
+        self.assertIn("ask_orchestrator will refuse to send", self.srv.output())
+
+    def test_send_tool_is_listed_with_the_reason(self):
+        async def listing(s):
+            return (await s.list_tools()).tools
+        tools = {t.name: t.description for t in self.srv.mcp(listing)}
+        self.assertEqual(sorted(tools), TOOLS)
+        self.assertIn("CANNOT SEND AT THE MOMENT", tools["ask_orchestrator"])
+
+    def test_send_is_refused_before_orca(self):
+        out = self.srv.call("ask_orchestrator", subject="About item 1", body="Please pick Friday.")
+        self.assertTrue(out.startswith("Refused:"))
+        self.assertIn("outside an Orca terminal", out)
+        self.assertIn("Nothing was sent", out)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.srv.outbox()["sent"], [])
+
+    def test_reading_still_works(self):
+        out = json.loads(self.srv.call("list_needs_you"))
+        self.assertEqual([i["number"] for i in out[LEAD]], [1, 2])
+        self.assertIn('"questions": []', self.srv.call("read_replies"))
+
 
 class SendLimitTest(_Live):
     config = "send_limit_per_hour = 2\n"

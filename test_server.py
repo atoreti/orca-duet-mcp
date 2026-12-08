@@ -19,6 +19,8 @@ _EMPTY_CONFIG.write_text("", encoding="utf-8")
 # drop every ORCA_DUET_* variable they may have set and point everything at a temporary folder.
 for _k in [k for k in os.environ if k.upper().startswith("ORCA_DUET_")]:
     del os.environ[_k]
+# Whether the tests themselves run inside an Orca terminal must not matter: each test sets the handle it needs.
+os.environ.pop("ORCA_TERMINAL_HANDLE", None)
 os.environ["ORCA_DUET_CONFIG"] = str(_EMPTY_CONFIG)
 os.environ["ORCA_DUET_STATE_DIR"] = str(Path(_TMP) / "state")
 import server  # noqa: E402
@@ -302,18 +304,217 @@ class SendLimiterTest(_Base):
     def test_failed_send_does_not_count(self):
         server.configure(test_config(send_limit_per_hour=1))
         try:
-            with mock.patch.object(server, "run_orca", side_effect=RuntimeError("down")):
-                with self.assertRaises(RuntimeError):
+            with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": H1}):
+                with mock.patch.object(server, "run_orca", side_effect=RuntimeError("down")):
+                    with self.assertRaises(RuntimeError):
+                        server.do_ask_orchestrator("s", "b")
+                with mock.patch.object(server, "run_orca", return_value={"messageId": "msg_lim000002"}) as ro:
                     server.do_ask_orchestrator("s", "b")
-            with mock.patch.object(server, "run_orca", return_value={"messageId": "msg_lim000002"}) as ro:
-                server.do_ask_orchestrator("s", "b")
-                self.assertEqual(ro.call_count, 1)
+                    self.assertEqual(ro.call_count, 1)
         finally:
             server.configure(test_config())
 
 
 H1 = "term_11111111-2222-3333-4444-555555555555"
 H2 = "term_99999999-2222-3333-4444-555555555555"
+
+
+def _last_log():
+    return json.loads(server.CFG.log_file.read_text(encoding="utf-8").splitlines()[-1])
+
+
+class SendOutcomeTest(_Base):
+    """After orca has been started with a question there are three outcomes, and none of them invites a resend:
+    accepted and followable, accepted but not followable, unknown. Before orca is started, a call is refused."""
+
+    QID = "msg_out0000001"
+
+    def setUp(self):
+        super().setUp()
+        self._env = mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": H1})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
+    def _ask(self):
+        return server._wrap("ask_orchestrator", server.do_ask_orchestrator, "the subject", "the body")
+
+    def _assert_no_resend_hint(self, out):
+        d = json.loads(out)
+        self.assertIn("Do not send it again", d["nextSteps"])
+        self.assertIn("o not call wait_reply", d["nextSteps"])
+        self.assertNotIn("wait_reply(question_id", d["nextSteps"])
+        return d
+
+    def test_accepted_and_followable(self):
+        with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}):
+            d = json.loads(self._ask())
+        self.assertEqual((d["sent"], d["status"], d["questionId"], d["to"]),
+                         (True, "accepted", self.QID, f"bot:{ORCH}"))
+        self.assertIn(f'wait_reply(question_id="{self.QID}")', d["nextSteps"])
+        self.assertEqual([x["id"] for x in server._load_sent()], [self.QID])
+        self.assertEqual(_last_log()["ok"], True)
+
+    def test_no_question_id_is_accepted_but_not_followable(self):
+        for result in ({}, {"messageId": ""}, {"messageId": "weird id; rm"}, {"messageId": 7}, {"id": None}):
+            with self.subTest(result=result), mock.patch.object(server, "run_orca", return_value=result):
+                out = self._ask()
+                d = self._assert_no_resend_hint(out)
+                self.assertEqual((d["sent"], d["status"], d["questionId"]), (True, "accepted_untracked", ""))
+                self.assertNotIn("weird id", out)
+                self.assertEqual(server._load_sent(), [])
+                self.assertEqual((_last_log()["ok"], _last_log()["note"]), (True, "untracked_no_id"))
+
+    def test_sent_list_write_failure_is_accepted_but_not_followable(self):
+        boom = PermissionError(13, "denied", SECRET_PATH)
+        with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}) as ro, \
+                mock.patch.object(server, "_remember_sent", side_effect=boom):
+            out = self._ask()
+        d = self._assert_no_resend_hint(out)
+        self.assertEqual((d["sent"], d["status"], d["questionId"]), (True, "accepted_untracked", self.QID))
+        self.assertEqual(ro.call_count, 1)
+        self.assertFalse(out.startswith("Failed"))
+        self.assertNotIn("secret-folder", out)
+        self.assertEqual(_last_log()["note"], "untracked_not_saved")
+
+    def test_timeout_is_unknown(self):
+        exc = subprocess.TimeoutExpired([SECRET_PATH, "orchestration", "send"], 30)
+        with mock.patch.object(server, "run_orca", side_effect=exc):
+            out = self._ask()
+        d = self._assert_no_resend_hint(out)
+        self.assertEqual((d["sent"], d["status"], d["questionId"]), (None, "unknown", ""))
+        self.assertIn("not known", d["nextSteps"])
+        self.assertNotIn("secret-folder", out)
+        self.assertEqual(server._load_sent(), [])
+        self.assertEqual((_last_log()["ok"], _last_log()["note"]), (False, "send_unknown"))
+
+    def test_unreadable_answer_is_unknown(self):
+        for stdout in ("Traceback: " + SECRET_PATH, "", "[1, 2]", '"text"'):
+            fake = mock.Mock(stdout=stdout, stderr="", returncode=0)
+            with self.subTest(stdout=stdout), mock.patch("subprocess.run", return_value=fake):
+                out = self._ask()
+                d = self._assert_no_resend_hint(out)
+                self.assertEqual((d["sent"], d["status"]), (None, "unknown"))
+                self.assertNotIn("secret-folder", out)
+
+    def test_unknown_outcome_counts_against_the_send_limit(self):
+        server.configure(test_config(send_limit_per_hour=1))
+        try:
+            exc = subprocess.TimeoutExpired(["orca"], 30)
+            with mock.patch.object(server, "run_orca", side_effect=exc) as ro:
+                self.assertEqual(json.loads(self._ask())["status"], "unknown")
+                self.assertTrue(self._ask().startswith("Refused: send limit"))
+                self.assertEqual(ro.call_count, 1)
+        finally:
+            server.configure(test_config())
+
+    def test_untracked_send_counts_against_the_send_limit(self):
+        server.configure(test_config(send_limit_per_hour=1))
+        try:
+            with mock.patch.object(server, "run_orca", return_value={}) as ro:
+                self.assertEqual(json.loads(self._ask())["status"], "accepted_untracked")
+                self.assertTrue(self._ask().startswith("Refused: send limit"))
+                self.assertEqual(ro.call_count, 1)
+        finally:
+            server.configure(test_config())
+
+    def test_orca_saying_it_failed_is_a_failure_and_does_not_count(self):
+        server.configure(test_config(send_limit_per_hour=1))
+        try:
+            payload = json.dumps({"ok": False, "error": {"code": "E_FAIL", "message": "no " + SECRET_PATH}})
+            fake = mock.Mock(stdout=payload, stderr="", returncode=1)
+            with mock.patch("subprocess.run", return_value=fake):
+                out = self._ask()
+            self.assertTrue(out.startswith("Failed:"))
+            self.assertIn("E_FAIL", out)
+            with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}):
+                self.assertEqual(json.loads(self._ask())["status"], "accepted")
+        finally:
+            server.configure(test_config())
+
+    def test_orca_not_starting_is_a_failure(self):
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError(2, "not found", SECRET_PATH)):
+            out = self._ask()
+        self.assertTrue(out.startswith("Failed:"))
+        self.assertIn("could not be started", out)
+        self.assertNotIn("secret-folder", out)
+
+    def test_outside_an_orca_terminal_refused_before_orca(self):
+        for handle in ("", "term_x", "run:run_x", "structworker_11111111-2222-3333-4444-555555555555"):
+            with self.subTest(handle=handle), mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": handle}), \
+                    mock.patch("subprocess.run") as run, mock.patch.object(server, "run_orca") as ro:
+                out = self._ask()
+                self.assertTrue(out.startswith("Refused:"))
+                self.assertIn("Nothing was sent", out)
+                self.assertIn("inside Orca", out)
+                run.assert_not_called()
+                ro.assert_not_called()
+                self.assertEqual(server._load_sent(), [])
+        with mock.patch.dict(os.environ), mock.patch.object(server, "run_orca") as ro:
+            del os.environ["ORCA_TERMINAL_HANDLE"]
+            self.assertTrue(self._ask().startswith("Refused: this server was started outside an Orca terminal"))
+            ro.assert_not_called()
+
+    def test_refused_outside_a_terminal_does_not_use_up_the_send_limit(self):
+        server.configure(test_config(send_limit_per_hour=1))
+        try:
+            with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": ""}):
+                self._ask()
+            with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}):
+                self.assertEqual(json.loads(self._ask())["status"], "accepted")
+        finally:
+            server.configure(test_config())
+
+
+class SendToolListingTest(_Base):
+    """ask_orchestrator stays in the tool list even when it cannot send, and its description says why."""
+
+    def _tools(self):
+        return {t.name: t.description for t in asyncio.run(server.build_mcp().list_tools())}
+
+    def test_listed_and_plain_when_sending_works(self):
+        with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": H1}):
+            tools = self._tools()
+        self.assertEqual(len(tools), 5)
+        self.assertNotIn("CANNOT SEND", tools["ask_orchestrator"])
+        self.assertIn("sends per hour", tools["ask_orchestrator"])
+        for word in ("accepted_untracked", "unknown", "never send the same question again"):
+            self.assertIn(word, tools["ask_orchestrator"])
+
+    def test_listed_with_the_reason_outside_an_orca_terminal(self):
+        with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": ""}):
+            tools = self._tools()
+        self.assertEqual(len(tools), 5)
+        self.assertIn("CANNOT SEND AT THE MOMENT", tools["ask_orchestrator"])
+        self.assertIn("inside Orca", tools["ask_orchestrator"])
+
+    def test_listed_with_the_reason_when_sending_is_off(self):
+        server.configure(test_config(send_limit_per_hour=0))
+        try:
+            with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": H1}):
+                tools = self._tools()
+        finally:
+            server.configure(test_config())
+        self.assertEqual(len(tools), 5)
+        self.assertIn("CANNOT SEND AT THE MOMENT", tools["ask_orchestrator"])
+        self.assertIn("send_limit_per_hour = 0", tools["ask_orchestrator"])
+        self.assertNotIn("At most 0 sends", tools["ask_orchestrator"])
+
+    def test_start_is_allowed_outside_an_orca_terminal(self):
+        """main() goes on to listen (uvicorn is stubbed out here) and only prints a note."""
+        env = {"ORCA_DUET_ORCA_EXE": sys.executable, "ORCA_DUET_STATE_DIR": str(Path(_TMP) / "state"),
+               "ORCA_DUET_CONFIG": str(_EMPTY_CONFIG), "ORCA_DUET_PORT": "8799"}
+        import io
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch("uvicorn.run") as run, \
+                mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", io.StringIO()):
+            os.environ.pop("ORCA_TERMINAL_HANDLE", None)
+            os.environ.pop("ORCA_AGENT_SESSION_ID", None)
+            try:
+                self.assertEqual(server.main([]), 0)
+            finally:
+                server.configure(test_config())
+        run.assert_called_once()
+        self.assertIn("ask_orchestrator will refuse to send", err.getvalue())
 
 
 class RepliesTest(_Base):
@@ -382,6 +583,27 @@ class RepliesTest(_Base):
         ro.assert_not_called()
         self.assertIn("no questions", out)
 
+    def test_inbox_failure_is_not_reported_as_no_reply_yet(self):
+        server._remember_sent("msg_aaaaaa111", H1)      # H1's inbox cannot be read
+        server._remember_sent("msg_bbbbbb222", H2)      # H2's inbox is fine and empty
+        server._remember_sent("msg_cccccc333", H2)      # H2's inbox has a reply for this one
+
+        def orca(args):
+            if args[3] == H1:
+                raise server.OrcaError("orca returned an error (code E_INBOX)", "detail " + SECRET_PATH)
+            return {"messages": [_reply(H2, "msg_cccccc333", "the reply")]}
+        with mock.patch.object(server, "run_orca", side_effect=orca):
+            out = server._wrap("read_replies", server.do_read_replies)
+        q = {d["questionId"]: d["replies"] for d in json.loads(out)["questions"]}
+        self.assertIsInstance(q["msg_aaaaaa111"], str)
+        self.assertIn("could not check", q["msg_aaaaaa111"])
+        self.assertNotIn("no reply yet", q["msg_aaaaaa111"])
+        self.assertEqual(q["msg_bbbbbb222"], "no reply yet")
+        self.assertEqual(q["msg_cccccc333"][0]["body"], "the reply")
+        self.assertEqual(len(json.loads(out)["errors"]), 1)
+        self.assertNotIn("secret-folder", out)
+        self.assertEqual((_last_log()["ok"], _last_log()["note"]), (False, "inbox_failed"))
+
 
 def _reply(to, thread, body, mid="msg_r1"):
     return {"id": mid, "to_handle": to, "thread_id": thread, "subject": "Re", "body": body,
@@ -435,6 +657,22 @@ class WaitTest(_Base):
         self.assertIn('"not yet"', out)
         self.assertIn("wait_reply", out)
         self.assertGreaterEqual(ro.call_count, 2)
+
+    def test_inbox_failure_is_not_reported_as_not_yet(self):
+        for exc in (server.OrcaError("orca returned an error (code E_INBOX)", "detail " + SECRET_PATH),
+                    subprocess.TimeoutExpired([SECRET_PATH], 30), OSError("denied " + SECRET_PATH)):
+            with self.subTest(exc=type(exc).__name__), mock.patch.object(server, "run_orca", side_effect=exc) as ro:
+                out = asyncio.run(server._await_wrap("wait_reply", server.do_wait_reply, self.QID))
+                d = json.loads(out)
+                self.assertEqual(d["status"], "check failed")
+                self.assertNotEqual(d["status"], "not yet")
+                self.assertEqual(ro.call_count, 1)                  # no polling against a broken inbox
+                self.assertIn("do not send it again", d["nextSteps"])
+                self.assertIn("Do not call wait_reply again now", d["nextSteps"])
+                self.assertNotIn("wait_reply(question_id", d["nextSteps"])
+                self.assertEqual(len(d["errors"]), 1)
+                self.assertNotIn("secret-folder", out)
+                self.assertEqual((_last_log()["ok"], _last_log()["note"]), (False, "inbox_failed"))
 
     def test_unlinked_letters_not_returned(self):
         msgs = {"messages": [_reply(H1, "msg_other00001", "unrelated letter"),

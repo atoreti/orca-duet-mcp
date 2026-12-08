@@ -56,12 +56,16 @@ class ConfigError(Exception):
 
 
 class OrcaError(RuntimeError):
-    """orca failed. `public` is safe to show to Claude; `detail` stays in the local errors.log."""
+    """orca failed. `public` is safe to show to Claude; `detail` stays in the local errors.log.
 
-    def __init__(self, public: str, detail: str = ""):
+    kind "error": orca answered and said that it failed.
+    kind "unreadable": orca ran, but its answer could not be read, so what it did is not known."""
+
+    def __init__(self, public: str, detail: str = "", kind: str = "error"):
         super().__init__(public)
         self.public = public
         self.detail = detail or public
+        self.kind = kind
 
 
 # ---------------------------------------------------------------- configuration
@@ -454,8 +458,11 @@ def run_orca(args: list[str]) -> dict:
     try:
         data = json.loads(p.stdout)
     except json.JSONDecodeError:
+        data = None
+    if not isinstance(data, dict):
         raise OrcaError(f"could not read orca's output (exit code {p.returncode})",
-                        f"exit {p.returncode}; stdout: {p.stdout[:500]!r}; stderr: {p.stderr[:500]!r}")
+                        f"exit {p.returncode}; stdout: {p.stdout[:500]!r}; stderr: {p.stderr[:500]!r}",
+                        kind="unreadable")
     if not data.get("ok"):
         err = data.get("error") or {}
         code = str(err.get("code") or "")
@@ -492,6 +499,20 @@ def _summ_item(i: dict) -> dict:
 def _fit(obj) -> str:
     s = json.dumps(obj, ensure_ascii=False, indent=1)
     return s if len(s) <= OUTPUT_MAX else s[:OUTPUT_MAX] + "\n...(too long, cut here)"
+
+
+class _Out(str):
+    """A tool result (the text Claude gets) that also says what to write in calls.log.
+    Used when a call did not simply succeed but must not look like a failure either
+    (for example a question that was delivered but cannot be followed)."""
+    ok = True
+    note = ""
+
+
+def _out(obj, ok: bool = True, note: str = "") -> "_Out":
+    o = _Out(_fit(obj))
+    o.ok, o.note = ok, note
+    return o
 
 
 # ---------------------------------------------------------------- tool bodies (independent of MCP; tests call them directly)
@@ -545,8 +566,10 @@ def _load_sent() -> list[dict]:
 
 
 def _remember_sent(msg_id: str, handle: str) -> None:
+    """Write the question id and the sending terminal to the sent list. Raises when that is not possible:
+    the caller must then tell Claude that the reply cannot be followed."""
     if not (_MSG_ID_RE.fullmatch(msg_id or "") and _HANDLE_RE.fullmatch(handle or "")):
-        return
+        raise ValueError("question id or terminal handle has the wrong shape")
     CFG.state_path.mkdir(parents=True, exist_ok=True)
     rec = {"id": msg_id, "handle": handle,
            "at": _dt.datetime.now().astimezone().isoformat(timespec="seconds")}
@@ -577,16 +600,20 @@ def _reply_from(m: dict) -> str | None:
         return None
 
 
-def _collect_replies(sent: list[dict]) -> tuple[dict, list]:
-    """Collect only the messages linked to our sent questions, from the sending terminals' inboxes. Never marks read."""
+def _collect_replies(sent: list[dict]) -> tuple[dict, list, set]:
+    """Collect only the messages linked to our sent questions, from the sending terminals' inboxes. Never marks read.
+    Returns the replies per question id, the error texts, and the terminals whose inbox could not be read
+    (for those, "no reply found" does not mean "no reply yet")."""
     wanted = {d["id"]: d for d in sent}
     replies: dict[str, list] = {k: [] for k in wanted}
     errors = []
+    unread: set = set()
     for handle in dict.fromkeys(d["handle"] for d in sent):
         try:
             r = run_orca(build_inbox(handle))
         except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
             errors.append(public_error("read_inbox", e))
+            unread.add(handle)
             continue
         for m in r.get("messages") or []:
             if not isinstance(m, dict) or m.get("to_handle") != handle:
@@ -603,32 +630,110 @@ def _collect_replies(sent: list[dict]) -> tuple[dict, list]:
             })
     for k in replies:
         replies[k].sort(key=lambda x: x.get("at") or "")
-    return replies, errors
+    return replies, errors, unread
+
+
+INBOX_UNREAD = "could not check: reading the Orca inbox failed (this does not mean there is no reply)"
 
 
 def do_read_replies() -> str:
     sent = _load_sent()
     if not sent:
         return _fit({"questions": [], "note": "no questions have been sent from this server yet"})
-    replies, errors = _collect_replies(sent)
+    replies, errors, unread = _collect_replies(sent)
     out = [{"questionId": d["id"], "sentAt": d.get("at"),
-            "replies": replies[d["id"]] or "no reply yet"} for d in reversed(sent)]
+            "replies": replies[d["id"]] or (INBOX_UNREAD if d["handle"] in unread else "no reply yet")}
+           for d in reversed(sent)]
     res = {"questions": out}
     if errors:
         res["errors"] = errors
-    return _fit(res)
+    return _out(res, ok=not unread, note="inbox_failed" if unread else "")
+
+
+# ---------------------------------------------------------------- sending one question
+
+def sending_handle() -> str:
+    """The Orca terminal this server runs in. orca sends in that terminal's name and the reply arrives in its
+    inbox, so without it nothing is sent. Raises Refused with the reason; never runs orca."""
+    handle = os.environ.get("ORCA_TERMINAL_HANDLE", "")
+    if not handle:
+        raise Refused("this server was started outside an Orca terminal, so it cannot send (reading still "
+                      "works). Nothing was sent. Tell the user: to send questions, the server on their computer "
+                      "has to be started again in a terminal tab inside Orca")
+    if not _HANDLE_RE.fullmatch(handle):
+        raise Refused("the terminal handle Orca gave this server has a form this version does not know, so a "
+                      "reply could not be followed. Nothing was sent. Tell the user: sending needs the server to "
+                      "run in a plain terminal tab inside Orca, or a newer version of this server")
+    return handle
+
+
+def cannot_send_reason() -> str:
+    """Why ask_orchestrator will refuse every call for now ("" when sending is possible)."""
+    if CFG.send_limit_per_hour <= 0:
+        return "sending is turned off on this server (send_limit_per_hour = 0)"
+    try:
+        sending_handle()
+    except Refused:
+        return "this server was not started in a terminal tab inside Orca"
+    return ""
+
+
+def _send_untracked(qid: str, why: str, note: str) -> "_Out":
+    """orca accepted the question, but the reply cannot be followed from here. Not a failure: never ask to resend."""
+    orch = CFG.orchestrator
+    return _out({
+        "sent": True, "status": "accepted_untracked", "to": f"bot:{orch}", "questionId": qid, "reason": why,
+        "nextSteps": (f"The question was delivered to {orch}, but this server cannot follow the reply ({why}). "
+                      f"Do not send it again. Do not call wait_reply. Tell the user: \"Sent to {orch}, but I "
+                      f"cannot follow the reply from here. The reply will arrive in Orca on your computer.\""),
+    }, ok=True, note=note)
+
+
+def _send_unknown(e: BaseException) -> "_Out":
+    """orca was started with the question, but did not give a readable answer: it may or may not have arrived."""
+    orch = CFG.orchestrator
+    return _out({
+        "sent": None, "status": "unknown", "to": f"bot:{orch}", "questionId": "",
+        "reason": public_error("ask_orchestrator", e),
+        "nextSteps": (f"It is not known whether the question reached {orch}: it may have arrived. Do not send it "
+                      f"again and do not call wait_reply. Tell the user: \"I could not confirm whether the "
+                      f"question reached {orch}. Please look in Orca before I send it again.\" Send it again "
+                      f"only if the user, after looking, asks you to."),
+    }, ok=False, note="send_unknown")
 
 
 def do_ask_orchestrator(subject: str, body: str) -> str:
+    """Three outcomes once orca has been started: accepted and the reply can be followed ("accepted"),
+    accepted but the reply cannot be followed ("accepted_untracked"), or not known ("unknown").
+    Everything that stops before orca is started is a Refused or a failure, and nothing was sent."""
+    handle = sending_handle()
     args = build_send(subject, body)
     SEND_LIMITER.check()
-    r = run_orca(args)
+    try:
+        r = run_orca(args)
+    except subprocess.TimeoutExpired as e:
+        SEND_LIMITER.record()   # it may have been delivered, so it counts
+        return _send_unknown(e)
+    except OrcaError as e:
+        if e.kind != "unreadable":
+            raise               # orca itself said that it failed: nothing to follow, nothing counted
+        SEND_LIMITER.record()
+        return _send_unknown(e)
     SEND_LIMITER.record()
-    qid = str(r.get("messageId") or r.get("id") or "")
-    _remember_sent(qid, os.environ.get("ORCA_TERMINAL_HANDLE", ""))
+    qid = (r.get("messageId") or r.get("id")) if isinstance(r, dict) else None
+    if not isinstance(qid, str) or not _MSG_ID_RE.fullmatch(qid):
+        _log_error("ask_orchestrator", "no-id", "orca accepted the question but returned no usable question id; "
+                   f"result keys: {sorted(r) if isinstance(r, dict) else type(r).__name__}")
+        return _send_untracked("", "orca returned no question id", "untracked_no_id")
+    try:
+        _remember_sent(qid, handle)
+    except (OSError, ValueError) as e:
+        why = "the sent list could not be written; " + public_error("ask_orchestrator", e)
+        return _send_untracked(qid, why, "untracked_not_saved")
+    orch = CFG.orchestrator
     return _fit({
-        "sent": True, "to": f"bot:{CFG.orchestrator}", "questionId": qid,
-        "nextSteps": (f"1) Tell the user in one sentence: \"Sent to {CFG.orchestrator} (question id {qid}). "
+        "sent": True, "status": "accepted", "to": f"bot:{orch}", "questionId": qid,
+        "nextSteps": (f"1) Tell the user in one sentence: \"Sent to {orch} (question id {qid}). "
                       f"Waiting for the reply.\" "
                       f"2) Right after that, call wait_reply(question_id=\"{qid}\"). Do not wait for the user."),
     })
@@ -663,24 +768,32 @@ async def do_wait_reply(question_id: str) -> str:
                                    "You can check later with read_replies.\" Do not call wait_reply again.")})
     loop = asyncio.get_running_loop()
     deadline = loop.time() + WAIT_SEC
-    errors: list = []
     while True:
-        replies, errors = await asyncio.to_thread(_collect_replies, [d])
+        replies, errors, unread = await asyncio.to_thread(_collect_replies, [d])
         if replies.get(qid):
             return _fit({"questionId": qid, "status": "replied", "replies": replies[qid],
                          "nextSteps": "Tell the user what the reply says."})
+        if unread:
+            # The inbox could not be read. That is not "no reply yet": stop and say so, instead of
+            # letting Claude wait and call again against something that is broken.
+            return _out({"questionId": qid, "status": "check failed", "errors": errors,
+                         "nextSteps": ("The reply could not be checked: this server failed to read the Orca "
+                                       "inbox. This does not mean there is no reply. The question was already "
+                                       "sent: do not send it again. Do not call wait_reply again now. Tell the "
+                                       "user: \"Your question was sent, but I cannot check for the reply right "
+                                       "now (reading the Orca inbox failed). Ask me to check again later.\" "
+                                       "When they ask, call read_replies.")},
+                        ok=False, note="inbox_failed")
         if loop.time() + POLL_SEC > deadline:
             break
         await asyncio.sleep(POLL_SEC)
-    res = {"questionId": qid, "status": "not yet",
-           "nextSteps": (f"No reply yet (call {n}/{WAIT_CALLS_MAX}). "
-                         + (f"Without waiting for the user, call wait_reply(question_id=\"{qid}\") again right away."
-                            if n < WAIT_CALLS_MAX else
-                            "This was the last call. Tell the user: \"No reply yet. You can check later with "
-                            "read_replies.\" and stop."))}
-    if errors:
-        res["errors"] = errors
-    return _fit(res)
+    return _fit({"questionId": qid, "status": "not yet",
+                 "nextSteps": (f"No reply yet (call {n}/{WAIT_CALLS_MAX}). "
+                               + (f"Without waiting for the user, call wait_reply(question_id=\"{qid}\") again "
+                                  f"right away."
+                                  if n < WAIT_CALLS_MAX else
+                                  "This was the last call. Tell the user: \"No reply yet. You can check later "
+                                  "with read_replies.\" and stop."))})
 
 
 # ---------------------------------------------------------------- MCP and the door
@@ -688,8 +801,8 @@ async def do_wait_reply(question_id: str) -> str:
 def _wrap(tool: str, fn, *a):
     try:
         res = fn(*a)
-        log_call(tool, True)
-        return res
+        log_call(tool, getattr(res, "ok", True), getattr(res, "note", ""))
+        return str(res)
     except Refused as e:
         log_call(tool, False, "refused")
         return f"Refused: {e}"
@@ -704,8 +817,8 @@ def _wrap(tool: str, fn, *a):
 async def _await_wrap(tool: str, coro_fn, *a):
     try:
         res = await coro_fn(*a)
-        log_call(tool, True)
-        return res
+        log_call(tool, getattr(res, "ok", True), getattr(res, "note", ""))
+        return str(res)
     except Refused as e:
         log_call(tool, False, "refused")
         return f"Refused: {e}"
@@ -726,7 +839,10 @@ def build_mcp():
                       f"\"{orch}\". After ask_orchestrator, tell the user in one sentence that it was sent, then "
                       f"call wait_reply right away without waiting for the user, and pass on the reply when it "
                       f"arrives. If the result says \"not yet\", call it again as the result says. Use read_replies "
-                      f"to see replies to earlier questions. This server cannot change items or run anything."),
+                      f"to see replies to earlier questions. Every result of ask_orchestrator and wait_reply has "
+                      f"nextSteps: follow it. Never send the same question again because a result was unclear or "
+                      f"a reply could not be checked; ask the user first. "
+                      f"This server cannot change items or run anything."),
         host=CFG.host, port=CFG.port, stateless_http=True, json_response=True,
         # Behind Tailscale Funnel the Host header is <name>.ts.net. The door is the Bearer key,
         # so the Host check is turned off.
@@ -756,10 +872,18 @@ def build_mcp():
     async def wait_reply(question_id: str) -> str:
         return await _await_wrap("wait_reply", do_wait_reply, question_id)
 
-    @mcp.tool(description=f"Send one question to the Orca bot \"{orch}\". The line \"{CFG.body_prefix}\" is "
+    blocked = cannot_send_reason()
+    limit = "" if CFG.send_limit_per_hour <= 0 else f"At most {CFG.send_limit_per_hour} sends per hour. "
+
+    @mcp.tool(description=(f"CANNOT SEND AT THE MOMENT: {blocked}; a call is refused and nothing is sent. "
+                           if blocked else "")
+                          + f"Send one question to the Orca bot \"{orch}\". The line \"{CFG.body_prefix}\" is "
                           f"added at the top of the body. Subject up to {SUBJECT_MAX} characters, body up to "
-                          f"{BODY_MAX}. At most {CFG.send_limit_per_hour} sends per hour. After sending, tell the "
-                          f"user in one sentence, then call wait_reply(question_id=<the returned questionId>).")
+                          f"{BODY_MAX}. {limit}The result says what happened in \"status\": \"accepted\" (tell "
+                          f"the user in one sentence, then call wait_reply(question_id=<the returned "
+                          f"questionId>)), \"accepted_untracked\" (delivered, but the reply cannot be followed "
+                          f"from here) or \"unknown\" (it may or may not have arrived). Follow nextSteps, and "
+                          f"never send the same question again unless the user asks for it.")
     def ask_orchestrator(subject: str, body: str) -> str:
         return _wrap("ask_orchestrator", do_ask_orchestrator, subject, body)
 
@@ -865,9 +989,14 @@ def main(argv=None) -> int:
         print("Refusing to start inside an agent session (messages would be sent in that agent's name). "
               "Open a plain terminal tab in Orca and start the server there.", file=sys.stderr)
         return 1
-    if not os.environ.get("ORCA_TERMINAL_HANDLE"):
-        print("Note: started outside an Orca terminal. The read tools work, but ask_orchestrator cannot send "
-              "(orca needs to know the sending terminal).", file=sys.stderr)
+    try:
+        sending_handle()
+    except Refused:
+        # Starting is allowed (reading works). ask_orchestrator stays listed and refuses each call with the reason.
+        print("Note: not started in a terminal tab inside Orca"
+              + ("" if not os.environ.get("ORCA_TERMINAL_HANDLE") else " (the terminal handle has an unknown form)")
+              + ". The read tools work, but ask_orchestrator will refuse to send: orca needs to know the sending "
+              "terminal. To send, start the server in a terminal tab inside Orca.", file=sys.stderr)
     if not _is_loopback(CFG.host):
         print(f"Warning: listening on {CFG.host}, not only on this computer. The key is the only protection.",
               file=sys.stderr)
