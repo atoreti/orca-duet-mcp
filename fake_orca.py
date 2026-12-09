@@ -48,6 +48,34 @@ def install(folder, source: Path | None = None) -> None:
             encoding="utf-8", newline="\n")
 
 
+class _OneAtATime:
+    """The server can run several tool calls at the same moment, so several of these fake orca processes can
+    run side by side. This lets one of them at a time add to the journal or change the outbox: a lock file
+    that only one process can create. (About the files of the fake only; nothing a real Orca needs.)"""
+
+    def __init__(self, home: Path):
+        self.path = home / "one-at-a-time.lock"
+        self.mine = False
+
+    def __enter__(self):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                self.mine = True
+                break
+            except (FileExistsError, PermissionError):
+                time.sleep(0.005)
+        return self                 # after 20 s it goes on without the lock: better than a test that hangs
+
+    def __exit__(self, *exc):
+        if self.mine:
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+
+
 def _read(path: Path, default):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -87,7 +115,7 @@ def main(argv: list) -> int:
     home = Path(home)
     sc = _read(home / "scenario.json", {})
     handle = os.environ.get("ORCA_TERMINAL_HANDLE", "")
-    with (home / "journal.jsonl").open("a", encoding="utf-8", newline="\n") as f:
+    with _OneAtATime(home), (home / "journal.jsonl").open("a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps({
             "argv": argv,
             "handle": handle,
@@ -130,18 +158,19 @@ def main(argv: list) -> int:
         send = sc.get("send", {})
         if send.get("mode") == "error":
             return _fail(send.get("code", "send_failed"), send.get("message", "could not send"))
-        box = _read(home / "outbox.json", {"sent": [], "replies": []})
-        qid = f"msg_fake{len(box['sent']) + 1:06d}"
-        box["sent"].append({"id": qid, "to": _opt(argv, "--to"), "type": _opt(argv, "--type"),
-                            "subject": _opt(argv, "--subject"), "body": _opt(argv, "--body"), "handle": handle})
-        if send.get("reply") is not None:       # the bot answers at once
-            box["replies"].append({
-                "id": f"msg_rep{len(box['replies']) + 1:07d}", "to_handle": handle, "thread_id": qid,
-                "subject": "Re: " + str(_opt(argv, "--subject")), "body": send["reply"],
-                "payload": json.dumps({"requestId": qid, "botAnswer": {"from": str(_opt(argv, "--to"))[4:]}}),
-                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            })
-        _write(home / "outbox.json", box)
+        with _OneAtATime(home):
+            box = _read(home / "outbox.json", {"sent": [], "replies": []})
+            qid = f"msg_fake{len(box['sent']) + 1:06d}"
+            box["sent"].append({"id": qid, "to": _opt(argv, "--to"), "type": _opt(argv, "--type"),
+                                "subject": _opt(argv, "--subject"), "body": _opt(argv, "--body"), "handle": handle})
+            if send.get("reply") is not None:       # the bot answers at once
+                box["replies"].append({
+                    "id": f"msg_rep{len(box['replies']) + 1:07d}", "to_handle": handle, "thread_id": qid,
+                    "subject": "Re: " + str(_opt(argv, "--subject")), "body": send["reply"],
+                    "payload": json.dumps({"requestId": qid, "botAnswer": {"from": str(_opt(argv, "--to"))[4:]}}),
+                    "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                })
+            _write(home / "outbox.json", box)
         if send.get("mode") == "garbage":       # delivered, but the answer is unreadable
             sys.stdout.write("not json at all")
             return 0

@@ -93,13 +93,13 @@ def _kind(text: str) -> str:
 
 
 async def mcp_checks(url, key, cfg, send, seed_ids, rep: Report) -> None:
-    import httpx
+    import httpx2
     from mcp import ClientSession
-    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+    from mcp.client.streamable_http import streamable_http_client
 
-    async with create_mcp_http_client(headers={"Authorization": f"Bearer {key}"},
-                                      timeout=httpx.Timeout(30, read=120)) as http:
-        async with streamable_http_client(url, http_client=http) as (r, w, _):
+    async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {key}"},
+                                  timeout=httpx2.Timeout(30, read=120)) as http:
+        async with streamable_http_client(url, http_client=http) as (r, w):
             async with ClientSession(r, w) as s:
                 await s.initialize()
                 await _tool_checks(s, cfg, send, seed_ids, rep)
