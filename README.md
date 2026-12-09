@@ -685,6 +685,12 @@ To report a weak point, see [SECURITY.md](SECURITY.md).
 Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
 
 - Unit tests (`test_server.py`) and end-to-end tests with a fake orca (`test_e2e.py`).
+- The workflow on GitHub (`.github/workflows/tests.yml`), run once on 2026-12-09, on the commit before the one
+  that added this line: all 13 jobs passed. Twelve of them ran the tests on `ubuntu-latest`, `windows-latest`
+  and `macos-latest`, each with Python 3.11, 3.12, 3.13 and 3.14: in every one the 228 unit tests and the 61
+  end-to-end tests passed and none was skipped. The other one is `pip-audit` over the pinned packages of
+  `constraints.txt`. The tests use the fake orca: this does not check a real Orca, Tailscale or claude.ai on
+  macOS or Linux.
 - Read-only checks against a real Orca 1.4.299 (nothing was sent): `check_live.py` passed every check; items
   that were waiting could be opened with `show_item`; items that were done or in progress were refused;
   bots with nothing waiting gave an empty list. The states come back spelled `waiting`, `in_progress`, `done`
@@ -764,11 +770,10 @@ Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, 
 
 Not checked yet:
 
-- macOS and Linux (including the `pbcopy`, `xclip`, `wl-copy`, `mkdir -p`, `python3` and `./.venv/bin/python`
-  lines above). The workflow in
-  `.github/workflows/tests.yml` is written to run the tests there, but it has not run yet; even when it passes,
-  it shows only that the Python side works, not the connection to a real Orca.
-- Python 3.11, 3.13 and 3.14 (the same workflow covers them).
+- macOS and Linux with a real Orca, Tailscale and claude.ai, and running the server there in daily use. So
+  are the `pbcopy`, `xclip`, `wl-copy`, `mkdir -p`, `python3` and `./.venv/bin/python` lines above. The tests
+  passing there (see above) shows the Python side only, not the connection to a real Orca.
+- Python 3.11, 3.13 and 3.14 with a real Orca (the workflow ran the tests with them, with the fake orca).
 - Over the real path with version 0.1.1: the door lock after wrong keys, claude.ai in a browser or in the
   desktop app (the phone app is the only one known to have been used: for the second run it was not noted), and
   setting the server up from this README from the start (the first run put it at a second path, the second took
@@ -798,13 +803,12 @@ Not checked yet:
   with 0.1.0; that such a connector no longer locks the door is tested with our own requests only.
 - Whether requests from claude.ai ever carry an `Origin` header, and which. The records from the real route
   are the five tool calls above (one in the first run, four in the second), all without it.
-- `--check` on macOS and Linux. With a `host` other than `127.0.0.1` it was run with an address no computer
-  has (`192.0.2.1`), where it must fail without connecting; a second address of the same computer and a real
-  other computer were not tried.
+- `--check` on macOS and Linux against a real Orca (the tests run it with the fake orca only). With a `host`
+  other than `127.0.0.1` it was run with an address no computer has (`192.0.2.1`), where it must fail without
+  connecting; a second address of the same computer and a real other computer were not tried.
 - `read_replies` through claude.ai (it was not called in any of the runs above). The example
   wordings in "Try it" were not tried in exactly those words.
-- Cloning this version from GitHub, and the run of the workflow there (this was written before version
-  0.1.1 was pushed).
+- Cloning this version from GitHub and installing it as this README says.
 
 ## Why the numbers
 

@@ -3206,17 +3206,29 @@ class ReleaseDocsTest(unittest.TestCase):
                               "`accepted_untracked` or `unknown`", "`read_replies` through claude.ai",
                               "with the command as it is written in \"Stop exposing it\", for the path `/`",
                               "in a Windows shell other than PowerShell", "what Tailscale does with the rewritten value was not looked at",
-                              "are the five tool calls above", "before version\n  0.1.1 was pushed",
-                              "but it has not run yet"),
+                              "are the five tool calls above",
+                              "installing it as this README says", "macOS and Linux with a real Orca, Tailscale and claude.ai",
+                              "`--check` on macOS and Linux against a real Orca"),
                 "README.ja.md": ("違う鍵の後の締め出し", "ブラウザと PC 用のアプリの claude.ai",
                                  "この README のとおりに最初からサーバーを設定する事", "どの状態(`replied` や `not yet` など)が返ったかは分かりません",
                                  "4つの道具は1回ずつ呼んだだけです", "`accepted_untracked` や `unknown`", "claude.ai からの `read_replies`",
                                  "節に書いたとおりの命令で、道 `/` を閉じる操作",
                                  "PowerShell 以外の端末での Tailscale の命令", "書き換わった値を Tailscale がどう扱うかは見ていません",
-                                 "上の道具の呼び出し5回の分", "版 0.1.1 を GitHub へ送る前", "まだ1回も動かしていません")}
+                                 "上の道具の呼び出し5回の分", "この README のとおりに入れる事", "macOS と Linux での、本物の Orca・Tailscale・claude.ai",
+                                 "本物の Orca に対する `--check`")}
         tools = ("show_item", "ask_orchestrator", "wait_reply", "read_replies")
+        workflow = {"README.md": ("- The workflow on GitHub", "run once on 2026-12-09", "all 13 jobs passed",
+                                  "Python 3.11, 3.12, 3.13 and 3.14", "the 228 unit tests and the 61", "none was skipped",
+                                  "`pip-audit`", "this does not check a real Orca, Tailscale or claude.ai"),
+                    "README.ja.md": ("- GitHub の自動の試験", "2026-12-09 に1回", "13件の仕事が全部成功した",
+                                     "Python 3.11・3.12・3.13・3.14", "単体の試験228件と通しの試験61件", "飛ばされた試験は無い",
+                                     "`pip-audit`", "本物の Orca・Tailscale・claude.ai を確かめた事にはならない")}
         for name in self.TESTED:
             now, before, never = self._tested(name)
+            with self.subTest(workflow=name):
+                run = now[now.index(workflow[name][0]):].split("\n- ")[0]
+                order = [run.index(ph) for ph in workflow[name]]
+                self.assertEqual(order, sorted(order))
             start, mid = now.index(says[name][0]), now.index(second[name][0])
             trial, later = now[start:mid], now[mid:]
             with self.subTest(doc=name):
@@ -3244,11 +3256,13 @@ class ReleaseDocsTest(unittest.TestCase):
         for name, gone in (("README.md", ("no\n  record from the real route has been looked at yet",
                                           "the repository was not public", "- The real path (claude.ai → Funnel → Orca) with version 0.1.1.",
                                           "sending a question and receiving a reply", "only the fake orca was used for sending",
-                                          "is a single call from the phone app")),
+                                          "is a single call from the phone app", "has not run yet",
+                                          "0.1.1 was pushed")),
                            ("README.ja.md", ("本番の道の記録はまだ誰も見ていません", "リポジトリはまだ公開していない",
                                              "- 版 0.1.1 での本番の道(claude.ai → Funnel → Orca)。",
                                              "問いを送る事と返事の受け取り", "送信の試験は偽の orca だけ",
-                                             "呼び出し1回の分"))):
+                                             "呼び出し1回の分", "まだ1回も動かしていません",
+                                             "GitHub へ送る前"))):
             for ph in gone:
                 self.assertNotIn(ph, self._read(name))
         log = self._read("CHANGELOG.md")

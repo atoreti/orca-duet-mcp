@@ -69,9 +69,9 @@ Steps nobody has run are listed under "Not checked yet".
 
 ## Last run (2026-12-09, version 0.1.1)
 
-The rows were run on the commit that first wrote this table for 0.1.1; "this commit" in them means that one. A
-later commit added the second run on the real path to the documents and to their tests (`server.py` is the
-same). What was run again for it is in the last row.
+The rows were run on the commit that first wrote this table for 0.1.1; "this commit" in them means that one.
+Later commits added to the documents and to their tests the second run on the real path, then the result of the
+workflow (`server.py` is the same). What was run again for them is in the last rows.
 
 | Check | Result |
 |---|---|
@@ -87,9 +87,11 @@ same). What was run again for it is in the last row.
 | Live read-only check against a real Orca (`check_live.py`) | 16 checks passed with Orca 1.4.299 (temporary key and config, port 8795, six bots, nothing sent): 401 for no key / wrong key / key in URL, 200 for the right key, the lists were read (five open items, at least one of them needing an answer), one waiting item was opened |
 | Live trials over the real path with this version (claude.ai → Tailscale Funnel → Windows → Orca) | first run: the phone app, one `list_needs_you` call, reading only. Second run: this version in place of an earlier trial build, `list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply` once each; see "What has been tested" in the README, also for what was not tried or not noted |
 | Clean clone with no Git/GitHub login, fresh virtual environment from `requirements.txt` + `constraints.txt` (Python 3.12), in Git Bash and in PowerShell | installs and tests pass (289 in each; cloned from the local repository, before publishing) |
-| Clone from GitHub without login, install as in the README, run the tests; the result of the workflow | after publishing; not part of this commit |
+| Clone from GitHub without login, install as in the README, run the tests | not done yet |
+| The workflow on GitHub (`.github/workflows/tests.yml`), one run on a draft pull request, 2026-12-09, on the commit before the one that added this row | 13 jobs, all passed: Ubuntu, Windows and macOS with Python 3.11 to 3.14 (228 unit and 61 end-to-end tests each, none skipped), and `pip-audit` over `constraints.txt` |
 | README claims | the statements changed in this commit were held against the record of the trial (one line of `calls.log`) and against what was run here; the older statements were not checked again |
 | `CHANGELOG.md` | entry `0.1.1 (2026-12-09)` |
 | Private way to report in `SECURITY.md` | "Report a vulnerability" on the Security tab. Opened without logging in on 2026-12-09: the Security page of the repository opens and shows that button; the form behind it asks for a GitHub login. No report was sent as a trial |
 | Copyright holder in `LICENSE` | atoreti (MIT) |
 | Run again for the later commit (the second run on the real path), 2026-12-09 | unit and end-to-end tests: 289 passed (Windows 11, Python 3.12, from the working copy); a shorter private word list (21 words): 0 hits in the added lines, only made-up examples in the files and the history; the rewritten check of the two runs broken on purpose, 30 variants: every one made it fail. Not run again: clean clone, `check_live.py`, the rows above |
+| Run again for the commit that wrote the result of the workflow, 2026-12-09 | unit and end-to-end tests: 289 passed (Windows 11, Python 3.12, from the working copy); the same 21 words: 0 hits in the added lines; the new checks of the workflow result broken on purpose, 21 variants: every one made them fail. The workflow has not been looked at for this commit |
