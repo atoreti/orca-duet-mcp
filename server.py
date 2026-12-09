@@ -1517,15 +1517,20 @@ def _hide_header_values() -> None:
         lg.addFilter(_NoHeaderValues())
 
 
+def mcp_version() -> str:
+    """The version of the MCP package the running Python has, or an empty string when it has none."""
+    from importlib import metadata
+    try:
+        return metadata.version("mcp")
+    except metadata.PackageNotFoundError:
+        return ""
+
+
 def packages_problem() -> str:
     """Empty when the MCP package installed here is the major version this server is written for. Otherwise
     one sentence that says what is installed and how to install the pinned packages again (the usual case:
     the server was updated and the virtual environment still holds the packages of the version before)."""
-    from importlib import metadata
-    try:
-        found = metadata.version("mcp")
-    except metadata.PackageNotFoundError:
-        found = ""
+    found = mcp_version()
     if found.split(".")[0] == str(MCP_MAJOR):
         return ""
     have = f"the one installed here is {found}" if found else "it is not installed here"
@@ -1856,11 +1861,17 @@ def run_check(source: str) -> int:
 
     line("ok", f"settings: {source}")
     problem = packages_problem()
-    if problem:
+    if not problem:
+        line("ok", f"packages: mcp {MCP_MAJOR}.x is installed")
+    elif not mcp_version():
+        # The check itself needs only what comes with Python, so it may be run with a Python that has no
+        # packages at all (the README says so). That is not something to fix; the server needs the other one.
+        line("note", f"packages: the Python that runs this check does not have the package mcp. The check does "
+                     f"not need it. The server does: start it with the Python the pinned packages were "
+                     f"installed with (the one of the virtual environment)")
+    else:
         line("FAIL", f"packages: {problem}")
         bad += 1
-    else:
-        line("ok", f"packages: mcp {MCP_MAJOR}.x is installed")
     orca_found = CFG.orca_path.exists() or bool(shutil.which(str(CFG.orca_path)))
     if orca_found:
         line("ok", f"orca command: {CFG.orca_path}")

@@ -113,7 +113,7 @@ The server asks orca once per bot and once per item, and reads the one page orca
 - **Git** to download this repository (or use GitHub's "Download ZIP" button and unpack it instead).
 
 This server runs on your computer with your user's permissions and can run the `orca` command as you
-(limited to the four command shapes above). Read `server.py` (about 1,900 lines) before you run it,
+(limited to the four command shapes above). Read `server.py` (about 2,000 lines) before you run it,
 as you would with any software you install.
 
 ## Install
@@ -133,6 +133,17 @@ python -m venv .venv        # no `python` command (often so on macOS and Linux)?
 Upgrade pip before installing anything: `python -m venv` copies the pip that came with your Python, so an older
 Python gives you an older pip with known vulnerabilities (a check of a fresh environment found six in pip 25.0.1).
 Those vulnerabilities concern installing packages; the running server does not use pip.
+
+**Coming from version 0.1.1 or earlier: install the packages again.** Up to 0.1.1 the server was written for
+the MCP package 1 (`mcp` 1.x). The code after 0.1.1 is written for the MCP package 2 (`mcp` 2.x) and runs
+with that one only. After you replace the files of this folder, stop the server, type the two `pip` lines for
+your system above once more (they put the new pinned packages into the virtual environment you already have),
+and start the server again. If you leave that out, the server does not start and says
+`Could not start: this version of the server needs the package mcp 2.x; the one installed here is 1.30.0.`
+followed by the command to type; `python server.py --check`, run with the Python of the virtual environment,
+says the same in its `packages` line. The key, the config file and the files in `state_dir` are used as they
+are. Whether a connector that was added in claude.ai for 0.1.1 goes on working is not known: the server on
+the MCP package 2 has not been tried with claude.ai yet (see [What has been tested](#what-has-been-tested)).
 
 **About the commands below that start with `python`.** `python server.py` with `--check`, `--show-config`,
 `--new-key` or `--version` uses only what comes with Python, so any `python` that is 3.11 or newer runs them.
@@ -186,6 +197,7 @@ python server.py --check
    | Line | What is looked at |
    |---|---|
    | `settings` | Which config file was read, or that there is none, and the names (not the values) of the `ORCA_DUET_*` variables that set something |
+   | `packages` | Whether the Python that runs the check has the MCP package in the major version the server is written for (`mcp` 2.x). Another major version, such as the 1.x that 0.1.1 used, is a `FAIL` with the command that installs the pinned packages again: the server will not start with it. A Python without the package is a `note`: the check does not need the package, the server does |
    | `orca command` | Whether the orca CLI is found |
    | `bot "<name>"` | Whether the list of that bot can be read, with the number of open items. Nothing of the items is printed. A wrong bot name shows here |
    | `key file` | Whether a key exists. The check does not make one and does not show it. No key file yet is the normal state before the first start (`note`). A key file that is empty, is not text, cannot be read, has a folder in its place, or is a link to a file that is gone is a `FAIL`: the server will not start with it |
@@ -649,7 +661,7 @@ Run these with the Python of the virtual environment (`.\.venv\Scripts\python.ex
 the tests need the installed packages.
 
 ```sh
-python -m unittest -v                 # every test below (about a minute)
+python -m unittest -v                 # every test below (about five minutes)
 python -m unittest test_server -v     # unit tests, never run orca
 python -m unittest test_e2e -v        # end to end: the real server process, HTTP, the key and an MCP client, with a fake orca
 python check_live.py                  # against your real Orca: starts the server on port 8792 with a temporary key, calls the read tools
@@ -682,7 +694,50 @@ To report a weak point, see [SECURITY.md](SECURITY.md).
 
 ## What has been tested
 
-Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
+The code after 0.1.1 uses the MCP package 2 in place of the MCP package 1. That is the part that speaks
+with claude.ai, so what was seen with 0.1.1 over the real path does not carry over to it. The lists below
+keep the two apart.
+
+Checked with the MCP package 2 (the code after 0.1.1; Windows 11, Python 3.12, mcp 2.3.0, uvicorn 0.55.0).
+These are automatic tests on one computer and our own requests to the server; no claude.ai, no Tailscale and
+no real Orca took part:
+
+- Unit tests (`test_server.py`) and end-to-end tests with a fake orca (`test_e2e.py`): 245 and 97
+  tests, all passed and none skipped, on 2026-12-09. They were run in two virtual environments: one made from
+  `requirements.txt` and `constraints.txt` alone (its `pip freeze` is the list in `constraints.txt`), and
+  one that held the packages of 0.1.1 and had the pinned packages installed again on top.
+- Both ways a client can talk to a server on the MCP package 2, at the same address: the one that starts
+  with a handshake (the MCP client of the package uses it in the tests), and the newer one in which each
+  request stands alone (our own requests). The end-to-end tests of the tools, of sending, of the `Origin`
+  record, of a start outside an Orca terminal and of the send limit run once for each way.
+- What the server says about itself in both ways: its own version, and that nothing in it changes while it
+  runs. A request for the stream that stays open (`subscriptions/listen`) is answered with "method not
+  found"; every answer is one JSON body.
+- A start with the MCP package 1 still installed (tried by hand with the real server process, and in the
+  unit tests with the installed version replaced): it ends with exit code 1 and the `Could not start` line
+  of [Install](#install), and makes no key and no state folder. `--check` with a Python that has no packages
+  gives a `note` in its `packages` line, not a `FAIL`.
+- Calls at the same moment (the MCP package 2 runs each tool call on a thread of its own; the MCP package 1
+  ran them one after the other): of 8 sends at once with a limit of 3, three go out and five are refused;
+  6 calls at once each keep their own `Origin` in `calls.log`; and with 8 threads writing at once no line of
+  `calls.log`, `errors.log` or `sent.jsonl` is lost.
+- Header values and the screen. Requests with a marked value in a header (`Content-Type`, `Accept`, `Host`,
+  `Origin`, `User-Agent`, `Referer`, `Cookie`, `Mcp-Session-Id`, `MCP-Protocol-Version` and others; 16
+  requests in the test) were sent to the real server process with the right key, in both ways: no marked
+  value reached the screen, `calls.log` or `errors.log`. The two warnings of the MCP package 2 that can hold
+  a header value (`Host` and `Origin`; written only when its own check of them is switched on, which this
+  server does not do) lose the value when that check is switched on for the test.
+- The changes for the MCP package 2, each broken on purpose (63 variants: the settings that keep every
+  answer one JSON body, the version and the capabilities the server reports, the check of the installed
+  package, the lock around the log files, the filter for header values, the wording of these documents, ...):
+  every variant made the tests fail.
+- `pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-09.
+- The list of packages for Windows, Linux and macOS with Python 3.11, 3.12, 3.13 and 3.14 was worked out
+  with a resolver (12 combinations): each gives the versions in `constraints.txt` (`pywin32` on Windows
+  only). Nothing was installed or run for 11 of the 12; see "Not checked yet".
+
+Checked for version 0.1.1, which used the MCP package 1, and not repeated with the MCP package 2 (Windows 11,
+Python 3.12, mcp 1.30.0, uvicorn 0.55.0). In this list, "this version" means 0.1.1:
 
 - Unit tests (`test_server.py`) and end-to-end tests with a fake orca (`test_e2e.py`).
 - The workflow on GitHub (`.github/workflows/tests.yml`), run once on 2026-12-09, on the commit before the one
@@ -770,10 +825,23 @@ Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, 
 
 Not checked yet:
 
+- **With the MCP package 2, everything outside the automatic tests.** The server on the MCP package 2 has not
+  been connected to claude.ai. Open are: whether the connector can be added and connects, whether a connector
+  that was added for 0.1.1 goes on working, and every tool over the real path (claude.ai → Tailscale Funnel →
+  this server → a real Orca). `check_live.py` against a real Orca was not run with it either.
+- With the MCP package 2: the tests on macOS and Linux, the tests with Python 3.11, 3.13 and 3.14, and the
+  workflow on GitHub. The tests ran on one Windows computer with Python 3.12. What the workflow showed for
+  0.1.1 (see above) does not hold for the new packages until it has run again.
+- Which of the two ways of talking claude.ai uses with a server on the MCP package 2, and whether it asks for
+  the stream that stays open (`subscriptions/listen`), which this server does not offer.
+- That `opentelemetry-api`, a package the MCP package 2 brings in, sends nothing anywhere was not measured.
+  It is the part that only defines names; the part that sends is another package, and `constraints.txt`
+  has none.
 - macOS and Linux with a real Orca, Tailscale and claude.ai, and running the server there in daily use. So
   are the `pbcopy`, `xclip`, `wl-copy`, `mkdir -p`, `python3` and `./.venv/bin/python` lines above. The tests
-  passing there (see above) shows the Python side only, not the connection to a real Orca.
-- Python 3.11, 3.13 and 3.14 with a real Orca (the workflow ran the tests with them, with the fake orca).
+  passing there for 0.1.1 (see above) shows the Python side only, not the connection to a real Orca.
+- Python 3.11, 3.13 and 3.14 with a real Orca (for 0.1.1 the workflow ran the tests with them, with the
+  fake orca).
 - Over the real path with version 0.1.1: the door lock after wrong keys, claude.ai in a browser or in the
   desktop app (the phone app is the only one known to have been used: for the second run it was not noted), and
   setting the server up from this README from the start (the first run put it at a second path, the second took

@@ -3118,6 +3118,9 @@ class ReleaseDocsTest(unittest.TestCase):
     TESTED = {"README.md": ("## What has been tested", "Checked for version 0.1.1", "Checked with version 0.1.0",
                             "Not checked yet:"),
               "README.ja.md": ("## 確かめた範囲", "版 0.1.1 で確かめた", "版 0.1.0 で確かめ", "まだ確かめていない:")}
+    # The code after 0.1.1 moved to another major version of the MCP package. What was run with it stands in
+    # a list of its own, in front of the list for 0.1.1.
+    NEWER = {"README.md": "Checked with the MCP package 2", "README.ja.md": "MCP の部品の 2 系で確かめた"}
 
     def _read(self, name):
         return (self.HERE / name).read_text(encoding="utf-8")
@@ -3131,9 +3134,24 @@ class ReleaseDocsTest(unittest.TestCase):
         self.assertLess(b, c)
         return text[a:b], text[b:c], text[c:]
 
+    def _newer(self, name):
+        """The list for the code after 0.1.1 (the MCP package 2): from its first line to the list for 0.1.1."""
+        heading, now = self.TESTED[name][:2]
+        text = self._section(name, heading)
+        a, b = text.index(self.NEWER[name]), text.index(now)
+        self.assertLess(a, b)
+        return text[a:b]
+
+    def _pinned(self):
+        import re
+        pins = dict(re.findall(r"^([A-Za-z0-9_.-]+)==([^\s#]+)", self._read("requirements.txt"), re.M))
+        return pins["mcp"], pins["uvicorn"]
+
     def test_the_changelog_has_this_version_with_its_date_on_top(self):
         import re
         heads = [ln for ln in self._read("CHANGELOG.md").split("\n") if ln.startswith("## ")]
+        if heads[0] == "## Unreleased":             # changes after the newest version, without a number yet
+            heads = heads[1:]
         self.assertRegex(heads[0], r"\A## " + re.escape(server.__version__) + r" \(\d{4}-\d{2}-\d{2}\)\Z")
         for head in heads:
             self.assertRegex(head, r"\A## \d+\.\d+\.\d+ \(\d{4}-\d{2}-\d{2}\)\Z")
@@ -3145,6 +3163,120 @@ class ReleaseDocsTest(unittest.TestCase):
         self.assertIsNotNone(last)                                  # the checklist was run for this version,
         self.assertEqual(last.group(2), server.__version__)         # not before the date of its changelog entry
         self.assertGreaterEqual(last.group(1) + ")", dates[0])
+
+    def test_what_was_run_with_the_mcp_package_2_is_kept_apart_from_what_was_seen_with_0_1_1(self):
+        """0.1.1 ran on the MCP package 1 and was seen working with claude.ai. The code after it runs on the
+        MCP package 2 and was only tested automatically. The lists must not let the first stand for the second."""
+        mcp, uvicorn = self._pinned()
+        self.assertEqual(mcp.split(".")[0], str(server.MCP_MAJOR))
+        says = {"README.md": (f"Windows 11, Python 3.12, mcp {mcp}, uvicorn {uvicorn}",
+                              "no claude.ai, no Tailscale and\nno real Orca took part",
+                              "all passed and none skipped", "`requirements.txt` and `constraints.txt` alone",
+                              "Both ways a client can talk", "(`subscriptions/listen`) is answered with \"method not\n  found\"",
+                              "A start with the MCP package 1 still installed", "Calls at the same moment",
+                              "Header values and the screen", "each broken on purpose",
+                              "`pip-audit` over `constraints.txt`: no known vulnerabilities",
+                              "Nothing was installed or run for 11 of the 12"),
+                "README.ja.md": (f"Windows 11・Python 3.12・mcp {mcp}・uvicorn {uvicorn}",
+                                 "claude.ai・Tailscale・本物の Orca は使っていません",
+                                 "全部通り、飛ばされた試験は無い", "`requirements.txt` と `constraints.txt` だけから作った",
+                                 "2 系のサーバーと話す2つの形", "(`subscriptions/listen`)には「その方法は無い」と答え",
+                                 "1 系の部品が入ったままでの起動", "同時の呼び出し", "見出しの値と画面", "1つずつわざと壊す",
+                                 "`constraints.txt` への `pip-audit`: 2026-12-09 の時点で既知の弱点なし",
+                                 "12通りのうち11通りは、入れても動かしてもいない")}
+        old = {"README.md": ("which used the MCP package 1, and not repeated with the MCP package 2", "mcp 1.30.0",
+                             'In this list, "this version" means 0.1.1'),
+               "README.ja.md": ("MCP の部品は 1 系。2 系ではやり直していない", "mcp 1.30.0", "この一覧の「この版」は 0.1.1 のことです")}
+        open_ = {"README.md": ("- **With the MCP package 2, everything outside the automatic tests.**",
+                               "has not\n  been connected to claude.ai", "whether the connector can be added and connects",
+                               "whether a connector\n  that was added for 0.1.1 goes on working",
+                               "`check_live.py` against a real Orca was not run with it either",
+                               "the tests on macOS and Linux, the tests with Python 3.11, 3.13 and 3.14, and the\n  workflow on GitHub",
+                               "does not hold for the new packages until it has run again",
+                               "Which of the two ways of talking claude.ai uses", "`opentelemetry-api`"),
+                 "README.ja.md": ("- **MCP の部品の 2 系では、自動の試験の外の事を全部。**", "まだ claude.ai につないでいません",
+                                  "コネクタを足せてつながるか", "0.1.1 の時に足したコネクタがそのまま使えるか",
+                                  "本物の Orca に対する `check_live.py` も、2 系では回していません",
+                                  "macOS と Linux の試験、Python 3.11・3.13・3.14 の試験、GitHub の自動の試験",
+                                  "もう一度走らせるまで、新しい部品には当てはまりません",
+                                  "2つの形のどちらで話すか", "`opentelemetry-api`")}
+        for name in self.TESTED:
+            newer, (now, _, never) = self._newer(name), self._tested(name)
+            head = now.split("\n\n")[0]                # the sentence in front of the list for 0.1.1
+            with self.subTest(doc=name):
+                order = [newer.index(ph) for ph in says[name]]
+                self.assertEqual(order, sorted(order))
+                for ph in old[name]:
+                    self.assertIn(ph, head)
+                order = [never.index(ph) for ph in open_[name]]
+                self.assertEqual(order, sorted(order))
+                self.assertTrue(never.split("\n\n", 1)[1].startswith(open_[name][0]))     # it is the first thing said
+                # nothing of the real path stands in the list for the MCP package 2
+                for claim in ("→", "The real path", "本番の道(", "phone", "スマホ", "Orca 1.4", "check_live",
+                              "The workflow on GitHub", "GitHub の自動の試験", "jobs passed", "件の仕事"):
+                    self.assertNotIn(claim, newer)
+                self.assertNotIn("mcp 1.", newer)
+                self.assertNotIn(f"mcp {mcp}", now)             # and the list for 0.1.1 does not claim the new package
+                self.assertRegex(newer, {"README.md": r"\): \d+ and \d+\n  tests, all passed",       # the numbers
+                                         "README.ja.md": r"単体 \d+ 件と通し \d+ 件が全部通り"}[name])     # are filled in
+            self.assertNotIn("@@", self._read(name))
+        log = self._read("CHANGELOG.md")
+        heads = [ln for ln in log.split("\n") if ln.startswith("## ")]
+        self.assertEqual(heads[0], "## Unreleased")             # until this code gets its version, README and
+        new = log[log.index("## Unreleased"):log.index("\n## ", log.index("## Unreleased") + 3)]     # changelog agree
+        for ph in (f"(`mcp` {mcp}) in place of the MCP package 1 (`mcp` 1.30.0)", "runs\n  with `mcp` 2.x only",
+                   "**After you update, install the pinned packages again**",
+                   "**This has not been tried with claude.ai.**", "whether a connector added for 0.1.1 goes on\n  working, is open",
+                   "(`serverInfo.version`) is now the version of this server", "`subscriptions/listen` is answered with \"method not found\"",
+                   "has a `packages` line"):
+            with self.subTest(changelog=ph):
+                self.assertIn(ph, new)
+        self.assertNotRegex(new, r"\(\d{4}-\d{2}-\d{2}\)")       # no date, so no version, is given to it here
+        check = self._read("docs/prepublish-checklist.md")
+        last = check[check.index("## Last run ("):]
+        for ph in ("**This table is the run for 0.1.1. The checklist has not been run again for the code after 0.1.1**",
+                   "Run every step again before that code is published"):
+            self.assertIn(ph, last)
+        self.assertLess(last.index("has not been run again"), last.index("| Check | Result |"))
+        self.assertIn("`python -m pip show mcp`", self._section("SECURITY.md", "## Reporting a vulnerability"))
+
+    def test_whoever_comes_from_0_1_1_is_told_to_install_the_packages_again(self):
+        """The server stops with one sentence when the old packages are still there. Both READMEs and the
+        changelog quote that sentence as the code writes it, and say what to type."""
+        from importlib import metadata
+        with mock.patch.object(metadata, "version", return_value="1.30.0"):
+            said = "Could not start: " + server.packages_problem()
+        quoted = (f"`Could not start: this version of the server needs the package mcp {server.MCP_MAJOR}.x; "
+                  f"the one installed here is 1.30.0.`")
+        self.assertTrue(said.startswith(quoted.strip("`")), said)
+        says = {"README.md": ("\n## Install\n", "\n## Configure\n",
+                              "**Coming from version 0.1.1 or earlier: install the packages again.**",
+                              "type the two `pip` lines for\nyour system above once more", quoted,
+                              "says the same in its `packages` line",
+                              "The key, the config file and the files in `state_dir` are used as they\nare",
+                              "has not been tried with claude.ai yet"),
+                "README.ja.md": ("\n## 入れ方\n", "\n## 設定\n", "**版 0.1.1 以前から替える人は、部品を入れ直してください。**",
+                                 "上の自分の OS の `pip` の2行をもう一度打ち", quoted, "`packages` の行で同じ事を知らせます",
+                                 "鍵・設定ファイル・`state_dir` の中のファイルは、そのまま使います",
+                                 "claude.ai からまだ試していない")}
+        rows = {"README.md": ("| `settings` |", "| `packages` |", "is a `FAIL` with the command that installs the pinned packages again",
+                              "A Python without the package is a `note`", "| `orca command` |"),
+                "README.ja.md": ("| `settings` |", "| `packages` |", "なら `FAIL` で、固定した部品を入れ直す命令が出ます",
+                                 "部品の入っていない Python なら `note` です", "| `orca command` |")}
+        for name, (start, end, *phrases) in says.items():
+            whole = self._read(name)
+            text = whole[whole.index(start):whole.index(end)]
+            with self.subTest(doc=name):
+                order = [text.index(ph) for ph in phrases]
+                self.assertEqual(order, sorted(order))
+                self.assertIn("pip install -r requirements.txt -c constraints.txt", text)
+                order = [whole.index(ph) for ph in rows[name]]
+                self.assertEqual(order, sorted(order))
+        self.assertIn(quoted, self._read("CHANGELOG.md"))
+        src = (self.HERE / "server.py").read_text(encoding="utf-8")     # the order of the lines of --check
+        check = src[src.index("def run_check("):src.index("\ndef main(")]
+        order = [check.index(ph) for ph in ('f"settings: ', 'f"packages: ', 'f"orca command: ')]
+        self.assertEqual(order, sorted(order))
 
     def test_the_security_policy_names_a_private_way_to_report(self):
         import re
@@ -3814,13 +3946,13 @@ class McpPackageTest(_Base):
                 self.assertIn(f"needs the package mcp {server.MCP_MAJOR}.x; {words}.", said)
                 self.assertIn("python -m pip install -r requirements.txt -c constraints.txt", said)
 
-    def _main(self, argv, problem):
+    def _main(self, argv, problem, found="1.30.0"):
         import io
         state = Path(tempfile.mkdtemp(prefix="orca-duet-pkg-", dir=_TMP)) / "state"
         env = {"ORCA_DUET_CONFIG": str(_EMPTY_CONFIG), "ORCA_DUET_STATE_DIR": str(state),
                "ORCA_DUET_ORCA_EXE": sys.executable, "ORCA_DUET_PORT": "1"}
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.dict(os.environ, env), mock.patch.object(server, "packages_problem", return_value=problem), \
+        with mock.patch.dict(os.environ, env), mock.patch.object(server, "packages_problem", return_value=problem),                 mock.patch.object(server, "mcp_version", return_value=found), \
                 mock.patch.object(server, "serve", return_value=0) as serve, \
                 mock.patch.object(server, "build_app") as build, \
                 mock.patch.object(server, "run_orca", return_value={"items": []}), \
@@ -3857,6 +3989,32 @@ class McpPackageTest(_Base):
         self.assertIn("Check finished: 1 thing to fix (FAIL).", out)
         self.assertEqual(code, 1)
         self.assertFalse(state.exists())
+
+    def test_check_with_a_python_that_has_no_packages_is_a_note_not_a_failure(self):
+        """The README says that any Python 3.11 or newer runs --check. Such a Python has no mcp: the line says
+        so and says which Python the server needs, and the check still ends with 0. A start with it stops."""
+        problem = "this version of the server needs the package mcp 2.x; it is not installed here. Install ..."
+        code, out, _, state, _, _ = self._main(["--check"], problem, found="")
+        mine = [ln for ln in out.splitlines() if "packages:" in ln]
+        self.assertEqual(len(mine), 1, out)
+        self.assertTrue(mine[0].startswith("note packages: the Python that runs this check does not have the "
+                                           "package mcp."), mine[0])
+        self.assertIn("start it with the Python the pinned packages were installed with", mine[0])
+        self.assertNotIn("FAIL", out)
+        self.assertIn("Check finished: nothing to fix.", out)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(state.exists())
+        code, out, err, state, serve, _ = self._main([], problem, found="")
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err.strip(), "Could not start: " + problem)
+        serve.assert_not_called()
+        self.assertFalse(state.exists())
+
+    def test_the_version_is_read_from_what_is_installed(self):
+        from importlib import metadata
+        self.assertEqual(server.mcp_version(), metadata.version("mcp"))
+        with mock.patch.object(metadata, "version", side_effect=metadata.PackageNotFoundError("mcp")):
+            self.assertEqual(server.mcp_version(), "")
 
 
 class WhatTheServerSaysAboutItselfTest(_Base):

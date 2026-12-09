@@ -62,12 +62,20 @@ Steps nobody has run are listed under "Not checked yet".
   is listed under "Changed".
 - `SECURITY.md` names a private way to report a vulnerability that really works (open it while logged out).
   The line "not set up yet" must be gone.
+- When `requirements.txt` or `constraints.txt` changed: the changelog says what a user has to do (install the
+  pinned packages again), and "What has been tested" in the README says what was run with the new packages
+  and what was not. What was seen with the packages before is not carried over.
 
 ## 7. License
 
 `LICENSE` is MIT. Copyright holder: atoreti.
 
 ## Last run (2026-12-09, version 0.1.1)
+
+**This table is the run for 0.1.1. The checklist has not been run again for the code after 0.1.1**, which
+moved the server to the MCP package 2 (`server.py`, the tests, `requirements.txt`, `constraints.txt` and the
+documents changed). Run every step again before that code is published, and write the new table under a new
+heading. What was run for that code so far is in the last row; everything else in the table is about 0.1.1.
 
 The rows were run on the commit that first wrote this table for 0.1.1; "this commit" in them means that one.
 Later commits added to the documents and to their tests the second run on the real path, then the result of the
@@ -95,3 +103,4 @@ workflow (`server.py` is the same). What was run again for them is in the last r
 | Copyright holder in `LICENSE` | atoreti (MIT) |
 | Run again for the later commit (the second run on the real path), 2026-12-09 | unit and end-to-end tests: 289 passed (Windows 11, Python 3.12, from the working copy); a shorter private word list (21 words): 0 hits in the added lines, only made-up examples in the files and the history; the rewritten check of the two runs broken on purpose, 30 variants: every one made it fail. Not run again: clean clone, `check_live.py`, the rows above |
 | Run again for the commit that wrote the result of the workflow, 2026-12-09 | unit and end-to-end tests: 289 passed (Windows 11, Python 3.12, from the working copy); the same 21 words: 0 hits in the added lines; the new checks of the workflow result broken on purpose, 21 variants: every one made them fail. The workflow has not been looked at for this commit |
+| For the code after 0.1.1 (the move to the MCP package 2), 2026-12-09. Only what this row names was run | unit and end-to-end tests: 342 passed, none skipped (Windows 11, Python 3.12; in a virtual environment made from `requirements.txt` and `constraints.txt` alone, and in one that held the packages of 0.1.1 with the pinned packages installed again); `pip-audit` over `constraints.txt`: no known vulnerabilities; a short private word list (10 patterns): 0 hits in the lines added since 0.1.1; the changes broken on purpose, 63 variants: every one made the tests fail. Not run: every other row of this table (the full word list over all files and the history, the search for key-shaped strings, the clean clone, `check_live.py`, the real path from claude.ai, the workflow on GitHub) |

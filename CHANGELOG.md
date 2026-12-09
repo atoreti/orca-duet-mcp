@@ -8,6 +8,55 @@ To upgrade: stop the server, replace the files of this folder with the new versi
 pinned packages again (`python -m pip install -r requirements.txt -c constraints.txt` with the Python of your
 virtual environment), start the server. Your key, config file and sent list are kept; they live in `state_dir`.
 
+## Unreleased
+
+Changes that are in the repository after 0.1.1. The version number and the date are set when they are published.
+
+### Changed
+
+- **The server now uses the MCP package 2 (`mcp` 2.3.0) in place of the MCP package 1 (`mcp` 1.30.0), and runs
+  with `mcp` 2.x only.** **After you update, install the pinned packages again** ("To upgrade" above). With
+  the packages of 0.1.1 still in the virtual environment the server does not start; it says
+  `Could not start: this version of the server needs the package mcp 2.x; the one installed here is 1.30.0.`
+  and the command to type, and makes no key and no log. The five tools, their descriptions, the form of
+  their results and the texts of their answers are the same, and so are the key, the config file and the
+  files in `state_dir`. `constraints.txt` now pins 29 packages (30 before): `httpx`, `httpx-sse`,
+  `httpcore`, `certifi`, `pydantic-settings` and `python-dotenv` are no longer needed, and `httpx2`,
+  `httpcore2`, `mcp-types`, `opentelemetry-api` and `truststore` came in. An environment that had the old
+  ones keeps them, unused; a new virtual environment does not get them.
+- **This has not been tried with claude.ai.** Everything that was checked with the MCP package 2 is an
+  automatic test on one Windows computer with Python 3.12 (see "What has been tested" in the README). Whether
+  claude.ai connects to a server on the MCP package 2, and whether a connector added for 0.1.1 goes on
+  working, is open; so are macOS, Linux, Python 3.11, 3.13 and 3.14, and the workflow on GitHub.
+- The version a client is told (`serverInfo.version`) is now the version of this server. With `mcp` 1.30.0
+  it was the version of the MCP package ("1.30.0").
+- At the same address (`/mcp`) the MCP package 2 also serves a newer way of talking, in which each request
+  stands alone (protocol version 2026-07-28), next to the one that starts with a handshake. Both pass the
+  same door (the key and the lockout) and reach the same five tools. In the newer way, too, every answer is
+  one JSON body: the server reports that nothing in it changes while it runs, and does not serve the stream
+  that stays open (`subscriptions/listen` is answered with "method not found").
+- Tool calls can now be inside the server at the same moment (the MCP package 2 runs each on a thread of its
+  own; with the MCP package 1 one call waited for the one before). The lines of `calls.log`, `errors.log`
+  and `sent.jsonl` are written one at a time, so that none is lost; the send limit holds for sends at the
+  same moment.
+- Header values on the screen. The MCP package 2 no longer writes a warning for a refused `Content-Type`
+  (the request is still refused). It can write two warnings with a header value in them,
+  `Invalid Host header` and `Invalid Origin header`, and only when its own check of those headers is
+  switched on, which this server does not do. The filter that removes such values stays and now covers
+  these two.
+- With the right key, a call of a tool this server does not have makes the MCP package 2 print the name
+  that was asked for on the server's screen (`Tool '<name>' failed: ...`). This is left as it is for now.
+
+### Added
+
+- `python server.py --check` has a `packages` line: `ok` when the Python that runs it has `mcp` 2.x, `FAIL`
+  with the command to type when it has another major version, and `note` when it has no `mcp` at all (the
+  check needs only what comes with Python; the server needs the packages).
+- Tests for all of the above: the end-to-end tests of the tools, of sending, of the `Origin` record, of a
+  start outside an Orca terminal and of the send limit now run once for each of the two ways of talking, and
+  there are new tests for calls at the same moment, for what the server says about itself, and for header
+  values on the screen.
+
 ## 0.1.1 (2026-12-09)
 
 ### Added

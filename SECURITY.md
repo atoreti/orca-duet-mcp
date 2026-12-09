@@ -19,6 +19,9 @@ to log in to GitHub. What you write there is not public: it goes to the maintain
 A useful report says:
 
 - the version (`python server.py --version`), your operating system and Python version;
+- the version of the MCP package in the virtual environment the server runs from (the `Version:` line of
+  `python -m pip show mcp`, typed with the Python of that environment). The server up to 0.1.1 was written
+  for `mcp` 1.x and the code after it for `mcp` 2.x, and the two packages behave differently;
 - what an attacker can do, and what they need for it (the key? only the Funnel URL? a bot that writes item text?);
 - the steps to see it, with made-up data.
 
