@@ -3177,51 +3177,78 @@ class ReleaseDocsTest(unittest.TestCase):
         self.assertIn("type the `off` command in PowerShell on Windows", self._read("CHANGELOG.md"))
 
     def test_the_trial_on_the_real_path_is_told_as_it_was(self):
-        """One read call from the phone app, at a second path. Nothing more may stand under "checked"."""
-        says = {"README.md": ("- The real path on 2026-12-09, once and reading only:", "the claude.ai app on a phone",
+        """First run: one read call from the phone app, at a second path. Second run: four tools once each, in
+        place of an earlier trial build. Nothing more may stand under "checked"."""
+        says = {"README.md": ("- The real path on 2026-12-09, first run, reading only:", "the claude.ai app on a phone",
                               "(sending switched off)", "one\n  `list_needs_you` call succeeded",
                               "not at the path `/` as in this README, but at a second path of port 443",
                               '`"origin": null`', "(one call, one observation)", "typed in\n  PowerShell",
                               "the entry at `/` was still there"),
-                "README.ja.md": ("- 本番の道(2026-12-09。1回、読むだけ):", "スマホの claude.ai のアプリ", "(送信は切)",
+                "README.ja.md": ("- 本番の道(2026-12-09。1回目、読むだけ):", "スマホの claude.ai のアプリ", "(送信は切)",
                                  "`list_needs_you` を1回呼んで成功した", "この README の形(道 `/`)ではなく、443 番の2本めの道",
                                  '`"origin": null`', "(呼び出し1回、観察1回)", "PowerShell で打つと", "`/` の1件は残っていた")}
-        left = {"README.md": ("`show_item`, sending a question and receiving a reply", "the door\n  lock after wrong keys",
-                              "claude.ai in a browser or in the desktop app", "with\n  the server at the path `/`",
+        second = {"README.md": ("- The real path on 2026-12-09, second run, with sending on:",
+                                "earlier trial build of this tool", "The key and the state folder of that build",
+                                "`list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply` were called once each",
+                                'All four lines in\n  `calls.log` have `"ok": true` and `"origin": null`',
+                                "The user said", "came back as usual",
+                                "Not noted: whether claude.ai was the app on\n  a phone or on a computer",
+                                "the state of the item that was opened"),
+                  "README.ja.md": ("- 本番の道(2026-12-09。2回目、送信は入):", "前の試しの版", "前の版の鍵と状態フォルダ",
+                                   "`list_needs_you`・`show_item`・`ask_orchestrator`・`wait_reply` を1回ずつ呼び",
+                                   '`calls.log` の4行はどれも `"ok": true` と `"origin": null`',
+                                   "使っている人の話では", "普段どおり返った",
+                                   "claude.ai がスマホと PC のどちらのアプリだったか", "開いた項目の状態は、記録していない")}
+        left = {"README.md": ("the door lock after wrong keys",
+                              "claude.ai in a browser or in the\n  desktop app",
+                              "setting the server up from this README from the start",
+                              "not which\n  status came back", "once only",
+                              "`accepted_untracked` or `unknown`", "`read_replies` through claude.ai",
                               "with the command as it is written in \"Stop exposing it\", for the path `/`",
                               "in a Windows shell other than PowerShell", "what Tailscale does with the rewritten value was not looked at",
-                              "is a single call from the phone app", "before version\n  0.1.1 was pushed",
+                              "are the five tool calls above", "before version\n  0.1.1 was pushed",
                               "but it has not run yet"),
-                "README.ja.md": ("`show_item`、問いを送る事と返事の受け取り", "違う鍵の後の締め出し", "ブラウザと PC 用のアプリの claude.ai",
-                                 "サーバーを道 `/` に置くこの README の形", "節に書いたとおりの命令で、道 `/` を閉じる操作",
+                "README.ja.md": ("違う鍵の後の締め出し", "ブラウザと PC 用のアプリの claude.ai",
+                                 "この README のとおりに最初からサーバーを設定する事", "どの状態(`replied` や `not yet` など)が返ったかは分かりません",
+                                 "4つの道具は1回ずつ呼んだだけです", "`accepted_untracked` や `unknown`", "claude.ai からの `read_replies`",
+                                 "節に書いたとおりの命令で、道 `/` を閉じる操作",
                                  "PowerShell 以外の端末での Tailscale の命令", "書き換わった値を Tailscale がどう扱うかは見ていません",
-                                 "スマホのアプリからの呼び出し1回の分", "版 0.1.1 を GitHub へ送る前", "まだ1回も動かしていません")}
+                                 "上の道具の呼び出し5回の分", "版 0.1.1 を GitHub へ送る前", "まだ1回も動かしていません")}
         tools = ("show_item", "ask_orchestrator", "wait_reply", "read_replies")
         for name in self.TESTED:
             now, before, never = self._tested(name)
-            trial = now[now.index(says[name][0]):]
+            start, mid = now.index(says[name][0]), now.index(second[name][0])
+            trial, later = now[start:mid], now[mid:]
             with self.subTest(doc=name):
-                order = [trial.index(ph) for ph in says[name]]
-                self.assertEqual(order, sorted(order))
+                for part, phrases in ((trial, says[name]), (later, second[name])):
+                    order = [part.index(ph) for ph in phrases]
+                    self.assertEqual(order, sorted(order))
                 for tool in tools:                                  # only the one tool that was called
                     self.assertNotIn(tool, trial)
+                self.assertNotIn("read_replies", later)
+                for state in ("waiting`", "needs_you`", "in_progress"):     # no state of the opened item was noted
+                    self.assertNotIn(state, later.replace("`list_needs_you`", ""))
                 for ph in left[name]:
                     self.assertIn(ph, never)
                 # each claim stands in one list only: what was repeated for this version left the older list
                 self.assertEqual((now.count("Git Bash"), before.count("Git Bash")), (1, 0))
-                self.assertNotIn("1.106.4", trial)                  # the Tailscale version of the trial was not noted
+                self.assertNotIn("1.106.4", trial + later)          # the Tailscale version of the runs was not noted
                 listed, opened, untried = {
-                    "README.md": ("`list_needs_you` passed it on with the status `needs_you`", "It was\n  not opened with `show_item`",
-                                  "opening a\n  real item in the needs-you state with its question"),
-                    "README.ja.md": ("`list_needs_you` はそれを状態 `needs_you` のまま返した", "その項目は `show_item` で開いていない",
+                    "README.md": ("`list_needs_you` passed it on with the status `needs_you`", "That run\n  did not open it with `show_item`",
+                                  "opening a real item in the needs-you state with its question"),
+                    "README.ja.md": ("`list_needs_you` はそれを状態 `needs_you` のまま返した", "この項目を `show_item` で開いていない",
                                      "判断待ちの状態にある本物の項目を、その問いと一緒に開く事")}[name]
-                self.assertLess(now.index(listed), now.index(opened))     # listed in a live run; never opened
+                self.assertLess(now.index(listed), now.index(opened))     # listed in a live run; that run did not open it
                 self.assertLess(now.index(opened), now.index("decisions"))
                 self.assertIn(untried, never)
         for name, gone in (("README.md", ("no\n  record from the real route has been looked at yet",
-                                          "the repository was not public", "- The real path (claude.ai → Funnel → Orca) with version 0.1.1.")),
+                                          "the repository was not public", "- The real path (claude.ai → Funnel → Orca) with version 0.1.1.",
+                                          "sending a question and receiving a reply", "only the fake orca was used for sending",
+                                          "is a single call from the phone app")),
                            ("README.ja.md", ("本番の道の記録はまだ誰も見ていません", "リポジトリはまだ公開していない",
-                                             "- 版 0.1.1 での本番の道(claude.ai → Funnel → Orca)。"))):
+                                             "- 版 0.1.1 での本番の道(claude.ai → Funnel → Orca)。",
+                                             "問いを送る事と返事の受け取り", "送信の試験は偽の orca だけ",
+                                             "呼び出し1回の分"))):
             for ph in gone:
                 self.assertNotIn(ph, self._read(name))
         log = self._read("CHANGELOG.md")

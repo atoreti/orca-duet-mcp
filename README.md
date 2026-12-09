@@ -690,9 +690,9 @@ Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
   bots with nothing waiting gave an empty list. The states come back spelled `waiting`, `in_progress`, `done`
   and `needs_you`. No item was in the needs-you state at the time, so that spelling was seen only in the
   history of items, not on a live item. In a later run of `check_live.py` (2026-12-09, every check passed)
-  one bot had an item in that state, and `list_needs_you` passed it on with the status `needs_you`. It was
-  not opened with `show_item` (the item the check opened was a waiting one), so the decisions of a live
-  question were not seen passing through the server: their form is taken from Orca's own program.
+  one bot had an item in that state, and `list_needs_you` passed it on with the status `needs_you`. That run
+  did not open it with `show_item` (the item the check opened was a waiting one). Nothing noted so far shows
+  the decisions of a live question passing through the server: their form is taken from Orca's own program.
 - The limit to items that need you or are waiting, the checks of Orca's answers and the data-not-instructions
   note, each broken on purpose (19 variants): every variant made the tests fail.
 - The changes to sending and reply checking, each broken on purpose (14 variants: the Orca-terminal check, the
@@ -730,7 +730,7 @@ Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
 - A fresh clone of this version (from a local copy, without any Git or GitHub login), installed into a new
   virtual environment from `requirements.txt` and `constraints.txt`, passes the tests (in Git Bash and in
   PowerShell).
-- The real path on 2026-12-09, once and reading only: the claude.ai app on a phone → Tailscale Funnel → a
+- The real path on 2026-12-09, first run, reading only: the claude.ai app on a phone → Tailscale Funnel → a
   Windows PC with this version (sending switched off) → a real Orca. The connector could be added, and one
   `list_needs_you` call succeeded: it reported that nothing needed you, which was the state of Orca at that
   time. The server was not at the path `/` as in this README, but at a second path of port 443, added for the
@@ -739,6 +739,13 @@ Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
   (one call, one observation).
 - After the trial, an `off` with `--https=443` and a `--set-path=` that named the added path, typed in
   PowerShell, removed that path, and the entry at `/` was still there.
+- The real path on 2026-12-09, second run, with sending on: on a Windows PC, this version took the place of an
+  earlier trial build of this tool that its user had in everyday use (claude.ai → Tailscale Funnel →
+  that PC → a real Orca). The key and the state folder of that build worked as they were.
+  `list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply` were called once each. All four lines in
+  `calls.log` have `"ok": true` and `"origin": null`. The user said that the list, the opening of an item, and
+  sending a question and waiting for its reply came back as usual. Not noted: whether claude.ai was the app on
+  a phone or on a computer, and the state of the item that was opened.
 
 Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, Orca 1.4.291, mcp 1.30.0, uvicorn 0.55.0):
 
@@ -747,7 +754,7 @@ Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, 
 - `check_live.py` (the 0.1.0 form) against a real Orca: 401 for no key / wrong key / key in URL, 200 for the right key,
   the read tools return real items. Nothing was sent.
 - The real path on 2026-12-06: Claude in claude.ai (Duet) → Tailscale Funnel (1.106.4) → a Windows PC → Orca,
-  with this version set up from this README. `list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply` worked.
+  with version 0.1.0 set up from this README. `list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply` worked.
 - After `ask_orchestrator`, Claude called `wait_reply` without being told and showed the bot's reply in the chat.
   Tried twice, worked both times. Both tries were in the same Duet chat, and before the first one Claude had read
   the test steps through a tool result; a chat with no earlier exchange was not tried.
@@ -762,11 +769,16 @@ Not checked yet:
   `.github/workflows/tests.yml` is written to run the tests there, but it has not run yet; even when it passes,
   it shows only that the Python side works, not the connection to a real Orca.
 - Python 3.11, 3.13 and 3.14 (the same workflow covers them).
-- Over the real path with version 0.1.1: `show_item`, sending a question and receiving a reply, the door
-  lock after wrong keys, claude.ai in a browser or in the desktop app, and the layout of this README with
-  the server at the path `/`. The trial above was one `list_needs_you` call from the phone app.
-- Sending with version 0.1.1 against a real Orca (only the fake orca was used for sending), and opening a
-  real item in the needs-you state with its question.
+- Over the real path with version 0.1.1: the door lock after wrong keys, claude.ai in a browser or in the
+  desktop app (the phone app is the only one known to have been used: for the second run it was not noted), and
+  setting the server up from this README from the start (the first run put it at a second path, the second took
+  over a setup that was already in use).
+- What each answer of the second run held. `"ok": true` says that a call ended without an error, not which
+  status came back (such as `replied` or `not yet`), and that was not noted. Each of the four tools was called
+  once only.
+- With version 0.1.1 against a real Orca: a send that ends as `accepted_untracked` or `unknown` (only the fake
+  orca was used for those), and opening a real item in the needs-you state with its question (no state was
+  noted for the item opened in the second run).
 - Tailscale versions other than 1.106.4.
 - Turning Funnel off with the command as it is written in "Stop exposing it", for the path `/`. An `off`
   that names a path was run once, with another path (see above). The rest of what "Stop exposing it" says
@@ -784,13 +796,13 @@ Not checked yet:
   done for 0.1.0, not for this version.
 - The new counting of wrong keys against claude.ai itself. That claude.ai repeats the *same* key was seen
   with 0.1.0; that such a connector no longer locks the door is tested with our own requests only.
-- Whether requests from claude.ai ever carry an `Origin` header, and which. The one record from the real
-  route (above) is a single call from the phone app.
+- Whether requests from claude.ai ever carry an `Origin` header, and which. The records from the real route
+  are the five tool calls above (one in the first run, four in the second), all without it.
 - `--check` on macOS and Linux. With a `host` other than `127.0.0.1` it was run with an address no computer
   has (`192.0.2.1`), where it must fail without connecting; a second address of the same computer and a real
   other computer were not tried.
-- `read_replies` through claude.ai (it was not called in any of the trials above). The example wordings in
-  "Try it" were not tried in exactly those words.
+- `read_replies` through claude.ai (it was not called in any of the runs above). The example
+  wordings in "Try it" were not tried in exactly those words.
 - Cloning this version from GitHub, and the run of the workflow there (this was written before version
   0.1.1 was pushed).
 
