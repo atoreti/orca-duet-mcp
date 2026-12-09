@@ -433,32 +433,100 @@ class OriginRecordTest(_Live):
 
 class HeaderValuesOnScreenTest(_Live):
     """What a client puts into a header must not show up on the screen of the server or in its logs, also
-    for a request that holds the right key and is refused further in, by the MCP package."""
+    for a request that holds the right key and is refused further in, by the MCP package.
 
-    def _post(self, headers: dict):
-        req = urllib.request.Request(self.srv.url, data=INIT, method="POST", headers={
-            "accept": "application/json, text/event-stream", "authorization": "Bearer " + self.srv.key, **headers})
+    With the MCP package 1.x a refused Content-Type was printed with its value, and a filter of this server
+    took the value out. The package 2.3.0 prints no such line. So this test no longer waits for a line: it
+    sends, with the right key and through both ways in, every header the package looks at (and some it does
+    not) with a marker in its value, checks that each request was answered as expected, and then looks for
+    the markers in everything the server printed and logged."""
+
+    OK = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
+    LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    SHOW = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "show_item", "arguments": {"bot": LEAD, "number": 1}}}
+    OTHERS = {"host": "secret-host-marker.test", "origin": "https://o.test/?SECRET-origin-marker",
+              "x-anything": "SECRET-x-marker", "user-agent": "SECRET-agent-marker",
+              "referer": "https://secret-referer-marker.test/", "cookie": "SECRET-cookie-marker=1",
+              "mcp-session-id": "SECRET-session-marker", "last-event-id": "SECRET-event-marker"}
+
+    def _send(self, method: str, headers, payload=None) -> int:
+        """One request with the right key. `headers` is a dict, or a list of pairs to send a header twice.
+        Returns the status; the body is not read (a stream may never end)."""
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.port, timeout=15)
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                return r.status
-        except urllib.error.HTTPError as e:
-            return e.code
+            pairs = list(headers.items()) if isinstance(headers, dict) else list(headers)
+            sent = {k.lower() for k, _ in pairs}
+            body = None if payload is None else json.dumps(payload).encode()
+            conn.putrequest(method, "/mcp", skip_host="host" in sent, skip_accept_encoding=True)
+            conn.putheader("authorization", "Bearer " + self.srv.key)
+            for k, v in pairs:
+                conn.putheader(k, v)
+            if body is not None:
+                conn.putheader("content-length", str(len(body)))
+            conn.endheaders(body)
+            return conn.getresponse().status
+        finally:
+            conn.close()
 
-    @unittest.expectedFailure    # mcp 2 no longer prints this warning; what it does instead: the next commit
-    def test_refused_content_type_is_not_printed(self):
-        before = self.srv.output()
-        self.assertEqual(self._post({"content-type": "text/plain; charset=SECRET-ctype-marker"}), 400)
-        self.assertEqual(self._post({"content-type": "application/json", "origin": "https://o.test/?SECRET-origin-marker",
-                                     "host": "secret-host-marker.test", "x-anything": "SECRET-x-marker",
-                                     "user-agent": "SECRET-agent-marker"}), 200)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and "Invalid Content-Type header" not in self.srv.output():
-            time.sleep(0.1)
-        printed = self.srv.output()[len(before):]
-        self.assertIn("Invalid Content-Type header (value not shown)", printed)   # the package did refuse it
-        everything = self.srv.output() + self.srv.log_text()
-        self.assertNotIn("marker", everything.lower())
-        self.assertNotIn("text/plain", everything)
+    @staticmethod
+    def _single(payload, **more):
+        return {**payload, "params": {**payload.get("params", {}), "_meta": ENVELOPE}, **more}
+
+    def test_no_header_value_reaches_the_screen_or_the_logs(self):
+        one = {**self.OK, "mcp-protocol-version": SINGLE}
+        cases = (
+            # the way in that opens with a handshake (also what a request without a version header gets)
+            ("handshake: content type", "POST", {**self.OK, "content-type": "text/plain; charset=SECRET-ctype-marker"},
+             json.loads(INIT), 400),
+            ("handshake: accept", "POST", {**self.OK, "accept": "text/SECRET-accept-marker"}, json.loads(INIT), 406),
+            ("handshake: other headers, served", "POST", {**self.OK, **self.OTHERS}, self.LIST, 200),
+            ("handshake: other headers, a tool call", "POST", {**self.OK, **self.OTHERS}, self.SHOW, 200),
+            ("handshake: protocol version of that way", "POST",
+             {**self.OK, **self.OTHERS, "mcp-protocol-version": "2025-06-18"}, self.LIST, 200),
+            ("handshake: DELETE", "DELETE", self.OTHERS, None, 405),
+            # a protocol version the package does not know is handed to the single-request way
+            ("unknown protocol version", "POST", {**self.OK, "mcp-protocol-version": "SECRET-version-marker"},
+             self._single(self.LIST), 400),
+            # the single-request way
+            ("single: content type", "POST", {**one, "content-type": "text/plain; charset=SECRET-ctype-marker",
+                                              "mcp-method": "tools/list"}, self._single(self.LIST), 400),
+            ("single: accept", "POST", {**one, "accept": "text/SECRET-accept-marker", "mcp-method": "tools/list"},
+             self._single(self.LIST), 406),
+            ("single: method header", "POST", {**one, "mcp-method": "SECRET-method-marker"},
+             self._single(self.LIST), 400),
+            ("single: method header twice", "POST",
+             [*one.items(), ("mcp-method", "SECRET-first-marker"), ("mcp-method", "SECRET-second-marker")],
+             self._single(self.LIST), 400),
+            ("single: name header", "POST", {**one, "mcp-method": "tools/call", "mcp-name": "SECRET-name-marker"},
+             self._single(self.SHOW), 400),
+            ("single: parameter header, served", "POST",
+             {**one, "mcp-method": "tools/call", "mcp-name": "show_item", "mcp-param-bot": "SECRET-param-marker"},
+             self._single(self.SHOW), 200),
+            ("single: other headers, served", "POST", {**one, **self.OTHERS, "mcp-method": "tools/list"},
+             self._single(self.LIST), 200),
+            ("single: other headers, a tool call", "POST",
+             {**one, **self.OTHERS, "mcp-method": "tools/call", "mcp-name": "show_item"}, self._single(self.SHOW), 200),
+            ("single: GET", "GET", {**one, **self.OTHERS}, None, 405),
+        )
+        before = len(self.srv.call_lines())
+        for name, method, headers, payload, want in cases:
+            with self.subTest(case=name):
+                self.assertEqual(self._send(method, headers, payload), want)
+        # A GET the handshake way: what comes back is not looked at here, only that nothing of it is printed.
+        self._send("GET", {"accept": "text/event-stream", **self.OTHERS})
+        tools = [c["tool"] for c in self.srv.call_lines()[before:]]
+        # A request the door refuses gets nothing of its headers printed either.
+        self.assertEqual(http_status(self.srv.url, {"authorization": "Bearer " + "x" * 64,
+                                                    "x-anything": "SECRET-door-marker"}), 401)
+        time.sleep(1.0)                     # what the server prints arrives a moment after its answer
+        for where, text in (("screen", self.srv.output()), ("logs", self.srv.log_text())):
+            with self.subTest(where=where):
+                self.assertNotIn("marker", text.lower())
+                self.assertNotIn("text/plain", text)
+                self.assertNotIn("SECRET", text)
+        self.assertEqual(tools, ["show_item"] * 3)      # the three tool calls went through the door and were served
 
 
 class SameMomentKeyTest(unittest.TestCase):

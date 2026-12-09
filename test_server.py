@@ -3324,10 +3324,14 @@ class OriginOfFilesTest(_Base):
 
 
 class HeaderValuesInWarningsTest(_Base):
-    """The MCP package writes a header it refuses into its warning as it came. After build_mcp() that warning
-    has its fixed words only."""
+    """The MCP package writes a Host or Origin header it refuses into its warning as it came. After build_mcp()
+    such a warning has its fixed words only. (With the settings of this server the package does not make that
+    check at all; test_e2e.py shows that nothing is printed then. Here the check is switched on, to see the
+    filter work on what the package really writes.)"""
 
     MARK = "text/plain; boundary=SECRET-header-marker"
+    HOST = "secret-host-marker.test:8791"
+    ORIGIN = "https://o.test/?SECRET-origin-marker"
 
     def setUp(self):
         import io
@@ -3340,23 +3344,80 @@ class HeaderValuesInWarningsTest(_Base):
         self.logger.addHandler(self.handler)
         self.addCleanup(self.logger.removeHandler, self.handler)
 
-    @unittest.expectedFailure    # mcp 2 no longer writes this warning; what it does instead: the next commit
-    def test_the_real_check_of_the_package_prints_no_value(self):
+    @staticmethod
+    def _checking():
+        """The check of the package, switched on, with a list that our markers are not on."""
+        from mcp.server.transport_security import TransportSecuritySettings
+        return TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=["good.test:*"],
+                                         allowed_origins=["https://good.test"])
+
+    def _the_package_checks(self):
         from mcp.server.transport_security import TransportSecurityMiddleware
-        mw = TransportSecurityMiddleware()
+        mw = TransportSecurityMiddleware(self._checking())
+        self.assertFalse(mw._validate_host(self.HOST))
+        self.assertFalse(mw._validate_origin(self.ORIGIN))
+        self.assertFalse(mw._validate_host(None))
+        self.assertTrue(mw._validate_host("good.test:1") and mw._validate_origin("https://good.test"))
+        # A refused Content-Type had a warning with its value in 1.x. In 2.x it has no line at all.
         self.assertFalse(mw._validate_content_type(self.MARK))
         self.assertFalse(mw._validate_content_type(None))
         self.assertTrue(mw._validate_content_type("application/json"))
+        return self.stream.getvalue()
+
+    def test_the_real_check_of_the_package_prints_no_value(self):
+        printed = self._the_package_checks()
+        self.assertEqual(printed.splitlines(), ["Invalid Host header (value not shown)",
+                                                "Invalid Origin header (value not shown)",
+                                                "Missing Host header in request"])
+        self.assertNotIn("marker", printed.lower())
+
+    def test_without_the_filter_the_package_does_write_the_values(self):
+        """What the filter is there for, seen on the package as it is installed. When this fails, the package
+        has changed what it writes: look again at what the filter must cover (and at test_e2e.py)."""
+        kept = [f for f in self.logger.filters if isinstance(f, server._NoHeaderValues)]
+        self.assertEqual(len(kept), 1)
+        self.logger.removeFilter(kept[0])
+        self.addCleanup(self.logger.addFilter, kept[0])
+        printed = self._the_package_checks()
+        self.assertEqual(printed.splitlines(), [f"Invalid Host header: {self.HOST}",
+                                                f"Invalid Origin header: {self.ORIGIN}",
+                                                "Missing Host header in request"])
+
+    def test_requests_through_the_app_of_the_package_with_its_check_on(self):
+        """Real requests (no network) through an app of the package that does check Host and Origin: they are
+        refused, and the lines about it carry no value."""
+        from mcp.server.mcpserver import MCPServer
+        from starlette.testclient import TestClient
+        app = MCPServer("checking").streamable_http_app(stateless_http=True, json_response=True,
+                                                        transport_security=self._checking())
+        body = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        accept = {"accept": "application/json, text/event-stream"}
+        meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}}
+        with TestClient(app) as client:
+            for way in ({}, {"mcp-protocol-version": "2026-07-28", "mcp-method": "ping"}):
+                with self.subTest(way=way or "handshake"):
+                    payload = body | ({"params": {"_meta": meta}} if way else {})
+                    r = client.post("/mcp", json=payload, headers={**accept, **way, "host": self.HOST})
+                    self.assertEqual((r.status_code, r.text), (421, "Invalid Host header"))
+                    r = client.post("/mcp", json=payload, headers={**accept, **way, "host": "good.test:1",
+                                                                   "origin": self.ORIGIN})
+                    self.assertEqual((r.status_code, r.text), (403, "Invalid Origin header"))
+                    r = client.post("/mcp", json=payload, headers={**accept, **way, "host": "good.test:1",
+                                                                   "origin": "https://good.test"})
+                    self.assertNotIn(r.status_code, (421, 403))         # Host and Origin on the list pass the check
         printed = self.stream.getvalue()
-        self.assertEqual(printed.splitlines(), ["Invalid Content-Type header (value not shown)",
-                                                "Missing Content-Type header in POST request"])
-        self.assertNotIn("marker", printed)
+        self.assertEqual(printed.splitlines(), ["Invalid Host header (value not shown)",
+                                                "Invalid Origin header (value not shown)"] * 2)
+        self.assertNotIn("marker", printed.lower())
 
     def test_every_form_of_message_loses_its_value(self):
         for msg, args, want in (
                 (f"Invalid Host header: {self.MARK}", (), "Invalid Host header (value not shown)"),
                 (f"Invalid Origin header: https://x.test/?{self.MARK}", (), "Invalid Origin header (value not shown)"),
-                ("Invalid Content-Type header: %s", (self.MARK,), "Invalid Content-Type header (value not shown)"),
+                ("Invalid Origin header: %s", (self.MARK,), "Invalid Origin header (value not shown)"),
+                ("Invalid Content-Type header: %s", (self.MARK,),          # the form of 1.x: unknown to this version
+                 "A request was refused by a check of the MCP package (value not shown)"),
                 ("Missing Host header in request", (), "Missing Host header in request"),
                 ("Something new about %s", (self.MARK,),
                  "A request was refused by a check of the MCP package (value not shown)"),

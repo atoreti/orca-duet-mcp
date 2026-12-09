@@ -1484,14 +1484,19 @@ async def _await_wrap(tool: str, coro_fn, *a):
 
 
 class _NoHeaderValues(logging.Filter):
-    """The MCP package checks some headers of a request itself, after the door, and puts a header it refuses
-    into its warning as it came: `Invalid Content-Type header: <value>` (mcp/server/transport_security.py).
-    That line goes to the screen of the server. This filter keeps the fixed words and drops the value, so
-    nothing a client sent is printed. Messages without a value pass as they are; one in a form this version
-    does not know is replaced as a whole."""
+    """The MCP package checks some headers of a request itself, after the door. In two cases version 2.3.0
+    puts the header it refuses into a warning as it came: `Invalid Host header: <value>` and
+    `Invalid Origin header: <value>` (mcp/server/transport_security.py). Such a line goes to the screen of
+    the server. This filter keeps the fixed words and drops the value, so nothing a client sent in a header
+    is printed by that part of the package. A message without a value passes as it is; one in a form this
+    version does not know is replaced as a whole.
+
+    With the settings of this server the package writes neither line: both belong to its check of Host and
+    Origin, which build_app() turns off. A refused Content-Type, which 1.x wrote out with its value, gets
+    no line at all in 2.x. The filter is kept for the day the setting or the package changes."""
     LOGGER = "mcp.server.transport_security"
-    PLAIN = ("Missing Host header in request", "Missing Content-Type header in POST request")
-    WITH_VALUE = ("Invalid Host header", "Invalid Origin header", "Invalid Content-Type header")
+    PLAIN = ("Missing Host header in request",)
+    WITH_VALUE = ("Invalid Host header", "Invalid Origin header")
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
