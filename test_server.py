@@ -3108,6 +3108,127 @@ class FirstReadDocsTest(unittest.TestCase):
                 self.assertIn(ph, text)
 
 
+class ReleaseDocsTest(unittest.TestCase):
+    """What has to be true of the documents of a version that is published: its date, a private way to
+    report a weak point, and a "tested" list that says no more than what was run."""
+
+    HERE = Path(__file__).resolve().parent
+    _section = RemovalDocsTest._section
+    TESTED = {"README.md": ("## What has been tested", "Checked for version 0.1.1", "Checked with version 0.1.0",
+                            "Not checked yet:"),
+              "README.ja.md": ("## 確かめた範囲", "版 0.1.1 で確かめた", "版 0.1.0 で確かめ", "まだ確かめていない:")}
+
+    def _read(self, name):
+        return (self.HERE / name).read_text(encoding="utf-8")
+
+    def _tested(self, name):
+        """The three lists of "What has been tested": this version, the version before, not checked."""
+        heading, now, before, never = self.TESTED[name]
+        text = self._section(name, heading)
+        a, b, c = text.index(now), text.index(before), text.index(never)
+        self.assertLess(a, b)
+        self.assertLess(b, c)
+        return text[a:b], text[b:c], text[c:]
+
+    def test_the_changelog_has_this_version_with_its_date_on_top(self):
+        import re
+        heads = [ln for ln in self._read("CHANGELOG.md").split("\n") if ln.startswith("## ")]
+        self.assertRegex(heads[0], r"\A## " + re.escape(server.__version__) + r" \(\d{4}-\d{2}-\d{2}\)\Z")
+        for head in heads:
+            self.assertRegex(head, r"\A## \d+\.\d+\.\d+ \(\d{4}-\d{2}-\d{2}\)\Z")
+        dates = [h.split("(")[1] for h in heads]
+        self.assertEqual(dates, sorted(dates, reverse=True))        # newest first
+        self.assertNotIn("not released", self._read("CHANGELOG.md"))
+        last = re.search(r"(?m)^## Last run \((\d{4}-\d{2}-\d{2}), version ([\d.]+)[,)]",
+                         self._read("docs/prepublish-checklist.md"))
+        self.assertIsNotNone(last)                                  # the checklist was run for this version,
+        self.assertEqual(last.group(2), server.__version__)         # not before the date of its changelog entry
+        self.assertGreaterEqual(last.group(1) + ")", dates[0])
+
+    def test_the_security_policy_names_a_private_way_to_report(self):
+        import re
+        whole = self._read("SECURITY.md")
+        how = self._section("SECURITY.md", "## Reporting a vulnerability")
+        clone = re.search(r"git clone (https://github\.com/[\w.-]+/[\w.-]+?)\.git\n", self._read("README.md"))
+        self.assertIsNotNone(clone)
+        for ph in ("**Please do not describe a suspected vulnerability in a public issue, pull request or discussion.**",
+                   "Report it privately on GitHub", "the **Security** tab of this repository",
+                   "press **Report a vulnerability**", "<" + clone.group(1) + "/security>", "not public"):
+            with self.subTest(phrase=ph):
+                self.assertIn(ph, how)
+        self.assertLess(how.index("Please do not describe"), how.index("Report it privately"))
+        for gone in ("not set up yet", "MAINTAINER", "<!--", "Until a private way", "open a public issue",
+                     "wait for the maintainer"):
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, whole)
+        self.assertNotRegex(how, r"(?i)\b(e-?mail|mailto:)|@[\w-]+\.")       # no address to write to
+
+    def test_on_windows_the_off_command_is_typed_in_powershell(self):
+        """Git Bash turns `--set-path=/` into `--set-path=<its own folder>/` before the program gets it."""
+        says = {"README.md": ("### Stop exposing it", "**On Windows, type the `off` command in PowerShell, not in Git Bash.**",
+                              "Git Bash rewrites the `/` after\n  `--set-path=`", "before Tailscale gets it"),
+                "README.ja.md": ("### 外への道を閉じる", "**Windows では、`off` の命令を PowerShell で打ってください(Git Bash では打たない)。**",
+                                 "Git Bash は、`--set-path=` の後ろの `/` を", "Tailscale に渡す前に")}
+        for name, (heading, *phrases) in says.items():
+            text = self._section(name, heading)
+            with self.subTest(doc=name):
+                order = [text.index(ph) for ph in (RemovalDocsTest.OFF, *phrases)]
+                self.assertEqual(order, sorted(order))
+        self.assertIn("type the `off` command in PowerShell on Windows", self._read("CHANGELOG.md"))
+
+    def test_the_trial_on_the_real_path_is_told_as_it_was(self):
+        """One read call from the phone app, at a second path. Nothing more may stand under "checked"."""
+        says = {"README.md": ("- The real path on 2026-12-09, once and reading only:", "the claude.ai app on a phone",
+                              "(sending switched off)", "one\n  `list_needs_you` call succeeded",
+                              "not at the path `/` as in this README, but at a second path of port 443",
+                              '`"origin": null`', "(one call, one observation)", "typed in\n  PowerShell",
+                              "the entry at `/` was still there"),
+                "README.ja.md": ("- 本番の道(2026-12-09。1回、読むだけ):", "スマホの claude.ai のアプリ", "(送信は切)",
+                                 "`list_needs_you` を1回呼んで成功した", "この README の形(道 `/`)ではなく、443 番の2本めの道",
+                                 '`"origin": null`', "(呼び出し1回、観察1回)", "PowerShell で打つと", "`/` の1件は残っていた")}
+        left = {"README.md": ("`show_item`, sending a question and receiving a reply", "the door\n  lock after wrong keys",
+                              "claude.ai in a browser or in the desktop app", "with\n  the server at the path `/`",
+                              "with the command as it is written in \"Stop exposing it\", for the path `/`",
+                              "in a Windows shell other than PowerShell", "what Tailscale does with the rewritten value was not looked at",
+                              "is a single call from the phone app", "before version\n  0.1.1 was pushed",
+                              "but it has not run yet"),
+                "README.ja.md": ("`show_item`、問いを送る事と返事の受け取り", "違う鍵の後の締め出し", "ブラウザと PC 用のアプリの claude.ai",
+                                 "サーバーを道 `/` に置くこの README の形", "節に書いたとおりの命令で、道 `/` を閉じる操作",
+                                 "PowerShell 以外の端末での Tailscale の命令", "書き換わった値を Tailscale がどう扱うかは見ていません",
+                                 "スマホのアプリからの呼び出し1回の分", "版 0.1.1 を GitHub へ送る前", "まだ1回も動かしていません")}
+        tools = ("show_item", "ask_orchestrator", "wait_reply", "read_replies")
+        for name in self.TESTED:
+            now, before, never = self._tested(name)
+            trial = now[now.index(says[name][0]):]
+            with self.subTest(doc=name):
+                order = [trial.index(ph) for ph in says[name]]
+                self.assertEqual(order, sorted(order))
+                for tool in tools:                                  # only the one tool that was called
+                    self.assertNotIn(tool, trial)
+                for ph in left[name]:
+                    self.assertIn(ph, never)
+                # each claim stands in one list only: what was repeated for this version left the older list
+                self.assertEqual((now.count("Git Bash"), before.count("Git Bash")), (1, 0))
+                self.assertNotIn("1.106.4", trial)                  # the Tailscale version of the trial was not noted
+                listed, opened, untried = {
+                    "README.md": ("`list_needs_you` passed it on with the status `needs_you`", "It was\n  not opened with `show_item`",
+                                  "opening a\n  real item in the needs-you state with its question"),
+                    "README.ja.md": ("`list_needs_you` はそれを状態 `needs_you` のまま返した", "その項目は `show_item` で開いていない",
+                                     "判断待ちの状態にある本物の項目を、その問いと一緒に開く事")}[name]
+                self.assertLess(now.index(listed), now.index(opened))     # listed in a live run; never opened
+                self.assertLess(now.index(opened), now.index("decisions"))
+                self.assertIn(untried, never)
+        for name, gone in (("README.md", ("no\n  record from the real route has been looked at yet",
+                                          "the repository was not public", "- The real path (claude.ai → Funnel → Orca) with version 0.1.1.")),
+                           ("README.ja.md", ("本番の道の記録はまだ誰も見ていません", "リポジトリはまだ公開していない",
+                                             "- 版 0.1.1 での本番の道(claude.ai → Funnel → Orca)。"))):
+            for ph in gone:
+                self.assertNotIn(ph, self._read(name))
+        log = self._read("CHANGELOG.md")
+        self.assertIn("One of them was run for this version, once", log)
+        self.assertNotIn("They were not run for this version", log)
+
+
 class OriginOfFilesTest(_Base):
     """What the READMEs give as the way to tell this tool's files, and the reason they give for looking,
     checked against what the code really writes."""

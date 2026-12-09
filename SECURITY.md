@@ -12,13 +12,9 @@ Only the newest release gets fixes. `python server.py --version` prints the vers
 
 **Please do not describe a suspected vulnerability in a public issue, pull request or discussion.**
 
-Private way to report: **not set up yet.**
-<!-- MAINTAINER: decide the private channel before publishing this file, then replace the line above.
-     For example, turn on "Private vulnerability reporting" in this repository's settings and write:
-     "Use the 'Report a vulnerability' button on the Security tab of this repository." -->
-
-Until a private way is listed here, open a public issue that says only "I would like to report a security
-problem privately" (no details), and wait for the maintainer to answer with a way to send the details.
+Report it privately on GitHub: open the **Security** tab of this repository
+(<https://github.com/atoreti/orca-duet-mcp/security>) and press **Report a vulnerability**. The form asks you
+to log in to GitHub. What you write there is not public: it goes to the maintainer.
 
 A useful report says:
 

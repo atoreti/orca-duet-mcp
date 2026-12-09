@@ -67,21 +67,24 @@ Steps nobody has run are listed under "Not checked yet".
 
 `LICENSE` is MIT. Copyright holder: atoreti.
 
-## Last run (2026-12-06, version 0.1.0, the commit that was published)
+## Last run (2026-12-09, version 0.1.1, the commit that holds this table)
 
 | Check | Result |
 |---|---|
-| Private word list (36 words: user name, computer name, tailnet, e-mail, account names, real bot names, real message ids and terminal handles, private project names, absolute user paths) over every file git would publish | 0 hits (only the generic example path in this checklist) |
-| Same word list over the whole history (`git log -p --all`; the history is one commit) | 0 hits (only the same example line) |
+| Private word list (32 words: user name, computer name, tailnet, e-mail, real bot names and bot ids, private project names, absolute user paths), counted with `grep` and again with a second program over every file git would publish (17 files) | 0 personal hits. What matched is generic: the example path in this checklist, `/home/you/` in the sample start screen, and `%LOCALAPPDATA%` / `"AppData"` in the place where orca is looked for |
+| Same word list over the whole history (`git log -p --all`: 18 commits, messages included) | 0 personal hits (the same generic lines) |
 | Names in the history | only `Claude <noreply@anthropic.com>` |
-| Internal notes (task ids, decision numbers, private document names) | 0 hits |
-| Real key strings (the key of the private setup and the key made for the live trial) in any file | 0 hits |
-| `.gitignore` covers key / logs / sent list / local config / `.venv` | yes |
-| Unit tests | 50 passed |
-| Each safeguard broken on purpose: 16 variants (lockout, counting rules, send cap, config loading, gate) and 10 for error text reaching Claude | every variant made the tests fail (run again on this version). The 2 variants for test isolation were run on an earlier commit with the same `server.py` and `test_server.py` |
-| Error text shown to Claude | fixed message and error id only; full text only in the local `errors.log` |
-| Live read-only check against a real Orca (`check_live.py`, temporary key, port 8792, nothing sent) | 401 for no key / wrong key / key in URL, 200 for the right key, read tools returned items |
-| Live trial over the real path (claude.ai → Tailscale Funnel → Windows → Orca), set up from this README only | see "What has been tested" in the README |
-| Clean clone with no Git/GitHub login, fresh virtual environment from `requirements.txt` + `constraints.txt` (Python 3.12), in Git Bash and in PowerShell | installs and tests pass (from the local repository, before publishing) |
-| Clone from GitHub without login, install as in the README, run the tests | done right after publishing; not part of this commit |
-| Copyright holder in `LICENSE` | atoreti |
+| Internal notes (task ids, decision numbers, private document names), ids that look real, e-mail addresses, `ts.net` names | 0 hits. Every id, address and machine name is made up (`11111111-2222-...`, `msg_aaaaaa111`, `my-pc.example-tailnet`) |
+| Real key string in any file | left to the person who publishes: this run was not allowed to read the key file. A search for key-shaped strings (43 or more URL-safe characters) in the files and the history found only test names |
+| `.gitignore` covers key / logs / sent list / local config / `.env` / `.venv` (`git check-ignore`) | yes; `git status --ignored` lists only `.venv/` and `__pycache__/` |
+| Unit and end-to-end tests (Windows 11, Python 3.12) | 289 passed |
+| Each new check of this commit broken on purpose (the security policy, the date in the changelog, the PowerShell note, the wording of the trial on the real path) | 67 variants: every one made the tests fail |
+| Safeguards broken on purpose | not run again: `server.py` is the same as when the variants listed under "What has been tested" in the README were run |
+| Live read-only check against a real Orca (`check_live.py`) | 16 checks passed with Orca 1.4.299 (temporary key and config, port 8795, six bots, nothing sent): 401 for no key / wrong key / key in URL, 200 for the right key, the lists were read (five open items, at least one of them needing an answer), one waiting item was opened |
+| Live trial over the real path with this version (claude.ai phone app → Tailscale Funnel → Windows → Orca) | one `list_needs_you` call, reading only; see "What has been tested" in the README, also for what was not tried |
+| Clean clone with no Git/GitHub login, fresh virtual environment from `requirements.txt` + `constraints.txt` (Python 3.12), in Git Bash and in PowerShell | installs and tests pass (289 in each; cloned from the local repository, before publishing) |
+| Clone from GitHub without login, install as in the README, run the tests; the result of the workflow | after publishing; not part of this commit |
+| README claims | the statements changed in this commit were held against the record of the trial (one line of `calls.log`) and against what was run here; the older statements were not checked again |
+| `CHANGELOG.md` | entry `0.1.1 (2026-12-09)` |
+| Private way to report in `SECURITY.md` | "Report a vulnerability" on the Security tab. Opened without logging in on 2026-12-09: the Security page of the repository opens and shows that button; the form behind it asks for a GitHub login. No report was sent as a trial |
+| Copyright holder in `LICENSE` | atoreti (MIT) |

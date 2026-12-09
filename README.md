@@ -345,6 +345,9 @@ tailscale funnel status      # must no longer show a line that ends in 127.0.0.1
 - **Keep `--set-path=/` in the command.** Without a path, `off` takes everything Tailscale serves on port 443
   and asks only when there is more than one path. If this tool's entry were already gone and a single entry
   of another use were left, it would be removed without a question.
+- **On Windows, type the `off` command in PowerShell, not in Git Bash.** Git Bash rewrites the `/` after
+  `--set-path=` into the path of a folder on your disk before Tailscale gets it, so the command no longer
+  names the path you mean.
 - If you exposed the server in another way (another `port` in your settings, another HTTPS port, another
   path), the line shows your values: check the line with them, and use them in the command.
 - **Stopping the server does not close the way in.** `tailscale funnel --bg 8791` keeps running in the
@@ -686,8 +689,10 @@ Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
   that were waiting could be opened with `show_item`; items that were done or in progress were refused;
   bots with nothing waiting gave an empty list. The states come back spelled `waiting`, `in_progress`, `done`
   and `needs_you`. No item was in the needs-you state at the time, so that spelling was seen only in the
-  history of items, not on a live item. For the same reason the decisions of a live question were not seen
-  passing through the server: their form is taken from Orca's own program.
+  history of items, not on a live item. In a later run of `check_live.py` (2026-12-09, every check passed)
+  one bot had an item in that state, and `list_needs_you` passed it on with the status `needs_you`. It was
+  not opened with `show_item` (the item the check opened was a waiting one), so the decisions of a live
+  question were not seen passing through the server: their form is taken from Orca's own program.
 - The limit to items that need you or are waiting, the checks of Orca's answers and the data-not-instructions
   note, each broken on purpose (19 variants): every variant made the tests fail.
 - The changes to sending and reply checking, each broken on purpose (14 variants: the Orca-terminal check, the
@@ -722,13 +727,23 @@ Checked for version 0.1.1 (Windows 11, Python 3.12, mcp 1.30.0, uvicorn 0.55.0):
   key file or config file that cannot be used, the form of `host`), each broken on purpose (109 variants):
   every variant made the tests fail. Starts at the same moment were tried with 8 threads and with 6 processes.
 - `pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-09.
+- A fresh clone of this version (from a local copy, without any Git or GitHub login), installed into a new
+  virtual environment from `requirements.txt` and `constraints.txt`, passes the tests (in Git Bash and in
+  PowerShell).
+- The real path on 2026-12-09, once and reading only: the claude.ai app on a phone → Tailscale Funnel → a
+  Windows PC with this version (sending switched off) → a real Orca. The connector could be added, and one
+  `list_needs_you` call succeeded: it reported that nothing needed you, which was the state of Orca at that
+  time. The server was not at the path `/` as in this README, but at a second path of port 443, added for the
+  trial next to an entry at `/` that was already there.
+- The line of that call in `calls.log` has `"origin": null`: the request came without an `Origin` header
+  (one call, one observation).
+- After the trial, an `off` with `--https=443` and a `--set-path=` that named the added path, typed in
+  PowerShell, removed that path, and the entry at `/` was still there.
 
 Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, Orca 1.4.291, mcp 1.30.0, uvicorn 0.55.0):
 
 - Unit tests (`test_server.py`), also with `ORCA_DUET_*` variables set to unusual values.
 - Each safeguard broken on purpose makes the unit tests fail (lockout, counting rules, send cap, config loading, command gate).
-- A fresh copy installed into a new virtual environment from `requirements.txt` and `constraints.txt`, without any Git or GitHub login
-  (in Git Bash and in PowerShell), passes the tests.
 - `check_live.py` (the 0.1.0 form) against a real Orca: 401 for no key / wrong key / key in URL, 200 for the right key,
   the read tools return real items. Nothing was sent.
 - The real path on 2026-12-06: Claude in claude.ai (Duet) → Tailscale Funnel (1.106.4) → a Windows PC → Orca,
@@ -747,30 +762,37 @@ Not checked yet:
   `.github/workflows/tests.yml` is written to run the tests there, but it has not run yet; even when it passes,
   it shows only that the Python side works, not the connection to a real Orca.
 - Python 3.11, 3.13 and 3.14 (the same workflow covers them).
-- The real path (claude.ai → Funnel → Orca) with version 0.1.1.
-- Sending with version 0.1.1 against a real Orca (only the fake orca was used for sending), and a real item
-  in the needs-you state with its question.
+- Over the real path with version 0.1.1: `show_item`, sending a question and receiving a reply, the door
+  lock after wrong keys, claude.ai in a browser or in the desktop app, and the layout of this README with
+  the server at the path `/`. The trial above was one `list_needs_you` call from the phone app.
+- Sending with version 0.1.1 against a real Orca (only the fake orca was used for sending), and opening a
+  real item in the needs-you state with its question.
 - Tailscale versions other than 1.106.4.
-- Turning Funnel off. The commands in "Stop exposing it" (`tailscale funnel --https=443 --set-path=/ off`,
+- Turning Funnel off with the command as it is written in "Stop exposing it", for the path `/`. An `off`
+  that names a path was run once, with another path (see above). The rest of what "Stop exposing it" says
+  (`tailscale funnel --https=443 --set-path=/ off`,
   that `off` without a path takes every path of the port and asks only when there are several, that `off`
   does not look at the destination, that adding an entry replaces one at the same path, that Funnel is on for a whole
   port, what `reset` clears, the `No serve config` line of an empty status, and the `To disable the proxy` line
-  after `funnel --bg`) were taken from Tailscale's documentation and from the source of version 1.106.4; they were not run
+  after `funnel --bg`) was taken from Tailscale's documentation and from the source of version 1.106.4; it was not run
   for this version. The form of the status line and that `tailscale funnel status` and
   `tailscale serve status` list the same entry were seen on one computer.
+- The Tailscale commands in a Windows shell other than PowerShell. That Git Bash rewrites the value after
+  `--set-path=` was seen; what Tailscale does with the rewritten value was not looked at.
 - The steps in "Replacing the key" as a whole, against claude.ai. That a running server keeps the old key and
   that a restarted one accepts only the new key is covered by a test; deleting and re-adding the connector was
   done for 0.1.0, not for this version.
 - The new counting of wrong keys against claude.ai itself. That claude.ai repeats the *same* key was seen
   with 0.1.0; that such a connector no longer locks the door is tested with our own requests only.
-- Whether requests from claude.ai carry an `Origin` header, and which. 0.1.1 records it in `calls.log`; no
-  record from the real route has been looked at yet.
+- Whether requests from claude.ai ever carry an `Origin` header, and which. The one record from the real
+  route (above) is a single call from the phone app.
 - `--check` on macOS and Linux. With a `host` other than `127.0.0.1` it was run with an address no computer
   has (`192.0.2.1`), where it must fail without connecting; a second address of the same computer and a real
   other computer were not tried.
-- `read_replies` through claude.ai (it was not called during the test above). The example wordings in
+- `read_replies` through claude.ai (it was not called in any of the trials above). The example wordings in
   "Try it" were not tried in exactly those words.
-- Cloning from GitHub (the repository was not public when this was written).
+- Cloning this version from GitHub, and the run of the workflow there (this was written before version
+  0.1.1 was pushed).
 
 ## Why the numbers
 

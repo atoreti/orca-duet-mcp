@@ -8,7 +8,7 @@ To upgrade: stop the server, replace the files of this folder with the new versi
 pinned packages again (`python -m pip install -r requirements.txt -c constraints.txt` with the Python of your
 virtual environment), start the server. Your key, config file and sent list are kept; they live in `state_dir`.
 
-## 0.1.1 (not released yet)
+## 0.1.1 (2026-12-09)
 
 ### Added
 
@@ -18,7 +18,8 @@ virtual environment), start the server. Your key, config file and sent list are 
 - A GitHub Actions workflow that runs the tests on Windows, macOS and Linux with Python 3.11 to 3.14, and checks
   every pinned package for known vulnerabilities (`pip-audit`) on each change and once a week.
 - Dependabot settings that watch the pinned packages and the workflow's actions.
-- `SECURITY.md` (how to report a weak point) and this changelog.
+- `SECURITY.md` (how to report a weak point: privately, with **Report a vulnerability** on the Security tab
+  of the repository on GitHub) and this changelog.
 - `python server.py --check`: looks at the settings, the orca command, the list of each configured bot, the
   key file and the port, prints one line each and ends with exit code 0 (nothing to fix), 1 (something to fix)
   or 2 (the settings could not be read). It only reads, does not make a key and does not start the server.
@@ -195,8 +196,12 @@ virtual environment), start the server. Your key, config file and sent list are 
   so the name does not tell) and to leave what cannot be told, also a `key` or a `.venv` that was there
   before; the tool's own folder is deleted only when it holds nothing else. The settings table and `config.example.toml` now say to give `state_dir` a folder of
   its own.
+- "Stop exposing it" now says to type the `off` command in PowerShell on Windows: Git Bash rewrites the `/`
+  after `--set-path=` into a folder path before Tailscale gets it.
 - The Tailscale commands in these sections were taken from Tailscale's documentation and the source of
-  version 1.106.4. They were not run for this version (see "What has been tested").
+  version 1.106.4. One of them was run for this version, once: an `off` that names a path (another path
+  than `/`) removed that path and left the other entry of the port. The rest was not run (see "What has
+  been tested").
 
 ## 0.1.0 (2026-12-06)
 
