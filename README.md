@@ -136,9 +136,10 @@ Those vulnerabilities concern installing packages; the running server does not u
 
 **Coming from version 0.1.1 or earlier: install the packages again.** Up to 0.1.1 the server was written for
 the MCP package 1 (`mcp` 1.x). The code after 0.1.1 is written for the MCP package 2 (`mcp` 2.x) and runs
-with that one only. After you replace the files of this folder, stop the server, type the two `pip` lines for
-your system above once more (they put the new pinned packages into the virtual environment you already have),
-and start the server again. If you leave that out, the server does not start and says
+with that one only. Do it in this order: stop the server, replace the files of this folder with the new
+version, type the two `pip` lines for your system above once more (they put the new pinned packages into the
+virtual environment you already have), and start the server again. If you leave the `pip` lines out, the
+server does not start and says
 `Could not start: this version of the server needs the package mcp 2.x; the one installed here is 1.30.0.`
 followed by the command to type; `python server.py --check`, run with the Python of the virtual environment,
 says the same in its `packages` line. The key, the config file and the files in `state_dir` are used as they
@@ -560,8 +561,12 @@ before use, and use the server at your own responsibility (see also the no-warra
   [Replacing the key](#replacing-the-key): close Funnel, stop the server, `python server.py --new-key`, start
   again, re-add the connector. The order matters: `--new-key` alone changes only the key file, and a server
   that keeps running goes on accepting the old key.
-- **What it stores** (in `state_dir`, outside this folder by default): the key; `calls.log` with one line per
-  request: time, tool name, success, and for failures a short reason code `note` (no key, no message text).
+- **What it stores** (in `state_dir`, outside this folder by default): the key; `calls.log` with one line for
+  each request the door refused and one for each call that reached one of the five tools: time, tool name,
+  success, and for failures a short reason code `note` (no key, no message text). A request that passed the
+  key and ended before a tool leaves no line: a request for the list of tools, a protocol version that does
+  not fit, a tool the server does not have, arguments the MCP package refused. So a missing line does not
+  show that nothing arrived.
   For a tool call that passed the key it also has `origin`, which is one of five things: `null` when the
   request carried no `Origin` header; `""` for an empty one; `"null"` for the word `null`; the value itself
   when it is a plain origin (scheme, host and maybe a port from 1 to 65535, at most 80 characters, such as
@@ -636,7 +641,7 @@ Remove only what this tool added: the one Funnel entry, the connector, and the f
    | File | What it is | How to tell that it is this tool's |
    |---|---|---|
    | `key` | The key | The file does not tell: the server uses a `key` that was already there. It is this tool's only when no `key` was in that folder before the first start (then it is one line of 64 characters: letters, digits, `-`, `_`) |
-   | `calls.log` | One line per request (time, tool name, success, a short reason) | Every line is a JSON object that starts with `{"at": "<time>", "tool": "`, and `tool` is one of the five tool names or `(auth)` |
+   | `calls.log` | One line per request the door refused and per call that reached a tool (time, tool name, success, a short reason) | Every line is a JSON object that starts with `{"at": "<time>", "tool": "`, and `tool` is one of the five tool names or `(auth)` |
    | `errors.log` | Full text of errors (may contain local paths) | Every line is a JSON object with the four fields `at`, `tool`, `id` and `detail` |
    | `sent.jsonl` | Ids of the questions sent, the sending terminal and the time | Every line is a JSON object with the three fields `id` (`msg_...`), `handle` (`term_...`) and `at` |
    | `config.toml` | Your settings, if you made the file (default place: the same folder; otherwise where `--config` or `ORCA_DUET_CONFIG` points) | You made it yourself |
@@ -715,8 +720,8 @@ Checked with the MCP package 2 (the code after 0.1.1; Windows 11, Python 3.12, m
 These are automatic tests on one computer and our own requests to the server; no claude.ai, no Tailscale and
 no real Orca took part:
 
-- Unit tests (`test_server.py`) and end-to-end tests with a fake orca (`test_e2e.py`): 245 and 97
-  tests, all passed and none skipped, on 2026-12-09. They were run in two virtual environments: one made from
+- Unit tests (`test_server.py`) and end-to-end tests with a fake orca (`test_e2e.py`): 257 and 107
+  tests, all passed and none skipped, on 2026-12-10. They were run in two virtual environments: one made from
   `requirements.txt` and `constraints.txt` alone (its `pip freeze` is the list in `constraints.txt`), and
   one that held the packages of 0.1.1 and had the pinned packages installed again on top.
 - Both ways a client can talk to a server on the MCP package 2, at the same address: the one that starts
@@ -724,16 +729,24 @@ no real Orca took part:
   request stands alone (our own requests). The end-to-end tests of the tools, of sending, of the `Origin`
   record, of a start outside an Orca terminal and of the send limit run once for each way.
 - What the server says about itself in both ways: its own version, and that nothing in it changes while it
-  runs. A request for the stream that stays open (`subscriptions/listen`) is answered with "method not
-  found"; every answer is one JSON body.
+  runs. A result (the list of tools, the result of a tool call) is one JSON body, and no answer is a stream
+  that stays open: a request for that stream (`subscriptions/listen`) is answered with "method not found"
+  when the client accepts a stream. Not every answer has a body: an accepted notification is answered with
+  an empty 202, and in the newer way a request whose `Accept` header does not fit gets an empty 406, a GET
+  or DELETE an empty 405.
 - A start with the MCP package 1 still installed (tried by hand with the real server process, and in the
   unit tests with the installed version replaced): it ends with exit code 1 and the `Could not start` line
   of [Install](#install), and makes no key and no state folder. `--check` with a Python that has no packages
   gives a `note` in its `packages` line, not a `FAIL`.
-- Calls at the same moment (the MCP package 2 runs each tool call on a thread of its own; the MCP package 1
-  ran them one after the other): of 8 sends at once with a limit of 3, three go out and five are refused;
-  6 calls at once each keep their own `Origin` in `calls.log`; and with 8 threads writing at once no line of
-  `calls.log`, `errors.log` or `sent.jsonl` is lost.
+- Calls at the same moment. The MCP package 2 runs a tool that is a plain function on a worker thread, so
+  calls of `list_needs_you`, `show_item`, `read_replies` and `ask_orchestrator` can overlap (with the MCP
+  package 1 one such call held up the next; `wait_reply` is an asynchronous function, and how it waits was
+  not changed). Of 8 sends at once with a limit of 3, half of them through each way of talking, three are
+  accepted and five are refused; each accepted answer names an id of its own, the fake orca and `sent.jsonl`
+  hold these three ids, and each id leads to the reply to its own question. 6 calls at once each keep their
+  own `Origin` in `calls.log`. With 8 threads of one server process writing at once, no line of `calls.log`,
+  `errors.log` or `sent.jsonl` is lost; two servers that share one `state_dir` were not tried, and the lock
+  that keeps the lines whole does not reach across processes.
 - Header values and the screen. Requests with a marked value in a header (`Content-Type`, `Accept`, `Host`,
   `Origin`, `User-Agent`, `Referer`, `Cookie`, `Mcp-Session-Id`, `MCP-Protocol-Version` and others; 16
   requests in the test) were sent to the real server process with the right key, in both ways: no marked
@@ -758,9 +771,14 @@ no real Orca took part:
   by hand put their marked value on the screen. The answers to the caller are as the package gives them: 25
   of the 170 repeat the marked value to the one who sent it.
 - The changes for the MCP package 2, each broken on purpose (63 variants: the settings that keep every
-  answer one JSON body, the version and the capabilities the server reports, the check of the installed
+  result one JSON body, the version and the capabilities the server reports, the check of the installed
   package, the lock around the log files, the filter for header values, the wording of these documents, ...):
   every variant made the tests fail.
+- The fixes after a review of that code (2026-12-10), each broken on purpose (83 variants: the filter for what
+  a caller sends, the answers to versions that do not fit, the checks of sends at the same moment, the lock
+  and the files of the fake orca, the wording of these documents, ...): 82 made the tests fail. The one that
+  did not takes a second guard away from the fake orca (the lock of a reader), while the first (a file is
+  replaced in one step) still holds.
 - `pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-09.
 - The list of packages for Windows, Linux and macOS with Python 3.11, 3.12, 3.13 and 3.14 was worked out
   with a resolver (12 combinations): each gives the versions in `constraints.txt` (`pywin32` on Windows

@@ -404,7 +404,7 @@ class DoorNotices:
     who started it sees why claude.ai cannot connect without opening calls.log.
 
     A line holds the time, how many requests, and one of five fixed phrases. Never the key, the URL, a header
-    or a body. calls.log still has one line per request.
+    or a body. calls.log still has one line for each request the door refused.
 
     Strangers knocking must not make the screen scroll away, so only these are printed:
     - a lockout: at once, always;
@@ -1699,7 +1699,7 @@ def build_mcp():
         version=__version__,
         # This server has five fixed tools and nothing that changes while it runs. With this set to False it
         # says so (listChanged and subscribe are false), and it does not open the stream that stays open
-        # (subscriptions/listen): every answer is one JSON body.
+        # (subscriptions/listen): a result is one JSON body, never a stream.
         subscriptions=False,
         instructions=(f"Reads the open items of Orca bots on the owner's computer and sends questions to the bot "
                       f"\"{orch}\". After ask_orchestrator, look at \"status\" in the result first. Only when it "

@@ -32,13 +32,23 @@ Changes that are in the repository after 0.1.1. The version number and the date 
   it was the version of the MCP package ("1.30.0").
 - At the same address (`/mcp`) the MCP package 2 also serves a newer way of talking, in which each request
   stands alone (protocol version 2026-07-28), next to the one that starts with a handshake. Both pass the
-  same door (the key and the lockout) and reach the same five tools. In the newer way, too, every answer is
-  one JSON body: the server reports that nothing in it changes while it runs, and does not serve the stream
-  that stays open (`subscriptions/listen` is answered with "method not found").
-- Tool calls can now be inside the server at the same moment (the MCP package 2 runs each on a thread of its
-  own; with the MCP package 1 one call waited for the one before). The lines of `calls.log`, `errors.log`
-  and `sent.jsonl` are written one at a time, so that none is lost; the send limit holds for sends at the
-  same moment.
+  same door (the key and the lockout) and reach the same five tools. In the newer way, too, a result (the
+  list of tools, the result of a tool call) is one JSON body, and no answer is a stream that stays open: the
+  server reports that nothing in it changes while it runs, and
+  `subscriptions/listen` is answered with "method not found". Not every answer has a body: an accepted
+  notification is answered with an empty 202, and in the newer way a request whose `Accept` header does not
+  fit gets an empty 406, a GET or DELETE an empty 405.
+- Calls of the four tools that are plain functions (`list_needs_you`, `show_item`, `read_replies`,
+  `ask_orchestrator`) can now be inside the server at the same moment: the MCP package 2 runs such a tool on
+  a worker thread, where with the MCP package 1 one such call held up the next. `wait_reply` is an
+  asynchronous function, and how it waits was not changed. The writers of one server process add their lines
+  to `calls.log`, `errors.log` and `sent.jsonl` one at a time, so that none is lost (two servers that share
+  one `state_dir` are not covered by this); the send limit holds for sends at the same moment, through both
+  ways of talking together.
+- `calls.log` was described as "one line per request". It has one line for each request the door refused and
+  one for each call that reached one of the five tools. A request that passed the key and ended before a
+  tool (the list of tools, a protocol version that does not fit, a tool the server does not have, arguments
+  the MCP package refused) leaves no line; the README now says so.
 - Header values on the screen. The MCP package 2 no longer writes a warning for a refused `Content-Type`
   (the request is still refused). It can write two warnings with a header value in them,
   `Invalid Host header` and `Invalid Origin header`, and only when its own check of those headers is

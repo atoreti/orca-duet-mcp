@@ -1415,6 +1415,71 @@ class SingleRequestWayTest(_Live):
             urllib.request.urlopen(req, timeout=15)
         self.assertEqual(cm.exception.code, 405)
 
+    def _answer(self, way, message, accept="application/json, text/event-stream", method="POST"):
+        """One request with the right key: (status, content type, body). `message` gets the envelope and the
+        headers of the single-request way when `way` is "single"."""
+        import http.client
+        headers = {"authorization": "Bearer " + self.srv.key, **({"accept": accept} if accept else {})}
+        if way == "single":
+            headers["mcp-protocol-version"] = SINGLE
+        body = None
+        if message is not None:
+            if way == "single":
+                message = {**message, "params": {**message.get("params", {}), "_meta": ENVELOPE}}
+                name = message["params"].get("name")
+                headers |= {"mcp-method": message["method"], **({"mcp-name": name} if name else {})}
+            headers["content-type"] = "application/json"
+            body = json.dumps(message).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.port, timeout=15)
+        try:
+            conn.request(method, "/mcp", body=body, headers=headers)
+            r = conn.getresponse()
+            kind = r.getheader("content-type")
+            self.assertFalse((kind or "").startswith("text/event-stream"), kind)        # never a stream
+            return r.status, kind, r.read().decode("utf-8")
+        finally:
+            conn.close()
+
+    def test_a_result_is_one_json_body_and_some_answers_have_no_body(self):
+        """What the READMEs say about the form of the answers. A result (the list of tools, the result of a
+        tool call) is one JSON body in both ways in, whether or not the client also accepts a stream. Not every
+        answer is JSON: an accepted notification has no body, and the single-request way refuses an `Accept`
+        that does not fit, a GET and a DELETE with no body either."""
+        tools = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        show = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "show_item", "arguments": {"bot": LEAD, "number": 1}}}
+        note = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        listen = {"jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen",
+                  "params": {"notifications": {"toolsListChanged": True}}}
+        for way in ("handshake", "single"):
+            for accept in ("application/json, text/event-stream", "application/json"):
+                for what, message in (("the list of tools", tools), ("a tool call", show)):
+                    with self.subTest(way=way, accept=accept, result=what):
+                        status, kind, body = self._answer(way, message, accept)
+                        self.assertEqual((status, kind), (200, "application/json"))
+                        self.assertIn("result", json.loads(body))
+                with self.subTest(way=way, accept=accept, answer="an accepted notification"):
+                    status, _, body = self._answer(way, note, accept)
+                    self.assertEqual((status, body), (202, ""))
+        refusal = "Not Acceptable: Client must accept application/json"
+        for accept in ("text/event-stream", "text/plain", None):
+            with self.subTest(accept=accept):
+                for message in (tools, show, note):
+                    # the single-request way: no body; the way with the handshake: an error in JSON
+                    self.assertEqual(self._answer("single", message, accept), (406, None, ""))
+                    status, kind, body = self._answer("handshake", message, accept)
+                    self.assertEqual((status, kind, json.loads(body)["error"]["message"]), (406, "application/json", refusal))
+        # the stream that stays open: "method not found" for a client that accepts a stream, and the empty
+        # 406 for one that does not
+        status, kind, body = self._answer("single", listen)
+        self.assertEqual((status, kind, json.loads(body)["error"]["code"]), (404, "application/json", -32601))
+        self.assertEqual(self._answer("single", listen, "application/json"), (406, None, ""))
+        self.assertEqual(self._answer("single", None, "text/event-stream", "GET"), (405, None, ""))
+        self.assertEqual(self._answer("single", None, None, "DELETE"), (405, None, ""))
+        status, kind, body = self._answer("handshake", None, None, "DELETE")
+        self.assertEqual((status, kind), (405, "application/json"))
+        self.assertIn("error", json.loads(body))
+
 
 class SameMomentCallsTest(_Live):
     """Calls that are inside the server at the same moment. With the MCP package 2 a tool that is a plain

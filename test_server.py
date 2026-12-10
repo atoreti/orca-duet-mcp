@@ -3172,7 +3172,8 @@ class ReleaseDocsTest(unittest.TestCase):
         says = {"README.md": (f"Windows 11, Python 3.12, mcp {mcp}, uvicorn {uvicorn}",
                               "no claude.ai, no Tailscale and\nno real Orca took part",
                               "all passed and none skipped", "`requirements.txt` and `constraints.txt` alone",
-                              "Both ways a client can talk", "(`subscriptions/listen`) is answered with \"method not\n  found\"",
+                              "Both ways a client can talk",
+                              "(`subscriptions/listen`) is answered with \"method not found\"\n  when the client accepts a stream",
                               "A start with the MCP package 1 still installed", "Calls at the same moment",
                               "Header values and the screen", "each broken on purpose",
                               "`pip-audit` over `constraints.txt`: no known vulnerabilities",
@@ -3251,12 +3252,12 @@ class ReleaseDocsTest(unittest.TestCase):
         self.assertTrue(said.startswith(quoted.strip("`")), said)
         says = {"README.md": ("\n## Install\n", "\n## Configure\n",
                               "**Coming from version 0.1.1 or earlier: install the packages again.**",
-                              "type the two `pip` lines for\nyour system above once more", quoted,
+                              "type the two `pip` lines for your system above once more", quoted,
                               "says the same in its `packages` line",
                               "The key, the config file and the files in `state_dir` are used as they\nare",
                               "has not been tried with claude.ai yet"),
                 "README.ja.md": ("\n## 入れ方\n", "\n## 設定\n", "**版 0.1.1 以前から替える人は、部品を入れ直してください。**",
-                                 "上の自分の OS の `pip` の2行をもう一度打ち", quoted, "`packages` の行で同じ事を知らせます",
+                                 "上の自分の OS の `pip` の2行をもう一度打つ", quoted, "`packages` の行で同じ事を知らせます",
                                  "鍵・設定ファイル・`state_dir` の中のファイルは、そのまま使います",
                                  "claude.ai からまだ試していない")}
         rows = {"README.md": ("| `settings` |", "| `packages` |", "is a `FAIL` with the command that installs the pinned packages again",
@@ -3311,6 +3312,84 @@ class ReleaseDocsTest(unittest.TestCase):
         for name in ("README.md", "README.ja.md"):      # the entry stands in the list for the MCP package 2
             self.assertIn({"README.md": "- Protocol versions that do not fit (", "README.ja.md": "- 合わない版("}[name],
                           self._newer(name))
+
+    def test_the_documents_say_no_more_than_the_code_does_about_answers_threads_and_the_call_log(self):
+        """Three places where the documents said more than is true (test_e2e.py shows the facts on the real
+        server): not every answer is JSON, not every tool call got a thread of its own with the MCP package 2,
+        and calls.log does not have a line for every request."""
+        import re
+        import threading
+        src = (self.HERE / "server.py").read_text(encoding="utf-8")
+        tools = dict((name, kind) for kind, name in re.findall(r"\n    @mcp\.tool\([^@]*?\n    (async def|def) (\w+)\(", src))
+        plain = [name for name, kind in tools.items() if kind == "def"]
+        self.assertEqual((plain, [n for n in tools if n not in plain]),
+                         (["list_needs_you", "show_item", "read_replies", "ask_orchestrator"], ["wait_reply"]))
+        self.assertIs(type(server._APPEND_LOCK), type(threading.Lock()))      # a lock of this process only
+        says = {"README.md": ("with one line for\n  each request the door refused and one for each call that reached one of the five tools",
+                              "A request that passed the\n  key and ended before a tool leaves no line",
+                              "So a missing line does not\n  show that nothing arrived",
+                              "| `calls.log` | One line per request the door refused and per call that reached a tool (",
+                              "A result (the list of tools, the result of a tool call) is one JSON body, and no answer is a stream\n  that stays open",
+                              "Not every answer has a body: an accepted notification is answered with\n  an empty 202",
+                              "gets an empty 406, a GET\n  or DELETE an empty 405",
+                              "- Calls at the same moment. The MCP package 2 runs a tool that is a plain function on a worker thread",
+                              "calls of `list_needs_you`, `show_item`, `read_replies` and `ask_orchestrator` can overlap",
+                              "`wait_reply` is an asynchronous function, and how it waits was\n  not changed",
+                              "half of them through each way of talking", "each accepted answer names an id of its own",
+                              "each id leads to the reply to its own question",
+                              "With 8 threads of one server process writing at once",
+                              "two servers that share one `state_dir` were not tried"),
+                "README.ja.md": ("関門が断った要求1件に1行と、5つの道具のどれかに届いた呼び出し1回に1行",
+                                 "鍵を通っても道具の手前で終わった要求は、行を残さない", "行が無い事は、要求が来なかった事を示さない",
+                                 "| `calls.log` | 関門が断った要求1件に1行と、道具に届いた呼び出し1回に1行(",
+                                 "結果(道具の一覧・道具の呼び出しの結果)は JSON の本文1つで、開いたままになる流れは返さない",
+                                 "本文の無い答えもある: 受け付けた通知には空の 202", "に空の 406、GET と DELETE に空の 405",
+                                 "- 同時の呼び出し。2 系は、ふつうの関数で書いた道具を別のスレッドで動かす",
+                                 "`list_needs_you`・`show_item`・`read_replies`・`ask_orchestrator` の呼び出しは重なる事がある",
+                                 "`wait_reply` は非同期の関数で、待ち方は変えていない", "(2つの形で半分ずつ)",
+                                 "受け付けた答えはそれぞれ別の id を持ち", "どの id からも自分の問いへの返事が読める",
+                                 "1つのサーバーのプロセスの中で8本のスレッドが同時に書いても",
+                                 "2つのサーバーが1つの `state_dir` を一緒に使う形は試していない"),
+                "CHANGELOG.md": ("a result (the\n  list of tools, the result of a tool call) is one JSON body, and no answer is a stream that stays open",
+                                 "Not every answer has a body: an accepted\n  notification is answered with an empty 202",
+                                 "- Calls of the four tools that are plain functions (`list_needs_you`, `show_item`, `read_replies`,\n  `ask_orchestrator`)",
+                                 "`wait_reply` is an\n  asynchronous function, and how it waits was not changed",
+                                 "The writers of one server process", "two servers that share\n  one `state_dir` are not covered by this",
+                                 "through both\n  ways of talking together",
+                                 "It has one line for each request the door refused and\n  one for each call that reached one of the five tools",
+                                 "leaves no line")}
+        gone = ("every answer is one JSON body", "every answer is\n  one JSON body", "keep every\n  answer one JSON body",
+                "どの答えも JSON", "on a thread of its\n  own", "each tool call on a thread of its own", "1つずつ別のスレッドで",
+                "with one line per\n  request", "| One line per request (", "(要求1件に1行", "| 要求1件に1行")
+        for name, phrases in says.items():
+            text = self._read(name)
+            with self.subTest(doc=name):
+                order = [text.index(ph) for ph in phrases]
+                self.assertEqual(order, sorted(order))
+                new = text[:text.index("\n## 0.1.1 (")] if name == "CHANGELOG.md" else text    # (older entries stay)
+                for ph in gone:
+                    self.assertNotIn(ph, new)
+
+    def test_the_steps_of_an_upgrade_are_told_in_one_order(self):
+        """Stop the server, replace the files, install the pinned packages again, start: the changelog and
+        both READMEs name the four steps in this order (the READMEs had the server stopped after the files
+        were replaced)."""
+        steps = {"CHANGELOG.md": ("\nTo upgrade: ", "\n\n", ("stop the server", "replace the files of this folder",
+                                                          "install the\npinned packages again", "start the server")),
+                 "README.md": ("**Coming from version 0.1.1 or earlier: install the packages again.**", "If you leave the `pip` lines out",
+                               ("Do it in this order: stop the server", "replace the files of this folder with the new\nversion",
+                                "type the two `pip` lines for your system above once more", "and start the server again")),
+                 "README.ja.md": ("**版 0.1.1 以前から替える人は、部品を入れ直してください。**", "入れ直しを飛ばすと",
+                                  ("順番は次のとおりです。サーバーを止める", "→ このフォルダのファイルを新しい物に替える",
+                                   "→ 上の自分の OS の `pip` の2行をもう一度打つ", "→ サーバーを起動する"))}
+        for name, (start, end, phrases) in steps.items():
+            whole = self._read(name)
+            a = whole.index(start)
+            text = whole[a:whole.index(end, a + len(start))]
+            with self.subTest(doc=name):
+                order = [text.index(ph) for ph in phrases]
+                self.assertEqual(order, sorted(order))
+                self.assertEqual(text.count("stop the server") + text.count("サーバーを止め"), 1)     # said once
 
     def test_the_security_policy_names_a_private_way_to_report(self):
         import re
