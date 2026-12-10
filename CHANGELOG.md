@@ -44,8 +44,17 @@ Changes that are in the repository after 0.1.1. The version number and the date 
   `Invalid Host header` and `Invalid Origin header`, and only when its own check of those headers is
   switched on, which this server does not do. The filter that removes such values stays and now covers
   these two.
-- With the right key, a call of a tool this server does not have makes the MCP package 2 print the name
-  that was asked for on the server's screen (`Tool '<name>' failed: ...`). This is left as it is for now.
+- What a caller sends, and the screen. With the right key, the MCP package 2 and OpenTelemetry (a package it
+  uses to read the trace context a request carries in `_meta`) write a line on the server's screen about a
+  request they cannot serve, and as they come many of those lines repeat what the caller sent: the name of a
+  tool or a prompt the server does not have, the URI of a resource, a `baggage` or `tracestate` entry, the
+  text of an error that names one of these. The server now takes those values out and leaves the line:
+  `Tool (value not shown) failed: (value not shown)`, `Resource (value not shown) failed: (value not shown)`,
+  ``Baggage list-member `(value not shown)` doesn't match the format``. Of an error with its traceback, the
+  places in the code and the type of the error are shown, not its text. A line names a value only when it
+  is the name of one of the five tools, of one of their arguments, or of a method of the protocol. This is
+  about the screen; the answer to the caller is as the package gives it and can repeat the caller's own words
+  (`Unknown tool: <name>`).
 
 ### Added
 

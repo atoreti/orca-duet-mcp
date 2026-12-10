@@ -1517,6 +1517,153 @@ def _hide_header_values() -> None:
         lg.addFilter(_NoHeaderValues())
 
 
+# The words a line of the MCP package may name as they are: the tools of this server with their arguments, and
+# the method names of the protocol. With these a caller can make a line say one word of this list, never a text
+# of its own.
+_OWN_WORDS = frozenset({"list_needs_you", "show_item", "read_replies", "wait_reply", "ask_orchestrator",
+                        "bot", "number", "question_id", "subject", "body"})
+_MCP_METHODS = frozenset({
+    "initialize", "ping", "server/discover", "tools/list", "tools/call", "resources/list", "resources/read",
+    "resources/templates/list", "resources/subscribe", "resources/unsubscribe", "prompts/list", "prompts/get",
+    "completion/complete", "logging/setLevel", "subscriptions/listen", "roots/list", "sampling/createMessage",
+    "elicitation/create", "tasks/get", "tasks/list", "tasks/result", "tasks/cancel", "notifications/initialized",
+    "notifications/cancelled", "notifications/progress", "notifications/message",
+    "notifications/roots/list_changed", "notifications/tools/list_changed", "notifications/prompts/list_changed",
+    "notifications/resources/list_changed", "notifications/resources/updated", "notifications/tasks/status",
+    "notifications/elicitation/complete", "notifications/subscriptions/acknowledged"})
+
+
+class _NoCallerValues(logging.Filter):
+    """Takes the values out of what the MCP package and the OpenTelemetry package write to the screen.
+
+    A request that has passed the door (it had the right key) is handled by the MCP package, and that package
+    and OpenTelemetry, which it uses to read the trace context of a request, write lines about requests they
+    cannot serve. Many of those lines repeat what the caller sent: the name of a tool or a prompt the server
+    does not have, the URI of a resource, a `baggage` or `tracestate` entry in `_meta`, and the text of an
+    error that names one of these (seen with mcp 2.3.0 and opentelemetry-api 1.46.1). A caller may have put
+    anything there, for example a link with a token in it, and the screen of the server is not the place
+    for it.
+
+    Every line is still written, so a failure stays visible. What changes:
+    - what a line puts into its text at run time (the arguments of the log call) is shown only when it is one
+      word of a fixed list (_OWN_WORDS, _MCP_METHODS), or a list of such words. Anything else, numbers
+      included, becomes "(value not shown)";
+    - of an error with its traceback, the places in the code and the type of the error are shown, not the
+      text of the error;
+    - the few lines the package builds itself around a value (BUILT) keep their fixed words only.
+    A line without arguments passes as it is: it is a fixed sentence of the package. The lines about Host and
+    Origin are handled before this, by _NoHeaderValues.
+
+    This is about the screen of the server. What the package answers to the caller (an error that repeats the
+    caller's own request) is not changed here."""
+    TREES = ("mcp", "opentelemetry")
+    HIDDEN = "(value not shown)"
+    BUILT = ("Rejected request with unknown or expired session ID", *_NoHeaderValues.WITH_VALUE)
+    _SPEC = re.compile(r"%(?:\((?P<key>[^)]*)\))?[-#0 +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?(?P<conv>[a-zA-Z%])")
+
+    @classmethod
+    def may_show(cls, value) -> bool:
+        if type(value) is str:                          # (not a subclass: it could print itself as anything)
+            return value in _OWN_WORDS or value in _MCP_METHODS
+        if type(value) in (list, tuple):
+            return all(type(x) is str and cls.may_show(x) for x in value)
+        return False
+
+    @classmethod
+    def text(cls, msg: str, args) -> str:
+        """`msg % args`, with every argument that may not be shown replaced by HIDDEN."""
+        named = args[0] if len(args) == 1 and isinstance(args[0], dict) else None
+        left = list(args)
+
+        def one(m):
+            if m.group("conv") == "%":
+                return "%"
+            stars = m.group(0).count("*")
+            if stars:                                   # a width taken from the arguments: they are used up, and
+                del left[:stars + 1]                    # nothing of them is shown
+                return cls.HIDDEN
+            if m.group("key") is not None:
+                if named is None or m.group("key") not in named:
+                    return cls.HIDDEN
+                value = named[m.group("key")]
+            elif named is not None or not left:
+                return cls.HIDDEN
+            else:
+                value = left.pop(0)
+            if not cls.may_show(value):
+                return cls.HIDDEN
+            try:
+                return m.group(0).replace(f"({m.group('key')})", "") % (value,)
+            except Exception:  # noqa: BLE001
+                return cls.HIDDEN
+        return cls._SPEC.sub(one, msg)
+
+    @classmethod
+    def where(cls, exc: BaseException, depth: int = 0) -> str:
+        """The traceback of an error without any text of the error: the places in the code and the type.
+        The errors behind it (its cause, the errors of a group) follow in the same form."""
+        import traceback
+        kind = type(exc).__qualname__ if type(exc).__module__ == "builtins" else \
+            f"{type(exc).__module__}.{type(exc).__qualname__}"
+        lines = ["Traceback (most recent call last):\n" + "".join(traceback.format_tb(exc.__traceback__)).rstrip("\n")
+                 if exc.__traceback__ is not None else "",
+                 f"{kind} (the text of the error is not shown)"]
+        if depth < 8:
+            behind = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+            if behind is not None:
+                lines += ["", "which came from:", cls.where(behind, depth + 1)]
+            for inner in getattr(exc, "exceptions", None) or ():
+                if isinstance(inner, BaseException):
+                    lines += ["", "one error of the group:", cls.where(inner, depth + 1)]
+        return "\n".join(x for i, x in enumerate(lines) if x or i)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if not isinstance(record.msg, str):
+                text = f"A message of the type {type(record.msg).__name__} {self.HIDDEN}"
+            elif record.args:
+                args = record.args if isinstance(record.args, tuple) else (record.args,)
+                text = self.text(record.msg, args)
+            else:
+                built = next((w for w in self.BUILT if record.msg.startswith(w + ":")), None)
+                text = record.msg if built is None else f"{built} {self.HIDDEN}"
+            exc = record.exc_info[1] if isinstance(record.exc_info, tuple) else None
+            trace = self.where(exc) if isinstance(exc, BaseException) else None
+        except Exception:  # noqa: BLE001
+            text, trace = f"A message of the MCP package could not be shown without its values {self.HIDDEN}", None
+        record.msg, record.args = text, None
+        record.exc_info, record.exc_text = None, trace
+        return True
+
+
+class _Screen(logging.Handler):
+    """Writes the lines of the MCP package and of OpenTelemetry to the screen of the server (stderr), where the
+    MCP package itself would write them, after _NoCallerValues has taken the values out."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFormatter(logging.Formatter("%(message)s"))
+        self.addFilter(_NoCallerValues())
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            sys.stderr.write(self.format(record) + "\n")
+            sys.stderr.flush()
+        except Exception:  # noqa: BLE001
+            pass            # not handleError(): it prints the message and its arguments as they came
+
+
+def _hide_caller_values() -> None:
+    """From here on, what the loggers of the MCP package and of OpenTelemetry write goes to the screen through
+    _Screen only (not also through the handler the MCP package sets up for every logger)."""
+    _hide_header_values()
+    for tree in _NoCallerValues.TREES:
+        lg = logging.getLogger(tree)
+        if not any(isinstance(h, _Screen) for h in lg.handlers):
+            lg.addHandler(_Screen())
+        lg.propagate = False
+
+
 def mcp_version() -> str:
     """The version of the MCP package the running Python has, or an empty string when it has none."""
     from importlib import metadata
@@ -1542,7 +1689,7 @@ def packages_problem() -> str:
 def build_mcp():
     from mcp.server.mcpserver import MCPServer
 
-    _hide_header_values()
+    _hide_caller_values()
     orch = CFG.orchestrator
     bots = _bots_hint()
     mcp = MCPServer(

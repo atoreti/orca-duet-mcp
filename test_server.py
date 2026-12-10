@@ -3475,6 +3475,9 @@ class HeaderValuesInWarningsTest(_Base):
         self.handler = logging.StreamHandler(self.stream)
         self.logger.addHandler(self.handler)
         self.addCleanup(self.logger.removeHandler, self.handler)
+        screen = mock.patch.object(sys, "stderr", io.StringIO())    # the same lines also go to the screen
+        screen.start()                                              # (CallerValuesInDiagnosticsTest looks at that)
+        self.addCleanup(screen.stop)
 
     @staticmethod
     def _checking():
@@ -3566,6 +3569,305 @@ class HeaderValuesInWarningsTest(_Base):
         server.build_mcp()
         server.build_mcp()
         self.assertEqual(len([f for f in self.logger.filters if isinstance(f, server._NoHeaderValues)]), 1)
+
+
+class CallerValuesInDiagnosticsTest(_Base):
+    """After the door, the MCP package and OpenTelemetry write lines about requests they cannot serve, and many
+    of those lines repeat what the caller sent: a tool or prompt name the server does not have, the URI of a
+    resource, an entry of the trace context in `_meta`. After build_mcp() every such line is still written to
+    the screen (stderr), with its fixed words, and without the values. test_e2e.py shows the same on the real
+    server process; here the lines are looked at one by one."""
+
+    MARK = "SECRET-caller-marker"
+    HIDDEN = "(value not shown)"
+    TRACE = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+
+    def setUp(self):
+        import io
+        import logging
+        super().setUp()
+        server.build_mcp()
+        self.screen = io.StringIO()
+        patch = mock.patch.object(sys, "stderr", self.screen)
+        patch.start()
+        self.addCleanup(patch.stop)
+        mcp = logging.getLogger("mcp")                  # this file keeps the package quiet; here its INFO lines
+        self.addCleanup(mcp.setLevel, mcp.level)        # are what is looked at
+        mcp.setLevel(logging.INFO)
+
+    def _printed(self):
+        text = self.screen.getvalue()
+        self.screen.seek(0)
+        self.screen.truncate()
+        return text
+
+    def test_every_line_keeps_its_words_and_loses_its_values(self):
+        import logging
+        m, h = self.MARK, self.HIDDEN
+
+        class Says:
+            def __str__(self):
+                return m
+            __repr__ = __str__
+
+        class Word(str):                                # a str that is "bot" and prints itself as something else
+            def __repr__(self):
+                return m
+            __str__ = __repr__
+        tool = "mcp.server.mcpserver.server"
+        cases = (
+            # the lines of mcp 2.3.0 that were seen with a value of the caller in them
+            (tool, "Tool %r failed: %r", (m, "Unknown tool: " + m), f"Tool {h} failed: {h}"),
+            (tool, "Resource %r failed: %r", ("http://x.test/?token=" + m, "Unknown resource: " + m),
+             f"Resource {h} failed: {h}"),
+            ("mcp.server.request_state", "requestState rejected on %s: %s", ("tools/call", m),
+             f"requestState rejected on tools/call: {h}"),
+            ("mcp.server.runner", "dropped %r: malformed params", ("notifications/" + m,), f"dropped {h}: malformed params"),
+            ("mcp.shared.jsonrpc_dispatcher", "handler for %r raised", (m,), f"handler for {h} raised"),
+            # and of opentelemetry-api 1.46.1
+            ("opentelemetry.baggage.propagation", "Baggage list-member `%s` doesn't match the format", (m,),
+             f"Baggage list-member `{h}` doesn't match the format"),
+            ("opentelemetry.baggage.propagation", "Invalid baggage entry: `%s`", (m,), f"Invalid baggage entry: `{h}`"),
+            ("opentelemetry.baggage.propagation",
+             "Baggage entry with key `%s` exceeded the maximum number of bytes per list-member with length %d", (m, 9011),
+             f"Baggage entry with key `{h}` exceeded the maximum number of bytes per list-member with length {h}"),
+            ("opentelemetry.trace.span", "Member doesn't match the w3c identifiers format %s", (m + "=",),
+             f"Member doesn't match the w3c identifiers format {h}"),
+            ("opentelemetry.trace.span", "Invalid key/value pair (%s, %s) found.", (m, m),
+             f"Invalid key/value pair ({h}, {h}) found."),
+            # a word of the fixed list is shown as the package would show it
+            (tool, "Tool %r rejected arguments: %r", ("show_item", ["bot", "number"]),
+             "Tool 'show_item' rejected arguments: ['bot', 'number']"),
+            ("mcp.server.runner", "dropped %r: malformed params", ("notifications/progress",),
+             "dropped 'notifications/progress': malformed params"),
+            (tool, "Tool %r rejected arguments: %r", ("show_item", ["bot", m]), f"Tool 'show_item' rejected arguments: {h}"),
+            (tool, "Tool %r rejected arguments: %r", ("show_item", ["bot", 7]), f"Tool 'show_item' rejected arguments: {h}"),
+            (tool, "Tool %r rejected arguments: %r", ("show_item", {"bot": m}), f"Tool 'show_item' rejected arguments: {h}"),
+            # nothing but those words: no number, no None, no object that says what it likes
+            ("mcp.server.streamable_http_manager", "Refusing to open a new session: %d sessions are already open", (7,),
+             f"Refusing to open a new session: {h} sessions are already open"),
+            (tool, "Tool %r failed: %r", (None, True), f"Tool {h} failed: {h}"),
+            (tool, "Tool %s failed: %s", (Says(), Word("bot")), f"Tool {h} failed: {h}"),
+            # the forms a log call can have
+            (tool, "100%% of %s", (m,), f"100% of {h}"),
+            (tool, "%(a)s and %(b)s and %(c)s", ({"a": m, "b": "tools/list"},), f"{h} and tools/list and {h}"),
+            (tool, "Too few %s %s", (m,), f"Too few {h} {h}"),
+            (tool, "Too many", (m, m), "Too many"),
+            (tool, "A width from the arguments: %*s|%-8s|", (30, m, "bot"), f"A width from the arguments: {h}|bot     |"),
+            (tool, "%*.*f|%s|%s", (9, 2, 3.14159, m, "bot"), f"{h}|{h}|bot"),
+            (tool, "%5s|%-6r|%.2s", ("bot", "bot", "bot"), "  bot|'bot' |bo"),
+            (tool, ValueError(m), (), f"A message of the type ValueError {h}"),
+            # a line without arguments is a fixed sentence of the package
+            ("mcp.server.streamable_http_manager", "StreamableHTTP session manager started", (),
+             "StreamableHTTP session manager started"),
+            ("mcp.server.streamable_http", "Terminating session: None", (), "Terminating session: None"),
+            # except the one the package builds around a header (only when it keeps sessions; this server does not)
+            ("mcp.server.streamable_http_manager", f"Rejected request with unknown or expired session ID: {m}", (),
+             f"Rejected request with unknown or expired session ID {h}"),
+            # and the two about Host and Origin, should they ever come from another part than the one
+            # _NoHeaderValues watches
+            ("mcp.server.somewhere_else", f"Invalid Origin header: https://o.test/?{m}", (), f"Invalid Origin header {h}"),
+            ("mcp.server.somewhere_else", f"Invalid Host header: {m}", (), f"Invalid Host header {h}"),
+        )
+        for name, msg, args, want in cases:
+            with self.subTest(msg=str(msg)[:40], args=str(args)[:30]):
+                logging.getLogger(name).warning(msg, *args)
+                printed = self._printed()
+                self.assertEqual(printed, want + "\n")
+                self.assertNotIn(m, printed)
+
+    def test_an_error_shows_where_it_happened_and_its_type_not_its_text(self):
+        import logging
+        lg = logging.getLogger("mcp.shared.jsonrpc_dispatcher")
+
+        def get_prompt_like_the_package():
+            try:
+                raise KeyError(self.MARK)
+            except KeyError as e:
+                raise ValueError(f"Unknown prompt: {self.MARK}") from e
+        try:
+            get_prompt_like_the_package()
+        except ValueError:
+            lg.exception("handler for %r raised", "prompts/get")
+        printed = self._printed()
+        self.assertNotIn(self.MARK, printed)
+        lines = printed.splitlines()
+        self.assertEqual(lines[:2], ["handler for 'prompts/get' raised", "Traceback (most recent call last):"])
+        self.assertIn("in get_prompt_like_the_package", printed)            # the place in the code
+        self.assertIn("ValueError (the text of the error is not shown)", lines)
+        self.assertIn("which came from:", lines)
+        self.assertIn("KeyError (the text of the error is not shown)", lines)
+        self.assertLess(lines.index("ValueError (the text of the error is not shown)"), lines.index("which came from:"))
+        # several errors at once (how the package's task groups report them)
+        try:
+            raise ExceptionGroup(self.MARK, [OSError(self.MARK), server.Refused(self.MARK)])
+        except ExceptionGroup:
+            lg.exception("modern request handler raised")
+        printed = self._printed()
+        self.assertNotIn(self.MARK, printed)
+        self.assertEqual(printed.count("one error of the group:"), 2)
+        for kind in ("ExceptionGroup", "OSError", "server.Refused"):
+            self.assertIn(f"{kind} (the text of the error is not shown)", printed.splitlines())
+        # an error handed over without a traceback, and one that points back at itself
+        loop = RuntimeError(self.MARK)
+        loop.__cause__ = loop
+        lg.error("on_stream_exception observer raised", exc_info=loop)
+        printed = self._printed()
+        self.assertNotIn(self.MARK, printed)
+        self.assertIn("RuntimeError (the text of the error is not shown)", printed)
+
+    def _ask_the_package(self):
+        """Requests through the app of the MCP package as this server builds it (no network, no door), both
+        ways in: a tool, a resource and a prompt the server does not have, and a trace context that
+        OpenTelemetry cannot read. Returns the statuses."""
+        from mcp.server.transport_security import TransportSecuritySettings
+        from starlette.testclient import TestClient
+        app = server.build_mcp().streamable_http_app(
+            stateless_http=True, json_response=True,
+            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
+        m = self.MARK
+        asks = (("tools/call", {"name": "tool-" + m, "arguments": {}}, "tool-" + m, {}),
+                ("resources/read", {"uri": "http://x.test/?token=" + m}, "http://x.test/?token=" + m, {}),
+                ("prompts/get", {"name": "prompt-" + m}, "prompt-" + m, {}),
+                ("tools/list", {}, None, {"baggage": "bag-" + m, "traceparent": self.TRACE, "tracestate": f"{m}=,=x"}))
+        envelope = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}}
+        statuses = []
+        with TestClient(app, raise_server_exceptions=False) as client:
+            for single in (False, True):
+                for method, params, name, meta in asks:
+                    headers = {"accept": "application/json, text/event-stream"}
+                    if single:
+                        headers |= {"mcp-protocol-version": "2026-07-28", "mcp-method": method}
+                        headers |= {"mcp-name": name} if name else {}
+                        meta = envelope | meta
+                    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params | ({"_meta": meta} if meta else {})}
+                    statuses.append(client.post("/mcp", json=body, headers=headers).status_code)
+        return statuses
+
+    WRITTEN = ("Tool {} failed: {}", "Resource {} failed: {}", "Baggage list-member `{}` doesn't match the format",
+               "Member doesn't match the w3c identifiers format {}", "ValueError (the text of the error is not shown)")
+
+    def test_the_packages_as_installed_get_no_value_onto_the_screen(self):
+        statuses = self._ask_the_package()
+        self.assertEqual(statuses, [200, 200, 200, 200, 200, 400, 200, 200])
+        printed = self._printed()
+        self.assertNotIn(self.MARK, printed)
+        self.assertNotIn("marker", printed.lower())
+        lines = printed.splitlines()
+        for line in self.WRITTEN:                       # each line is still there, once for each way in
+            with self.subTest(line=line):               # (the error of the prompt has an error behind it: twice)
+                self.assertEqual(lines.count(line.format(self.HIDDEN, self.HIDDEN)), 4 if "ValueError" in line else 2,
+                                 printed)
+        self.assertIn("handler for 'prompts/get' raised", lines)
+
+    def test_without_the_guard_the_packages_do_write_the_values(self):
+        """What the guard is there for, seen on the packages as they are installed. When this fails, a package
+        has changed what it writes: look again at what the guard must cover (and at test_e2e.py)."""
+        import logging
+        for tree in server._NoCallerValues.TREES:
+            handler, = [x for x in logging.getLogger(tree).handlers if isinstance(x, server._Screen)]
+            guard, = [f for f in handler.filters if isinstance(f, server._NoCallerValues)]
+            handler.removeFilter(guard)
+            self.addCleanup(handler.addFilter, guard)
+        self._ask_the_package()
+        lines = self._printed().splitlines()
+        m = self.MARK
+        for line in (f"Tool 'tool-{m}' failed: 'Unknown tool: tool-{m}'",
+                     f"Resource 'http://x.test/?token={m}' failed: 'Unknown resource: http://x.test/?token={m}'",
+                     f"Baggage list-member `bag-{m}` doesn't match the format",
+                     f"Member doesn't match the w3c identifiers format {m}=",
+                     f"ValueError: Unknown prompt: prompt-{m}"):
+            with self.subTest(line=line):
+                self.assertEqual(lines.count(line), 4 if "ValueError" in line else 2, lines)
+
+    def test_the_guard_is_there_once_and_a_line_is_written_once(self):
+        import io
+        import logging
+        server.build_mcp()
+        server.build_mcp()
+        elsewhere = io.StringIO()                       # a handler for every logger, as the MCP package sets one up
+        root = logging.StreamHandler(elsewhere)
+        logging.getLogger().addHandler(root)
+        self.addCleanup(logging.getLogger().removeHandler, root)
+        for tree in ("mcp", "opentelemetry"):
+            lg = logging.getLogger(tree)
+            screens = [x for x in lg.handlers if isinstance(x, server._Screen)]
+            self.assertEqual(len(screens), 1)
+            self.assertEqual(len([f for f in screens[0].filters if isinstance(f, server._NoCallerValues)]), 1)
+            self.assertFalse(lg.propagate)
+            logging.getLogger(tree + ".some.part").warning("About %s", self.MARK)
+        self.assertEqual(self._printed(), f"About {self.HIDDEN}\n" * 2)
+        self.assertEqual(elsewhere.getvalue(), "")      # and it does not go out a second way, with its value
+
+    def test_other_loggers_are_left_alone_and_a_broken_screen_does_not_stop_a_request(self):
+        import io
+        import logging
+        for name in ("uvicorn", "uvicorn.error", "asyncio", "mcpx", "", "server"):
+            self.assertEqual([x for x in logging.getLogger(name).handlers if isinstance(x, server._Screen)], [], name)
+        seen = io.StringIO()
+        mine = logging.StreamHandler(seen)
+        lg = logging.getLogger("uvicorn.error")
+        lg.addHandler(mine)
+        self.addCleanup(lg.removeHandler, mine)
+        lg.error("its own %s", "words")
+        self.assertIn("its own words", seen.getvalue())
+
+        class Closed:
+            def write(self, _):
+                raise ValueError("I/O operation on closed file")
+        with mock.patch.object(sys, "stderr", Closed()):
+            logging.getLogger("mcp.server.runner").warning("About %s", self.MARK)       # must not raise
+
+    def test_the_words_that_may_be_shown_are_those_of_this_server_and_of_the_protocol(self):
+        import re
+        tools = asyncio.run(server.build_mcp().list_tools())
+        mine = {t.name for t in tools} | {a for t in tools for a in t.input_schema.get("properties", {})}
+        self.assertEqual(mine, set(server._OWN_WORDS))
+        for word in server._OWN_WORDS | server._MCP_METHODS:
+            self.assertRegex(word, r"\A[a-z]+([/_][A-Za-z_]+)*\Z")
+        for method in ("tools/call", "tools/list", "prompts/get", "resources/read", "notifications/progress"):
+            self.assertIn(method, server._MCP_METHODS)
+        show = server._NoCallerValues.may_show
+        self.assertTrue(show("show_item") and show(["bot", "number"]) and show(("tools/call",)) and show([]))
+        for no in (self.MARK, "", "Bot", "show_item ", ["bot", self.MARK], 7, 7.5, True, None, b"bot", {"bot": 1},
+                   ["bot", ["number"]]):
+            self.assertFalse(show(no), no)
+
+    def test_the_documents_quote_the_lines_as_the_server_writes_them(self):
+        import logging
+        here = Path(__file__).resolve().parent
+        logging.getLogger("mcp.server.mcpserver.server").info("Tool %r failed: %r", self.MARK, "Unknown tool: " + self.MARK)
+        logging.getLogger("mcp.server.mcpserver.server").info("Resource %r failed: %r", self.MARK, self.MARK)
+        logging.getLogger("opentelemetry.baggage.propagation").warning(
+            "Baggage list-member `%s` doesn't match the format", self.MARK)
+        tool, resource, baggage = self._printed().splitlines()
+        self.assertEqual(tool, f"Tool {self.HIDDEN} failed: {self.HIDDEN}")
+        says = {"README.md": ("**What the MCP package prints about a request has no value of that request in it.**",
+                              f"`{tool}`", "the places in the code and the type, not the text",
+                              "This is about the screen of the server and its log files",
+                              "can repeat the caller's own words (`Unknown tool: <name>`)"),
+                "README.ja.md": ("**MCP の部品が要求について画面に出す行には、その要求の値を入れません。**", f"`{tool}`",
+                                 "コードの場所とエラーの種類だけを出し、エラーの文は出しません",
+                                 "これは、サーバーの画面と記録のファイルの話です",
+                                 "自分で送った言葉をくり返すことがあります(`Unknown tool: <名前>`)"),
+                "CHANGELOG.md": ("- What a caller sends, and the screen.", f"`{tool}`", f"`{resource}`", f"``{baggage}``",
+                                 "the type of the error are shown, not its text", "This is\n  about the screen",
+                                 "(`Unknown tool: <name>`)")}
+        for name, phrases in says.items():
+            text = (here / name).read_text(encoding="utf-8")
+            with self.subTest(doc=name):
+                order = [text.index(ph) for ph in phrases]
+                self.assertEqual(order, sorted(order))
+            self.assertNotIn("This is left as it is for now", text)
+        # and the lists of what was tested name this, after the entry about header values
+        for name, (before, this, shown) in {
+                "README.md": ("- Header values and the screen.", "- What a caller sends, and the screen (", "with `(value not shown)` in place of the values"),
+                "README.ja.md": ("- 見出しの値と画面。", "- 呼んだ側が送る値と画面(", "値の所が `(value not shown)` になる")}.items():
+            text = (here / name).read_text(encoding="utf-8")
+            with self.subTest(tested=name):
+                self.assertLess(text.index(before), text.index(this))
+                self.assertLess(text.index(this), text.index(shown))
 
 
 class KeyFileTest(_Base):

@@ -541,6 +541,14 @@ before use, and use the server at your own responsibility (see also the no-warra
   in ten minutes while all of them came without any key). A sum that is waiting is printed when the next
   request arrives. The start of a lockout is always printed at once
   (`door: LOCKED for 300 seconds, after 5 failed attempts within 60 seconds. ...`).
+- **What the MCP package prints about a request has no value of that request in it.** A request with the right
+  key that the MCP package cannot serve (a tool, a prompt or a resource the server does not have, a trace
+  context in `_meta` that cannot be read) makes the package, or OpenTelemetry which it uses, print a line on
+  the server's screen. The server lets the line through with its fixed words and puts `(value not shown)`
+  where the caller's value would be, for example `Tool (value not shown) failed: (value not shown)`; of an
+  error it shows the places in the code and the type, not the text. A caller may have put anything there, such
+  as a link with a token in it. This is about the screen of the server and its log files. The answer that goes
+  back to the caller is as the package gives it and can repeat the caller's own words (`Unknown tool: <name>`).
 - **Sending is capped.** At most `send_limit_per_hour` questions per rolling hour (`0` makes the server read only).
   `wait_reply` is capped per question.
 - **If the key may have leaked, replace it at once**, in the order given in
@@ -727,6 +735,15 @@ no real Orca took part:
   value reached the screen, `calls.log` or `errors.log`. The two warnings of the MCP package 2 that can hold
   a header value (`Host` and `Origin`; written only when its own check of them is switched on, which this
   server does not do) lose the value when that check is switched on for the test.
+- What a caller sends, and the screen (2026-12-10). Requests the MCP package cannot serve, with a marked value
+  in them, were sent to the real server process with the right key, in both ways: a tool, a prompt and a
+  resource the server does not have, `baggage` and `tracestate` entries in `_meta` that cannot be read,
+  arguments of the wrong type, a `requestState` the server never gave out (11 requests for each way in the
+  test; 85 for each way by hand, which also covered headers and the other methods of the protocol). No
+  marked value reached the screen, `calls.log` or `errors.log`. The lines about these requests are still
+  printed, with `(value not shown)` in place of the values. Without the filter, 22 of the 170 requests sent
+  by hand put their marked value on the screen. The answers to the caller are as the package gives them: 25
+  of the 170 repeat the marked value to the one who sent it.
 - The changes for the MCP package 2, each broken on purpose (63 variants: the settings that keep every
   answer one JSON body, the version and the capabilities the server reports, the check of the installed
   package, the lock around the log files, the filter for header values, the wording of these documents, ...):
@@ -836,7 +853,8 @@ Not checked yet:
   the stream that stays open (`subscriptions/listen`), which this server does not offer.
 - That `opentelemetry-api`, a package the MCP package 2 brings in, sends nothing anywhere was not measured.
   It is the part that only defines names; the part that sends is another package, and `constraints.txt`
-  has none.
+  has none. It does work on this computer: it reads the trace context (`traceparent`, `tracestate`,
+  `baggage`) a request carries in `_meta`, and what it prints about that goes through the filter above.
 - macOS and Linux with a real Orca, Tailscale and claude.ai, and running the server there in daily use. So
   are the `pbcopy`, `xclip`, `wl-copy`, `mkdir -p`, `python3` and `./.venv/bin/python` lines above. The tests
   passing there for 0.1.1 (see above) shows the Python side only, not the connection to a real Orca.

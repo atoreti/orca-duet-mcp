@@ -529,6 +529,91 @@ class HeaderValuesOnScreenTest(_Live):
         self.assertEqual(tools, ["show_item"] * 3)      # the three tool calls went through the door and were served
 
 
+class CallerValuesOnScreenTest(_Live):
+    """What a caller with the right key puts into a request must not show up on the screen of the server or in
+    its logs, also when the MCP package cannot serve the request and writes a line about it.
+
+    The MCP package 2.3.0 and OpenTelemetry, which it uses to read the trace context in `_meta`, repeat such
+    values in their lines: the name of a tool or a prompt the server does not have, the URI of a resource, an
+    entry of `baggage` or `tracestate`, the text of an error that names one of them. The server takes the
+    values out of those lines and leaves the lines (server._NoCallerValues). Here the real server process gets
+    such requests, and then everything it printed and logged is searched for the markers. The same runs for the
+    other way in (CallerValuesOnScreenSingleRequestTest)."""
+
+    TRACE = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    HIDDEN = "(value not shown)"
+
+    def _ask(self, method: str, params: dict, meta: dict | None = None):
+        """One request with the right key, the way in of this class: (status, body text)."""
+        headers = {}
+        if self.way == "single":
+            name = params.get("name", params.get("uri"))
+            headers = {"mcp-protocol-version": SINGLE, "mcp-method": method,
+                       **({"mcp-name": name} if isinstance(name, str) else {})}
+            meta = {**ENVELOPE, **(meta or {})}
+        status, _, body = self.srv.post({"jsonrpc": "2.0", "id": 1, "method": method,
+                                         "params": {**params, **({"_meta": meta} if meta else {})}}, headers)
+        return status, body
+
+    def test_no_value_of_a_caller_reaches_the_screen_or_the_logs(self):
+        def m(word):
+            return f"SECRET-{word}-marker"
+        refused = 400 if self.way == "single" else 200      # the two ways in tell the same error with another status
+        show = {"name": "show_item", "arguments": {"bot": LEAD, "number": 1}}
+        asks = (
+            # (what, method, params, _meta, status, what the answer to the caller holds)
+            ("a tool the server does not have", "tools/call", {"name": m("tool"), "arguments": {m("argument"): m("value")}},
+             None, 200, "Unknown tool: " + m("tool")),
+            ("a resource", "resources/read", {"uri": "http://x.invalid/?token=" + m("uri")}, None, refused,
+             "Unknown resource: http://x.invalid/?token=" + m("uri")),
+            ("a resource that is no URL", "resources/read", {"uri": m("no-url")}, None, refused, "Unknown resource"),
+            ("a prompt", "prompts/get", {"name": m("prompt"), "arguments": {"x": m("prompt-argument")}}, None, 200, '"error"'),
+            ("baggage that is no pair", "tools/list", {}, {"baggage": m("baggage")}, 200, '"tools"'),
+            ("baggage with a value it may not have", "tools/list", {}, {"baggage": f'k={m("entry")} "x" y'}, 200, '"tools"'),
+            ("baggage with an entry too long", "tools/list", {}, {"baggage": m("key") + "=" + "x" * 9000}, 200, '"tools"'),
+            ("tracestate that cannot be read", "tools/list", {},
+             {"traceparent": self.TRACE, "tracestate": m("state") + "=,=x"}, 200, '"tools"'),
+            ("arguments of the wrong type", "tools/call",
+             {"name": "show_item", "arguments": {"bot": {m("inner"): m("inner-value")}, "number": m("number")}},
+             None, 200, '"isError":true'),
+            ("a request state the server never gave out", "tools/call",
+             {"name": "list_needs_you", "arguments": {}, "requestState": m("state-token")}, None, refused, '"error"'),
+            # a call that is served, with a trace context OpenTelemetry cannot read: it is answered as always
+            ("a tool call with such a trace context", "tools/call", show,
+             {"baggage": m("on-a-call"), "traceparent": m("parent"), "tracestate": m("state-2")}, 200,
+             "Choose the release date"),
+        )
+        before = len(self.srv.call_lines())
+        for what, method, params, meta, want, holds in asks:
+            with self.subTest(ask=what):
+                status, body = self._ask(method, params, meta)
+                self.assertEqual(status, want, body[:300])
+                self.assertIn(holds, body)
+        time.sleep(1.0)                     # what the server prints arrives a moment after its answer
+        screen, logs = self.srv.output(), self.srv.log_text()
+        for where, text in (("screen", screen), ("logs", logs)):
+            with self.subTest(where=where):
+                self.assertNotIn("marker", text.lower())
+                self.assertNotIn("SECRET", text)
+        # Every line about these requests is still on the screen, with its fixed words: a failure stays visible.
+        h = self.HIDDEN
+        lines = screen.splitlines()
+        for line, times in ((f"Tool {h} failed: {h}", 1), (f"Resource {h} failed: {h}", 2),
+                            (f"Baggage list-member `{h}` doesn't match the format", 2),
+                            (f"Invalid baggage entry: `{h}`", 1),
+                            (f"Baggage entry with key `{h}` exceeded the maximum number of bytes per list-member "
+                             f"with length {h}", 1),
+                            (f"Member doesn't match the w3c identifiers format {h}", 1),
+                            ("Tool 'show_item' rejected arguments: ['bot', 'number']", 1),
+                            (f"requestState rejected on tools/call: {h}", 1),
+                            ("ValueError (the text of the error is not shown)", 2),
+                            ("Traceback (most recent call last):", 2)):
+            with self.subTest(line=line):
+                self.assertEqual(lines.count(line), times, screen[-3000:])
+        # The one call that reached a tool of this server is in calls.log; the others never got that far.
+        self.assertEqual([(c["tool"], c["ok"]) for c in self.srv.call_lines()[before:]], [("show_item", True)])
+
+
 class SameMomentKeyTest(unittest.TestCase):
     """Several processes that ask for the key of one new state folder at the same moment (as two servers
     started together do) all end up with the key that is in the file."""
@@ -1125,6 +1210,10 @@ class OutsideOrcaTerminalSingleRequestTest(OutsideOrcaTerminalTest):
 
 
 class SendLimitSingleRequestTest(SendLimitTest):
+    way = "single"
+
+
+class CallerValuesOnScreenSingleRequestTest(CallerValuesOnScreenTest):
     way = "single"
 
 
