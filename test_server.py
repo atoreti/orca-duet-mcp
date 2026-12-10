@@ -3200,8 +3200,9 @@ class ReleaseDocsTest(unittest.TestCase):
         version = server.__version__
         self.assertEqual(mcp.split(".")[0], str(server.MCP_MAJOR))
         says = {"README.md": (f"Windows 11, Python 3.12, mcp {mcp}, uvicorn {uvicorn}",
-                              "But for the one entry\nabout the real path, these are automatic tests on one computer",
+                              "But for the one entry\nabout the real path, these are automatic tests and our own requests",
                               "in which\nno claude.ai, no Tailscale and no real Orca took part",
+                              "All of them ran on one computer, but for the last\nentry, which ran on the machines of GitHub:",
                               "- The real path on ", "- Unit tests (`test_server.py`)",
                               "all passed and none skipped", "`requirements.txt` and `constraints.txt` alone",
                               "Both ways a client can talk",
@@ -3209,16 +3210,38 @@ class ReleaseDocsTest(unittest.TestCase):
                               "A start with the MCP package 1 still installed", "Calls at the same moment",
                               "Header values and the screen", "each broken on purpose",
                               "`pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-10.\n- The list of packages",
-                              "Nothing was installed or run for 11 of the 12"),
+                              "The workflow on GitHub installed the pinned packages on all 12 (the next entry)",
+                              "which versions it\n  installed there was not looked at."),
                 "README.ja.md": (f"Windows 11・Python 3.12・mcp {mcp}・uvicorn {uvicorn}",
-                                 "本番の道の1件のほかは、1台の PC での自動の試験",
+                                 "本番の道の1件のほかは、自動の試験と、サーバーへ自分で打った要求",
                                  "そこでは claude.ai・Tailscale・本物の Orca は使っていません",
+                                 "最後の1件は GitHub の機械で回し、ほかはどれも1台の PC で回しました:",
                                  "- 本番の道(", "- 単体の試験(`test_server.py`)",
                                  "全部通り、飛ばされた試験は無い", "`requirements.txt` と `constraints.txt` だけから作った",
                                  "2 系のサーバーと話す2つの形", "(`subscriptions/listen`)には「その方法は無い」と答え",
                                  "1 系の部品が入ったままでの起動", "同時の呼び出し", "見出しの値と画面", "1つずつわざと壊す",
                                  "`constraints.txt` への `pip-audit`: 2026-12-10 の時点で既知の弱点なし。\n- Windows・Linux・macOS と",
-                                 "12通りのうち11通りは、入れても動かしてもいない")}
+                                 "12通りとも、GitHub の自動の試験(次の項目)が固定した部品を入れた",
+                                 "そこで入った版は見ていない。")}
+        # the workflow on GitHub: the last entry of the list for this version. It names the commit it ran for
+        # and what was seen, and leaves alone what was not: the numbers of tests, a real Orca, Tailscale or
+        # claude.ai, and the run for the commit that wrote it
+        ci = {"README.md": ("- The workflow on GitHub (`.github/workflows/tests.yml`) for the commit `dac4d61`, as seen on 2026-12-11",
+                            "12 jobs of tests (`ubuntu-latest`, `windows-latest` and `macos-latest`, each with Python 3.11, 3.12, 3.13\n"
+                            "  and 3.14)", "the job of `pip-audit` over the pinned packages all passed.",
+                            "The job on `macos-latest` with\n  Python 3.11 did not start the first time",
+                            "it was run again on its own and\n  passed.",
+                            "How many tests ran in each job, and whether any was skipped, was not noted.",
+                            "The tests use the fake\n  orca, so this does not check a real Orca, Tailscale or claude.ai on any of these systems.",
+                            "the workflow runs again for\n  it, and that run is not counted here."),
+              "README.ja.md": ("- GitHub の自動の試験(`.github/workflows/tests.yml`)を、コミット `dac4d61` について(結果を見たのは 2026-12-11)。",
+                               "試験の12件の仕事(`ubuntu-latest`・`windows-latest`・`macos-latest` のそれぞれで Python 3.11・3.12・3.13・3.14)",
+                               "固定した部品への `pip-audit` の1件が、全部成功した。",
+                               "`macos-latest` の Python 3.11 の1件は、1回目は GitHub の機械が割り当てられず始まらなかった",
+                               "その1件だけを走らせ直して成功した。",
+                               "それぞれの仕事で何件の試験が走ったか、飛ばされた試験があったかは、記録していない。",
+                               "試験は偽の orca を使うので、どの OS でも、本物の Orca・Tailscale・claude.ai を確かめた事にはならない。",
+                               "このコミットでも自動の試験はもう一度走るが、その結果はここに数えていない。")}
         old = {"README.md": ("which used the MCP package 1, and not repeated with the MCP package 2", "mcp 1.30.0",
                              'In this list, "this version" means 0.1.1'),
                "README.ja.md": ("MCP の部品は 1 系。2 系ではやり直していない", "mcp 1.30.0", "この一覧の「この版」は 0.1.1 のことです")}
@@ -3244,27 +3267,34 @@ class ReleaseDocsTest(unittest.TestCase):
                                "Not tried: `read_replies` through\n  claude.ai", "`check_live.py` against a real Orca",
                                "this version on a real macOS or Linux computer",
                                "Not\n  written down for the trial: whether a connector that was added for 0.1.1 goes on working",
-                               f"- With version {version}: the workflow on GitHub has not run at the time of writing",
-                               "so the tests on macOS and\n  Linux and the tests with Python 3.11, 3.13 and 3.14 are open",
-                               "The tests ran on one Windows computer with\n  Python 3.12",
-                               "does not hold for the new packages until it\n  has run again",
-                               "Which of the two ways of talking claude.ai uses", "`opentelemetry-api`"),
+                               "Which of the two ways of talking claude.ai uses", "`opentelemetry-api`",
+                               "- macOS and Linux with a real Orca, Tailscale and claude.ai",
+                               f"passing there in the workflow on GitHub, for 0.1.1 and for {version} (see above), shows the Python side only,\n"
+                               "  not the connection to a real Orca.",
+                               f"- Python 3.11, 3.13 and 3.14 with a real Orca (for 0.1.1 and for {version} the workflow ran the tests with them,\n"
+                               "  with the fake orca)."),
                  "README.ja.md": (f"- **版 {version} の本番の道のうち、上の1回の外の事。**",
                                   "試していない事: claude.ai からの `read_replies`", "本物の Orca に対する `check_live.py`",
                                   "macOS と Linux の実機でのこの版",
                                   "上の1回について記録が無い事: 0.1.1 の時に足したコネクタがそのまま使えるか",
-                                  f"- 版 {version} では、GitHub の自動の試験をこれを書いた時点でまだ走らせていません",
-                                  "macOS と Linux の試験、Python 3.11・3.13・3.14 の試験は、これからです",
-                                  "試験を回したのは、Windows の PC 1台の Python 3.12 だけです",
-                                  "もう一度走らせるまで、新しい部品には当てはまりません",
-                                  "2つの形のどちらで話すか", "`opentelemetry-api`")}
+                                  "2つの形のどちらで話すか", "`opentelemetry-api`",
+                                  "- macOS と Linux での、本物の Orca・Tailscale・claude.ai",
+                                  f"0.1.1 と {version} の時に、GitHub の自動の試験がそこで通った事(上)で分かるのは Python の部分だけで、"
+                                  "本物の Orca とのつなぎは分かりません。",
+                                  f"- Python 3.11・3.13・3.14 と本物の Orca(これらの版では、0.1.1 と {version} の時に、"
+                                  "自動の試験で偽の orca の試験が通っただけです)。")}
         # the words of before the version was set, and of before the trial, are gone from every document
         gone = ("The code after 0.1.1", "the code after 0.1.1", "0.1.1 の後のコード", "the code after it for",
                 "Checked with the MCP package 2", "MCP の部品の 2 系で確かめた",
                 "everything outside the automatic tests", "自動の試験の外の事を全部",
                 "has not\n  been connected to claude.ai", "まだ claude.ai につないでいません",
                 "has not been tried with claude.ai", "claude.ai からまだ試していない",
-                "was not run with it either", "2 系では回していません")
+                "was not run with it either", "2 系では回していません",
+                # and the words of before the workflow on GitHub ran for this version
+                "automatic tests on one computer", "1台の PC での自動の試験",
+                "Nothing was installed or run for 11 of the 12", "12通りのうち11通りは、入れても動かしてもいない",
+                "the workflow on GitHub has not run", "GitHub の自動の試験をこれを書いた時点でまだ走らせていません",
+                "The tests ran on one Windows computer", "試験を回したのは、Windows の PC 1台の Python 3.12 だけです")
         for name in self.TESTED:
             newer, (now, _, never) = self._newer(name), self._tested(name)
             entry, rest = self._real_path(name)
@@ -3290,8 +3320,19 @@ class ReleaseDocsTest(unittest.TestCase):
                 self.assertNotRegex(entry, r"\d+ (calls?|times|jobs|checks)|\d+回|\d+件")      # no count was written down
                 # outside that entry, nothing of the real path stands in the list for this version
                 for claim in ("→", "The real path", "本番の道(", "phone", "スマホ", "Orca 1.4", "check_live",
-                              "The workflow on GitHub", "GitHub の自動の試験", "jobs passed", "件の仕事"):
+                              "2026-12-09", "13 jobs", "13件", "228", "61 end-to-end", "通しの試験61件"):
                     self.assertNotIn(claim, rest, claim)
+                # the run of the workflow for this version is the last entry, and the only one that names a commit
+                run = newer.rstrip("\n").split("\n- ")[-1]
+                self.assertTrue(("- " + run).startswith(ci[name][0]), run[:80])
+                order = [run.index(ph.removeprefix("- ")) for ph in ci[name]]
+                self.assertEqual(order, sorted(order))
+                self.assertTrue(run.endswith(ci[name][-1]))
+                self.assertEqual(re.findall(r"`([0-9a-f]{7,40})`", newer), ["dac4d61"])
+                for claim in ("none skipped", "none was skipped", "飛ばされた試験は無い", "all 13", "13件",
+                              "with a real Orca", "本物の Orca で", "本物の Orca と"):
+                    self.assertNotIn(claim, run, claim)
+                self.assertNotRegex(run, r"\d+ (unit |end-to-end )?tests|\d+ passed|単体 ?\d+|通し ?\d+|\d+件の試験")
                 self.assertNotIn("mcp 1.", newer)
                 for ph in gone:
                     self.assertNotIn(ph, self._read(name), ph)
@@ -3311,9 +3352,10 @@ class ReleaseDocsTest(unittest.TestCase):
                 "- **Tried with claude.ai once, on one computer.** On 2026-12-10, from a claude.ai conversation through\n"
                 "  Tailscale Funnel to a Windows 11 PC, `list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply`\n"
                 "  worked with the code of this version.",
-                "Everything else that was checked for this version is an automatic\n  test on one Windows computer with Python 3.12",
+                "Everything else that was checked for this version is an automatic\n  test or our own request, none with a real Orca",
                 "Not tried:\n  `read_replies` through claude.ai, `check_live.py` against a real Orca, and a real macOS or Linux computer.",
-                "The workflow on GitHub (macOS, Linux, Python 3.11, 3.13 and 3.14) had not run for this version when this\n  was written.",
+                "The workflow on GitHub ran the tests with the fake orca, for the commit `dac4d61`, on its own machines\n"
+                "  with Windows, macOS and Linux and Python 3.11, 3.12, 3.13 and 3.14: they passed in all 12.",
                 "What was seen over the real path with 0.1.1 is not counted for this version.",
                 "(`serverInfo.version`) is now the version of this server", "`subscriptions/listen` is answered with \"method not found\"",
                 "has a `packages` line")
@@ -3324,10 +3366,11 @@ class ReleaseDocsTest(unittest.TestCase):
         entry = new[new.index(told[3]):new.index(told[7]) + len(told[7])]
         self.assertEqual(re.findall(r"`(\w+)`", entry.split("Everything else")[0]),
                          ["list_needs_you", "show_item", "ask_orchestrator", "wait_reply"])
-        for claim in ("phone", "browser", "Orca 1.4", "once each", "13 jobs", "2026-12-09", "origin"):
+        for claim in ("phone", "browser", "Orca 1.4", "once each", "13 jobs", "2026-12-09", "origin", "228", "skipped"):
             self.assertNotIn(claim, entry, claim)
         for ph in ("The version number and the date are set when they are published",
-                   "**This has not been tried with claude.ai.**", "working, is open"):
+                   "**This has not been tried with claude.ai.**", "working, is open",
+                   "had not run for this version", "on one Windows computer with Python 3.12"):
             self.assertNotIn(ph, log, ph)
         # the checklist: a table of its own for this version, in which a step that was not run says so and
         # nothing of the run for 0.1.1 stands; the run for 0.1.1 is kept above it under its own heading
@@ -3344,11 +3387,21 @@ class ReleaseDocsTest(unittest.TestCase):
         for step, result in (("Real key string in any file", "not run: "),
                              ("Live read-only check against a real Orca (`check_live.py`)", "not run for this version"),
                              ("Clone from GitHub without login, install as in the README, run the tests", "not run: "),
-                             ("The workflow on GitHub (`.github/workflows/tests.yml`)", "not run for this version"),
+                             ("The workflow on GitHub (`.github/workflows/tests.yml`)",
+                              "run for the commit `dac4d61` (the commit of the row below that leaves out the block of asyncio): "
+                              "the 12 jobs of tests"),
                              ("Private way to report in `SECURITY.md`", "not run: "),
                              ("Safeguards broken on purpose", "not run again for this version: ")):
             with self.subTest(step=step):
                 self.assertTrue(rows[step].startswith(result), rows[step][:60])
+        ci_row = rows["The workflow on GitHub (`.github/workflows/tests.yml`)"]
+        for ph in ("and the job of `pip-audit` all passed", "did not start the first time",
+                   "it was run again on its own and passed", "whether any was skipped, was not noted",
+                   "The tests use the fake orca", "a real Orca, Tailscale and claude.ai on macOS and Linux are still open",
+                   "The run for the commit of the last row is not counted here"):
+            self.assertIn(ph, ci_row)
+        self.assertNotRegex(ci_row, r"none (was )?skipped|\d+ passed|\d+ (unit |end-to-end )?tests|with a real Orca")
+        self.assertTrue(any("leave out, when they count, the block" in k for k in rows))     # the row it names
         path = rows["The real path with this version (claude.ai → Tailscale Funnel → Windows → Orca)"]
         for ph in ("one trial on 2026-12-10, before this run and not repeated by it:",
                    "`list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply` worked.",

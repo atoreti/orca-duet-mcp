@@ -726,8 +726,9 @@ with claude.ai, so what was seen with 0.1.1 over the real path does not carry ov
 keep the two apart.
 
 Checked for version 0.2.0 (Windows 11, Python 3.12, mcp 2.3.0, uvicorn 0.55.0). But for the one entry
-about the real path, these are automatic tests on one computer and our own requests to the server, in which
-no claude.ai, no Tailscale and no real Orca took part:
+about the real path, these are automatic tests and our own requests to the server, in which
+no claude.ai, no Tailscale and no real Orca took part. All of them ran on one computer, but for the last
+entry, which ran on the machines of GitHub:
 
 - The real path on 2026-12-10: a claude.ai conversation → Tailscale Funnel → a Windows 11 PC with the code
   of this version → Orca. `list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply` worked.
@@ -800,7 +801,16 @@ no claude.ai, no Tailscale and no real Orca took part:
 - `pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-10.
 - The list of packages for Windows, Linux and macOS with Python 3.11, 3.12, 3.13 and 3.14 was worked out
   with a resolver (12 combinations): each gives the versions in `constraints.txt` (`pywin32` on Windows
-  only). Nothing was installed or run for 11 of the 12; see "Not checked yet".
+  only). The workflow on GitHub installed the pinned packages on all 12 (the next entry); which versions it
+  installed there was not looked at.
+- The workflow on GitHub (`.github/workflows/tests.yml`) for the commit `dac4d61`, as seen on 2026-12-11: the
+  12 jobs of tests (`ubuntu-latest`, `windows-latest` and `macos-latest`, each with Python 3.11, 3.12, 3.13
+  and 3.14) and the job of `pip-audit` over the pinned packages all passed. The job on `macos-latest` with
+  Python 3.11 did not start the first time (no machine of GitHub took it); it was run again on its own and
+  passed. How many tests ran in each job, and whether any was skipped, was not noted. The tests use the fake
+  orca, so this does not check a real Orca, Tailscale or claude.ai on any of these systems. The commit that
+  added this entry changed only the documents and the checks of their wording; the workflow runs again for
+  it, and that run is not counted here.
 
 Checked for version 0.1.1, which used the MCP package 1, and not repeated with the MCP package 2 (Windows 11,
 Python 3.12, mcp 1.30.0, uvicorn 0.55.0). In this list, "this version" means 0.1.1:
@@ -896,10 +906,6 @@ Not checked yet:
   written down for the trial: whether a connector that was added for 0.1.1 goes on working, and the things
   listed below for the runs with 0.1.1 (the door lock after wrong keys, the browser and the desktop app,
   setting the server up from this README from the start).
-- With version 0.2.0: the workflow on GitHub has not run at the time of writing, so the tests on macOS and
-  Linux and the tests with Python 3.11, 3.13 and 3.14 are open. The tests ran on one Windows computer with
-  Python 3.12. What the workflow showed for 0.1.1 (see above) does not hold for the new packages until it
-  has run again.
 - Which of the two ways of talking claude.ai uses with a server on the MCP package 2, and whether it asks for
   the stream that stays open (`subscriptions/listen`), which this server does not offer.
 - That `opentelemetry-api`, a package the MCP package 2 brings in, sends nothing anywhere was not measured.
@@ -908,9 +914,10 @@ Not checked yet:
   `baggage`) a request carries in `_meta`, and what it prints about that goes through the filter above.
 - macOS and Linux with a real Orca, Tailscale and claude.ai, and running the server there in daily use. So
   are the `pbcopy`, `xclip`, `wl-copy`, `mkdir -p`, `python3` and `./.venv/bin/python` lines above. The tests
-  passing there for 0.1.1 (see above) shows the Python side only, not the connection to a real Orca.
-- Python 3.11, 3.13 and 3.14 with a real Orca (for 0.1.1 the workflow ran the tests with them, with the
-  fake orca).
+  passing there in the workflow on GitHub, for 0.1.1 and for 0.2.0 (see above), shows the Python side only,
+  not the connection to a real Orca.
+- Python 3.11, 3.13 and 3.14 with a real Orca (for 0.1.1 and for 0.2.0 the workflow ran the tests with them,
+  with the fake orca).
 - Over the real path with version 0.1.1: the door lock after wrong keys, claude.ai in a browser or in the
   desktop app (the phone app is the only one known to have been used: for the second run it was not noted), and
   setting the server up from this README from the start (the first run put it at a second path, the second took

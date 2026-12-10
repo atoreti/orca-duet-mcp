@@ -25,10 +25,11 @@ virtual environment), start the server. Your key, config file and sent list are 
 - **Tried with claude.ai once, on one computer.** On 2026-12-10, from a claude.ai conversation through
   Tailscale Funnel to a Windows 11 PC, `list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply`
   worked with the code of this version. Everything else that was checked for this version is an automatic
-  test on one Windows computer with Python 3.12 (see "What has been tested" in the README). Not tried:
+  test or our own request, none with a real Orca (see "What has been tested" in the README). Not tried:
   `read_replies` through claude.ai, `check_live.py` against a real Orca, and a real macOS or Linux computer.
-  The workflow on GitHub (macOS, Linux, Python 3.11, 3.13 and 3.14) had not run for this version when this
-  was written. What was seen over the real path with 0.1.1 is not counted for this version.
+  The workflow on GitHub ran the tests with the fake orca, for the commit `dac4d61`, on its own machines
+  with Windows, macOS and Linux and Python 3.11, 3.12, 3.13 and 3.14: they passed in all 12.
+  What was seen over the real path with 0.1.1 is not counted for this version.
 - The version a client is told (`serverInfo.version`) is now the version of this server. With `mcp` 1.30.0
   it was the version of the MCP package ("1.30.0").
 - At the same address (`/mcp`) the MCP package 2 also serves a newer way of talking, in which each request
