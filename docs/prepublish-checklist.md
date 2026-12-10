@@ -106,10 +106,11 @@ workflow (`server.py` is the same). What was run again for them is in the last r
 | Run again for the commit that wrote the result of the workflow, 2026-12-09 | unit and end-to-end tests: 289 passed (Windows 11, Python 3.12, from the working copy); the same 21 words: 0 hits in the added lines; the new checks of the workflow result broken on purpose, 21 variants: every one made them fail. The workflow has not been looked at for this commit |
 | For the code after 0.1.1 (the move to the MCP package 2), 2026-12-09. Only what this row names was run | unit and end-to-end tests: 342 passed, none skipped (Windows 11, Python 3.12; in a virtual environment made from `requirements.txt` and `constraints.txt` alone, and in one that held the packages of 0.1.1 with the pinned packages installed again); `pip-audit` over `constraints.txt`: no known vulnerabilities; a short private word list (10 patterns): 0 hits in the lines added since 0.1.1; the changes broken on purpose, 63 variants: every one made the tests fail. Not run: every other row of this table (the full word list over all files and the history, the search for key-shaped strings, the clean clone, `check_live.py`, the real path from claude.ai, the workflow on GitHub) |
 
-## Last run (2026-12-10, version 0.2.0)
+## Last run (2026-12-11, version 0.2.0)
 
 **This table is the run for 0.2.0**, the version that moved the server to the MCP package 2. A step that was
-not run for this version says "not run". No result of the run for 0.1.1 above is counted here.
+not run for this version says "not run". No result of the run for 0.1.1 above is counted here. Most rows
+were run on 2026-12-10; the last two rows were run on 2026-12-11, for the two commits after the rest.
 
 | Check | Result |
 |---|---|
@@ -129,7 +130,7 @@ not run for this version says "not run". No result of the run for 0.1.1 above is
 | Clone from GitHub without login, install as in the README, run the tests | not run: this version was not on GitHub at the time of this run |
 | The workflow on GitHub (`.github/workflows/tests.yml`) | not run for this version at the time of writing; macOS, Linux and Python 3.11, 3.13 and 3.14 are open for it |
 | README claims | the statements written for this version (the status line, the list "Checked for version 0.2.0", the first two entries of "Not checked yet", the note for those who come from 0.1.1) were held against what was run here and against the report of the trial. The lists for 0.1.1 and 0.1.0 were left as they were and not checked again |
-| `CHANGELOG.md` | entry `0.2.0 (2026-12-10)`; it says to install the pinned packages again |
+| `CHANGELOG.md` | entry `0.2.0 (2026-12-11)`; it says to install the pinned packages again |
 | Private way to report in `SECURITY.md` | not run: the page was not opened again. The text names the same way as for 0.1.1 ("Report a vulnerability" on the Security tab) |
 | Copyright holder in `LICENSE` | atoreti (MIT) |
 | Run again for the commit after this table, 2026-12-11: the fake orca of the tests notes its trouble in a file for each note. (Two fakes that added their note to one file at the same moment could lose one of the notes on Windows. The workflow on GitHub, run once for the commit of this table, failed in that one test on Windows with Python 3.11 and 3.13; that run is not counted as a result here.) | unit and end-to-end tests: 366 passed (258 unit, 108 end-to-end), none skipped, in the two virtual environments named above (Python 3.12) and in three new ones made from `requirements.txt` and `constraints.txt` with Python 3.11, 3.13 and 3.14 on the same Windows computer; the two tests of the notes run again and again, 80 times each (Python 3.11 to 3.14; 15 of the 80 with 16 other processes keeping the processors busy): no failure; the way the notes are kept broken on purpose, 12 variants: every one made the tests fail; the 10 patterns of private words: 0 hits in the added lines. Not run again: the clean clone, `pip-audit`, the other rows of this table |

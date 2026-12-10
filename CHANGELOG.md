@@ -8,7 +8,7 @@ To upgrade: stop the server, replace the files of this folder with the new versi
 pinned packages again (`python -m pip install -r requirements.txt -c constraints.txt` with the Python of your
 virtual environment), start the server. Your key, config file and sent list are kept; they live in `state_dir`.
 
-## 0.2.0 (2026-12-10)
+## 0.2.0 (2026-12-11)
 
 ### Changed
 
