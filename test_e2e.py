@@ -112,8 +112,26 @@ def http_status(url, headers=None):
         return None  # not listening (yet)
 
 
+def wait_until(look, enough, timeout: float, what: str, pause: float = 0.02):
+    """Calls `look()` again and again until `enough(what it gave)` is true, and returns what it gave then.
+    When that has not happened after `timeout` seconds, this is an AssertionError that names `what` and shows
+    what was seen last: a test that waits for something fails when it does not come, it does not go on."""
+    deadline = time.monotonic() + timeout
+    while True:
+        seen = look()
+        if enough(seen):
+            return seen
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{what} within {timeout:g} s. Seen last:\n{str(seen)[-2000:]}")
+        time.sleep(pause)
+
+
 class LiveServer:
     """One server.py process with its own temporary state, config file and fake Orca."""
+
+    # The line the server prints for the request of screen() below, and for no request a test sends: the
+    # MCP package refused a call of wait_reply that has no argument. No value of a caller is in it.
+    MARK = "Tool 'wait_reply' rejected arguments: ['question_id']"
 
     def __init__(self, *, in_orca_terminal: bool = True, config: str = "", env: dict | None = None,
                  auth_fail_limit: int = 1000, way: str = "handshake"):
@@ -185,8 +203,33 @@ class LiveServer:
         raise RuntimeError(f"{why}. What it printed:\n{printed}")
 
     def output(self) -> str:
+        """What the server has printed up to this instant. A line about a request can still be on its way
+        (see screen())."""
         self.out.flush()
         return (self.tmp / "server-output.txt").read_text(encoding="utf-8", errors="replace")
+
+    def screen(self, timeout: float = 60) -> str:
+        """What the server has printed about every request it was sent so far.
+
+        A line about a request can reach the screen after the answer to that request (the line about the end
+        of a session does). So a test that reads the screen right after an answer can miss a line, and a
+        pause of a fixed length only guesses how long is enough: on a slow computer a value that should not
+        be there is then not seen, or a line that should be there is not there yet. Here one more request is
+        sent instead, whose line is known: a call of wait_reply without its argument, the single-request
+        way. The MCP package refuses it, the server prints MARK and nothing else for it, and no line goes to
+        calls.log or errors.log. The server prints in the order in which it works, so once this mark is on
+        the screen, what the server had to say about the requests before it is there as well.
+
+        The mark has to come within `timeout` seconds. When it does not, that is an error, not a shorter
+        screen. The marks are left out of what is returned, so that two screens can be compared."""
+        mark = self.MARK + "\n"
+        marks = self.output().count(mark)
+        status, _, body = self.single("tools/call", {"name": "wait_reply", "arguments": {}}, {"mcp-name": "wait_reply"})
+        if status != 200 or "Error executing tool wait_reply" not in body:
+            raise AssertionError(f"the request that marks the screen was answered with {status}: {body[:300]}")
+        printed = wait_until(self.output, lambda text: text.count(mark) > marks, timeout,
+                             "the server did not print the line that marks the screen")
+        return printed.replace(mark, "")
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -441,6 +484,62 @@ class OriginRecordTest(_Live):
         self.assertEqual((last["tool"], last["origin"]), ("wait_reply", "https://claude.ai"))
 
 
+class ScreenMarkTest(unittest.TestCase):
+    """LiveServer.screen(): the tests below rely on it when they say that something is not on the screen of
+    the server. Here the server is not started; what it "prints" is given, so nothing depends on how fast
+    anything is. (With the real server: HeaderValuesOnScreenTest.test_the_screen_holds_what_was_printed_after_an_answer.)"""
+
+    ANSWER = (200, {}, '{"result":{"content":[{"text":"Error executing tool wait_reply: 1 validation error"}]}}')
+
+    def _server(self, printed, answer=ANSWER):
+        """A LiveServer that is not started. Each look at its screen gives the next of `printed` (the last
+        one again and again). Returns it and the list of the requests it was asked to send."""
+        ls = LiveServer()
+        self.addCleanup(ls.stop)
+        texts, asked = list(printed), []
+        ls.looks = 0
+
+        def output():
+            ls.looks += 1
+            return texts.pop(0) if len(texts) > 1 else texts[0]
+        ls.output = output
+        ls.single = lambda *a, **kw: asked.append((a, kw)) or answer
+        return ls, asked
+
+    def test_the_screen_is_read_when_its_mark_has_come_and_not_before(self):
+        mark = LiveServer.MARK + "\n"
+        ls, asked = self._server([
+            "old line\n" + mark,                                    # (the look before the request: one mark of before)
+            "old line\n" + mark,                                    # the new mark is not there yet,
+            "old line\n" + mark + "a line that came la",            # nor here,
+            "old line\n" + mark + "a line that came late\n" + mark[:-1],        # and not while its line has no end
+            "old line\n" + mark + "a line that came late\n" + mark,
+            "old line\n" + mark + "a line that came late\n" + mark + "printed after the mark\n"])
+        self.assertEqual(ls.screen(timeout=30), "old line\na line that came late\n")     # without the marks
+        self.assertEqual(ls.looks, 5)                               # it looked until the mark was whole, no longer
+        self.assertEqual(asked, [(("tools/call", {"name": "wait_reply", "arguments": {}}, {"mcp-name": "wait_reply"}), {})])
+
+    def test_a_mark_that_does_not_come_is_an_error_not_a_shorter_screen(self):
+        ls, asked = self._server(["a line\n"])
+        with self.assertRaisesRegex(AssertionError, r"\Athe server did not print the line that marks the screen "
+                                                    r"within 0\.3 s\. Seen last:\na line\n\Z"):
+            ls.screen(timeout=0.3)
+        self.assertGreater(ls.looks, 2)                             # it did look more than once before it gave up
+        self.assertEqual(len(asked), 1)
+        # a request for the mark that is not answered as expected is an error at once, before any waiting
+        for answer in ((429, {}, "locked"), (200, {}, '{"result":{"tools":[]}}')):
+            ls, asked = self._server(["a line\n" + LiveServer.MARK + "\n"], answer)
+            with self.assertRaisesRegex(AssertionError, "the request that marks the screen was answered with"):
+                ls.screen(timeout=30)
+            self.assertEqual(ls.looks, 1)
+        # wait_until itself: it stops at the first look that is enough, and it does give up
+        looks = iter(range(10))
+        self.assertEqual(wait_until(lambda: next(looks), lambda n: n == 3, 30, "three did not come", pause=0), 3)
+        self.assertEqual(next(looks), 4)
+        with self.assertRaisesRegex(AssertionError, r"\Athree did not come within 0\.2 s\. Seen last:\nnothing\Z"):
+            wait_until(lambda: "nothing", lambda seen: False, 0.2, "three did not come", pause=0.01)
+
+
 class HeaderValuesOnScreenTest(_Live):
     """What a client puts into a header must not show up on the screen of the server or in its logs, also
     for a request that holds the right key and is refused further in, by the MCP package.
@@ -537,13 +636,31 @@ class HeaderValuesOnScreenTest(_Live):
         # A request the door refuses gets nothing of its headers printed either.
         self.assertEqual(http_status(self.srv.url, {"authorization": "Bearer " + "x" * 64,
                                                     "x-anything": "SECRET-door-marker"}), 401)
-        time.sleep(1.0)                     # what the server prints arrives a moment after its answer
-        for where, text in (("screen", self.srv.output()), ("logs", self.srv.log_text())):
+        screen = self.srv.screen()          # all the server printed about these requests, however late
+        for where, text in (("screen", screen), ("logs", self.srv.log_text())):
             with self.subTest(where=where):
                 self.assertNotIn("marker", text.lower())
                 self.assertNotIn("text/plain", text)
                 self.assertNotIn("SECRET", text)
         self.assertEqual(tools, ["show_item"] * 3)      # the three tool calls went through the door and were served
+        # The screen that was searched does hold what the server printed after an answer: the end of the
+        # session of each request that was served the handshake way (three of the cases above).
+        self.assertGreaterEqual(screen.count("Terminating session: None\n"), 3)
+
+    def test_the_screen_holds_what_was_printed_after_an_answer(self):
+        """With the real server: the line about the end of a session is printed after the answer has gone
+        out. LiveServer.screen() has it every time, without a pause; the marks it uses are not in what it
+        returns, and they add nothing to the logs."""
+        late = "Terminating session: None\n"
+        before, logs = self.srv.screen().count(late), self.srv.log_text()
+        for i in range(1, 21):
+            status, _, body = self.srv.post({"jsonrpc": "2.0", "id": i, "method": "tools/list"})
+            self.assertEqual(status, 200, body[:300])
+            screen = self.srv.screen()
+            self.assertEqual(screen.count(late), before + i, f"after request {i}")
+            self.assertNotIn(LiveServer.MARK, screen)
+        self.assertGreaterEqual(self.srv.output().count(LiveServer.MARK + "\n"), 21)     # the marks were printed
+        self.assertEqual(self.srv.log_text(), logs)
 
 
 class VersionThatDoesNotFitTest(_Live):
@@ -575,9 +692,9 @@ class VersionThatDoesNotFitTest(_Live):
         return message if version is None else {**message, "params": {"_meta": {**ENVELOPE, self.VERSION: version}}}
 
     def _quiet(self):
-        """(screen, logs), after what the server prints has had the time to arrive."""
-        time.sleep(1.0)
-        return self.srv.output(), self.srv.log_text()
+        """(screen, logs), once what the server prints about the requests so far has arrived (not after a
+        pause of a fixed length: see LiveServer.screen)."""
+        return self.srv.screen(), self.srv.log_text()
 
     def _refusals(self, cases, code, message):
         """Sends each case and checks its answer; returns the text of all answers. Then the screen and the logs
@@ -723,8 +840,7 @@ class CallerValuesOnScreenTest(_Live):
                 status, body = self._ask(method, params, meta)
                 self.assertEqual(status, want, body[:300])
                 self.assertIn(holds, body)
-        time.sleep(1.0)                     # what the server prints arrives a moment after its answer
-        screen, logs = self.srv.output(), self.srv.log_text()
+        screen, logs = self.srv.screen(), self.srv.log_text()       # all it printed about them, however late
         for where, text in (("screen", screen), ("logs", logs)):
             with self.subTest(where=where):
                 self.assertNotIn("marker", text.lower())
