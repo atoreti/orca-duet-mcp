@@ -9,6 +9,7 @@ Run: python -m unittest test_e2e -v        (or `python -m unittest -v` for every
 import asyncio
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -124,6 +125,31 @@ def wait_until(look, enough, timeout: float, what: str, pause: float = 0.02):
         if time.monotonic() >= deadline:
             raise AssertionError(f"{what} within {timeout:g} s. Seen last:\n{str(seen)[-2000:]}")
         time.sleep(pause)
+
+
+# Python's asyncio on Windows (its proactor event loop) writes this block to the screen of the server now and
+# then: when it closes a connection that the client has already reset, shutting the socket down fails. A
+# request without a key, as the check of LiveServer.start() that the server is up sends it, is followed by
+# the block now and then (a few of 100, seen with Python 3.11 to 3.14). The block comes from asyncio, not from
+# the server or the MCP package, and it is about no request of a test. Only this block, whole, is matched: in
+# the forms of Python 3.11 and 3.12 (`(None)`) and of 3.13 and 3.14 (`()`, and lines that point at the code).
+# Another callback, another place in asyncio, another error or a traceback of the server is not.
+ASYNCIO_RESET = re.compile(
+    r"^Exception in callback _ProactorBasePipeTransport\._call_connection_lost\((?:None)?\)\n"
+    r"handle: <Handle _ProactorBasePipeTransport\._call_connection_lost\((?:None)?\)>\n"
+    r"Traceback \(most recent call last\):\n"
+    r"  File \"[^\"\n]*[\\/]asyncio[\\/]events\.py\", line \d+, in _run\n"
+    r"    self\._context\.run\(self\._callback, \*self\._args\)\n"
+    r"(?:    [~^]+\n)?"
+    r"  File \"[^\"\n]*[\\/]asyncio[\\/]proactor_events\.py\", line \d+, in _call_connection_lost\n"
+    r"    self\._sock\.shutdown\(socket\.SHUT_RDWR\)\n"
+    r"(?:    [~^]+\n)?"
+    r"ConnectionResetError: \[WinError 10054\][^\n]*\n", re.M)
+
+
+def without_asyncio_resets(screen: str) -> tuple[str, int]:
+    """The screen without the blocks of ASYNCIO_RESET, and how many were taken out."""
+    return ASYNCIO_RESET.subn("", screen)
 
 
 class LiveServer:
@@ -846,8 +872,11 @@ class CallerValuesOnScreenTest(_Live):
                 self.assertNotIn("marker", text.lower())
                 self.assertNotIn("SECRET", text)
         # Every line about these requests is still on the screen, with its fixed words: a failure stays visible.
+        # The lines are counted without the blocks asyncio on Windows may print about the check that the server
+        # is up (ASYNCIO_RESET): they are about no request of this test, and their traceback would be counted.
+        # Every other traceback is counted, so one more or one less from the server still fails here.
         h = self.HIDDEN
-        lines = screen.splitlines()
+        lines = without_asyncio_resets(screen)[0].splitlines()
         for line, times in ((f"Tool {h} failed: {h}", 1), (f"Resource {h} failed: {h}", 2),
                             (f"Baggage list-member `{h}` doesn't match the format", 2),
                             (f"Invalid baggage entry: `{h}`", 1),
@@ -862,6 +891,71 @@ class CallerValuesOnScreenTest(_Live):
                 self.assertEqual(lines.count(line), times, screen[-3000:])
         # The one call that reached a tool of this server is in calls.log; the others never got that far.
         self.assertEqual([(c["tool"], c["ok"]) for c in self.srv.call_lines()[before:]], [("show_item", True)])
+
+
+class AsyncioResetTest(unittest.TestCase):
+    """ASYNCIO_RESET (used by CallerValuesOnScreenTest to count the lines of the server) takes out the block
+    asyncio on Windows prints about a connection a client reset, whole, and nothing else."""
+
+    ENDS = ("ConnectionResetError: [WinError 10054] An existing connection was forcibly closed by the remote host\n",
+            "ConnectionResetError: [WinError 10054] 既存の接続はリモート ホストに強制的に切断されました。\n")
+
+    @staticmethod
+    def block(new_form: bool, end: str = ENDS[0], callback: str = "_call_connection_lost",
+              where: str = "proactor_events.py", lib: str = "C:\\Python3\\Lib\\asyncio\\") -> str:
+        """The block as Python 3.11 and 3.12 (new_form False) or 3.13 and 3.14 (True) print it."""
+        arg = "" if new_form else "None"
+        first, second = (("    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n", "    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^\n")
+                         if new_form else ("", ""))
+        return (f"Exception in callback _ProactorBasePipeTransport.{callback}({arg})\n"
+                f"handle: <Handle _ProactorBasePipeTransport.{callback}({arg})>\n"
+                "Traceback (most recent call last):\n"
+                f'  File "{lib}events.py", line 88, in _run\n'
+                "    self._context.run(self._callback, *self._args)\n" + first +
+                f'  File "{lib}{where}", line 165, in {callback}\n'
+                "    self._sock.shutdown(socket.SHUT_RDWR)\n" + second + end)
+
+    def test_only_the_block_of_asyncio_about_a_reset_connection_is_taken_out(self):
+        around = ("orca-duet MCP 0.2.0: listening\n", "Tool (value not shown) failed: (value not shown)\n", "the end\n")
+        for new_form in (False, True):
+            for end in self.ENDS:
+                for lib in ("C:\\Python3\\Lib\\asyncio\\", "/usr/lib/python3/asyncio/"):
+                    with self.subTest(new_form=new_form, end=end[:30], lib=lib):
+                        b = self.block(new_form, end, lib=lib)
+                        self.assertEqual(without_asyncio_resets(around[0] + b + around[1] + b + b + around[2]),
+                                         ("".join(around), 3))      # every one, and the lines around them stay
+        own = ("Traceback (most recent call last):\n  File \"C:\\x\\server.py\", line 1, in f\n"
+               "ValueError (the text of the error is not shown)\n")
+        b = self.block(True)
+        for what, text in (
+                ("a traceback of the server", own),
+                ("another error", self.block(True, "ConnectionAbortedError: [WinError 10053] An established connection"
+                                                   " was aborted\n")),
+                ("a reset in another callback", self.block(True, callback="_loop_reading")),
+                ("another place in asyncio", self.block(True, where="selector_events.py")),
+                ("a block whose last line has not come", b[:b.index("ConnectionResetError")]),
+                ("a block without its first line", b[b.index("\n") + 1:]),
+                ("a block with one more place in it", b.replace("  File ", "  File \"C:\\x\\server.py\", line 1, in f\n"
+                                                                 "    f()\n  File ", 1)),
+                ("a line that points at the code where none belongs", self.block(False).replace(
+                    "Traceback (most recent call last):\n", "Traceback (most recent call last):\n    ~~~^^^\n"))):
+            with self.subTest(what=what):
+                self.assertEqual(without_asyncio_resets("a line\n" + text + "a line\n"),
+                                 ("a line\n" + text + "a line\n", 0))
+
+    def test_the_blocks_a_real_server_prints_are_taken_out_whole(self):
+        """Requests without a key, as the check of LiveServer.start() sends them. On Windows about 1 to 3 of 100
+        are followed by the block, so with 500 of them some blocks come almost every time; whatever this Python
+        prints for them, nothing of a traceback is left once the blocks are taken out. (On other systems no
+        block comes, and the same holds.)"""
+        srv = LiveServer().start()
+        self.addCleanup(srv.stop)
+        before = len(srv.screen())
+        for _ in range(500):
+            self.assertEqual(http_status(srv.url), 401)
+        left, _ = without_asyncio_resets(srv.screen()[before:])
+        for word in ("Traceback", "Exception in callback", "ConnectionResetError", "WinError"):
+            self.assertNotIn(word, left)
 
 
 class SameMomentKeyTest(unittest.TestCase):
