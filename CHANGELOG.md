@@ -8,9 +8,7 @@ To upgrade: stop the server, replace the files of this folder with the new versi
 pinned packages again (`python -m pip install -r requirements.txt -c constraints.txt` with the Python of your
 virtual environment), start the server. Your key, config file and sent list are kept; they live in `state_dir`.
 
-## Unreleased
-
-Changes that are in the repository after 0.1.1. The version number and the date are set when they are published.
+## 0.2.0 (2026-12-10)
 
 ### Changed
 
@@ -24,10 +22,13 @@ Changes that are in the repository after 0.1.1. The version number and the date 
   `httpcore`, `certifi`, `pydantic-settings` and `python-dotenv` are no longer needed, and `httpx2`,
   `httpcore2`, `mcp-types`, `opentelemetry-api` and `truststore` came in. An environment that had the old
   ones keeps them, unused; a new virtual environment does not get them.
-- **This has not been tried with claude.ai.** Everything that was checked with the MCP package 2 is an
-  automatic test on one Windows computer with Python 3.12 (see "What has been tested" in the README). Whether
-  claude.ai connects to a server on the MCP package 2, and whether a connector added for 0.1.1 goes on
-  working, is open; so are macOS, Linux, Python 3.11, 3.13 and 3.14, and the workflow on GitHub.
+- **Tried with claude.ai once, on one computer.** On 2026-12-10, from a claude.ai conversation through
+  Tailscale Funnel to a Windows 11 PC, `list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply`
+  worked with the code of this version. Everything else that was checked for this version is an automatic
+  test on one Windows computer with Python 3.12 (see "What has been tested" in the README). Not tried:
+  `read_replies` through claude.ai, `check_live.py` against a real Orca, and a real macOS or Linux computer.
+  The workflow on GitHub (macOS, Linux, Python 3.11, 3.13 and 3.14) had not run for this version when this
+  was written. What was seen over the real path with 0.1.1 is not counted for this version.
 - The version a client is told (`serverInfo.version`) is now the version of this server. With `mcp` 1.30.0
   it was the version of the MCP package ("1.30.0").
 - At the same address (`/mcp`) the MCP package 2 also serves a newer way of talking, in which each request

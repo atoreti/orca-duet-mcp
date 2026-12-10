@@ -1,6 +1,7 @@
 # Pre-publish checklist
 
-Run this before every push to a public place. Result of the last run is at the bottom.
+Run this before every push to a public place. The result of the last run is at the bottom; above it, the run
+for the version before is kept as it was written.
 
 ## 1. No personal information
 
@@ -70,12 +71,12 @@ Steps nobody has run are listed under "Not checked yet".
 
 `LICENSE` is MIT. Copyright holder: atoreti.
 
-## Last run (2026-12-09, version 0.1.1)
+## Run for version 0.1.1 (2026-12-09)
 
-**This table is the run for 0.1.1. The checklist has not been run again for the code after 0.1.1**, which
-moved the server to the MCP package 2 (`server.py`, the tests, `requirements.txt`, `constraints.txt` and the
-documents changed). Run every step again before that code is published, and write the new table under a new
-heading. What was run for that code so far is in the last row; everything else in the table is about 0.1.1.
+**This table is the run for 0.1.1, kept as it was written then. None of its results is counted for 0.2.0**,
+which moved the server to the MCP package 2; the run for 0.2.0 is the table under "Last run" below. The
+last row was written before 0.2.0 had its number: "the code after 0.1.1" in it is the code that became
+0.2.0.
 
 The rows were run on the commit that first wrote this table for 0.1.1; "this commit" in them means that one.
 Later commits added to the documents and to their tests the second run on the real path, then the result of the
@@ -104,3 +105,30 @@ workflow (`server.py` is the same). What was run again for them is in the last r
 | Run again for the later commit (the second run on the real path), 2026-12-09 | unit and end-to-end tests: 289 passed (Windows 11, Python 3.12, from the working copy); a shorter private word list (21 words): 0 hits in the added lines, only made-up examples in the files and the history; the rewritten check of the two runs broken on purpose, 30 variants: every one made it fail. Not run again: clean clone, `check_live.py`, the rows above |
 | Run again for the commit that wrote the result of the workflow, 2026-12-09 | unit and end-to-end tests: 289 passed (Windows 11, Python 3.12, from the working copy); the same 21 words: 0 hits in the added lines; the new checks of the workflow result broken on purpose, 21 variants: every one made them fail. The workflow has not been looked at for this commit |
 | For the code after 0.1.1 (the move to the MCP package 2), 2026-12-09. Only what this row names was run | unit and end-to-end tests: 342 passed, none skipped (Windows 11, Python 3.12; in a virtual environment made from `requirements.txt` and `constraints.txt` alone, and in one that held the packages of 0.1.1 with the pinned packages installed again); `pip-audit` over `constraints.txt`: no known vulnerabilities; a short private word list (10 patterns): 0 hits in the lines added since 0.1.1; the changes broken on purpose, 63 variants: every one made the tests fail. Not run: every other row of this table (the full word list over all files and the history, the search for key-shaped strings, the clean clone, `check_live.py`, the real path from claude.ai, the workflow on GitHub) |
+
+## Last run (2026-12-10, version 0.2.0)
+
+**This table is the run for 0.2.0**, the version that moved the server to the MCP package 2. A step that was
+not run for this version says "not run". No result of the run for 0.1.1 above is counted here.
+
+| Check | Result |
+|---|---|
+| Private words, counted with `grep` over every file git would publish (17 files): 10 patterns (user name, e-mail address, real bot names, absolute user paths) | 0 personal hits. What matched is generic: the example lines in this checklist and `/home/you/` in the sample start screen. Not run: the longer private list (32 words) of the run for 0.1.1, which was not at hand, and the count with a second program |
+| Same 10 patterns over the whole history (`git log -p --all`: 28 commits before this one, messages included) | 0 personal hits (the same generic lines) |
+| Names in the history | only `Claude <noreply@anthropic.com>` |
+| Internal notes (task ids, decision numbers, private document names), ids that look real, e-mail addresses, `ts.net` names, in every file git would publish | 0 hits. Every id, address and machine name is made up (`msg_aaaaaa111`, `my-pc.example-tailnet`, `host.test`). Not run: the same search over the history |
+| Real key string in any file | not run: this run was not allowed to read the key file; left to the person who publishes. A search for key-shaped strings (43 or more URL-safe characters) in the files and the history found test names, ruled lines and two made-up ids |
+| `.gitignore` covers key / logs / sent list / local config / `.env` / `.venv` (`git check-ignore`) | yes; `git status --ignored` lists only `.venv/` and `__pycache__/` |
+| Unit and end-to-end tests (Windows 11, Python 3.12, mcp 2.3.0) | 365 passed (258 unit, 107 end-to-end), none skipped, in two virtual environments: one made from `requirements.txt` and `constraints.txt` alone, and one that held the packages of 0.1.1 with the pinned packages installed again |
+| The checks of this version's documents broken on purpose (the version number and its date, the one trial on the real path and what is kept out of its entry, the lists of what is open, this table) | 76 variants: every one made the tests fail |
+| Safeguards broken on purpose | not run again for this version: `server.py` is the same as when the variants listed under "What has been tested" in the README were run, but for the line with the version number |
+| `pip-audit` 2.10.1 over `constraints.txt` (29 pinned packages), 2026-12-10 | no known vulnerabilities |
+| Live read-only check against a real Orca (`check_live.py`) | not run for this version |
+| The real path with this version (claude.ai → Tailscale Funnel → Windows → Orca) | one trial on 2026-12-10, before this run and not repeated by it: `list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply` worked. It is written here and in the README as it was reported by those who did it; this run saw no record of it (`calls.log` was not read). The server of the trial ran the code as it was before the version number was set: `git diff` of `server.py` between that commit and this one shows the line with the version number and no other. Not tried: `read_replies` through claude.ai, a real macOS or Linux computer |
+| Clean clone with no Git/GitHub login, fresh virtual environment from `requirements.txt` + `constraints.txt` (Python 3.12), in Git Bash | installs and tests pass (365, none skipped; cloned from the local repository at this commit, before publishing). Not run: the same in PowerShell |
+| Clone from GitHub without login, install as in the README, run the tests | not run: this version was not on GitHub at the time of this run |
+| The workflow on GitHub (`.github/workflows/tests.yml`) | not run for this version at the time of writing; macOS, Linux and Python 3.11, 3.13 and 3.14 are open for it |
+| README claims | the statements written for this version (the status line, the list "Checked for version 0.2.0", the first two entries of "Not checked yet", the note for those who come from 0.1.1) were held against what was run here and against the report of the trial. The lists for 0.1.1 and 0.1.0 were left as they were and not checked again |
+| `CHANGELOG.md` | entry `0.2.0 (2026-12-10)`; it says to install the pinned packages again |
+| Private way to report in `SECURITY.md` | not run: the page was not opened again. The text names the same way as for 0.1.1 ("Report a vulnerability" on the Security tab) |
+| Copyright holder in `LICENSE` | atoreti (MIT) |

@@ -9,8 +9,8 @@ on your own computer, while you are away from it.
 It is added to claude.ai as a **custom connector**. claude.ai calls it from Anthropic's cloud, so your
 computer needs a way to be reached from the internet. This README uses Tailscale Funnel for that.
 
-> Status: version 0.1.1, an early release. See [What has been tested](#what-has-been-tested) for exactly what was
-> checked and what was not, and [CHANGELOG.md](CHANGELOG.md) for what changed since 0.1.0. The Tailscale steps below were written from its public documentation. For claude.ai,
+> Status: version 0.2.0, an early release. See [What has been tested](#what-has-been-tested) for exactly what was
+> checked and what was not, and [CHANGELOG.md](CHANGELOG.md) for what changed since 0.1.1. The Tailscale steps below were written from its public documentation. For claude.ai,
 > screen names differ between apps and languages; see [Add it to claude.ai](#add-it-to-claudeai-as-a-custom-connector).
 
 ## What it can do (five tools)
@@ -135,7 +135,7 @@ Python gives you an older pip with known vulnerabilities (a check of a fresh env
 Those vulnerabilities concern installing packages; the running server does not use pip.
 
 **Coming from version 0.1.1 or earlier: install the packages again.** Up to 0.1.1 the server was written for
-the MCP package 1 (`mcp` 1.x). The code after 0.1.1 is written for the MCP package 2 (`mcp` 2.x) and runs
+the MCP package 1 (`mcp` 1.x). From 0.2.0 on it is written for the MCP package 2 (`mcp` 2.x) and runs
 with that one only. Do it in this order: stop the server, replace the files of this folder with the new
 version, type the two `pip` lines for your system above once more (they put the new pinned packages into the
 virtual environment you already have), and start the server again. If you leave the `pip` lines out, the
@@ -143,8 +143,9 @@ server does not start and says
 `Could not start: this version of the server needs the package mcp 2.x; the one installed here is 1.30.0.`
 followed by the command to type; `python server.py --check`, run with the Python of the virtual environment,
 says the same in its `packages` line. The key, the config file and the files in `state_dir` are used as they
-are. Whether a connector that was added in claude.ai for 0.1.1 goes on working is not known: the server on
-the MCP package 2 has not been tried with claude.ai yet (see [What has been tested](#what-has-been-tested)).
+are. Whether a connector that was added in claude.ai for 0.1.1 goes on working is not written down: the one
+trial of this version with claude.ai does not say which connector it used (see
+[What has been tested](#what-has-been-tested)). If yours does not connect, delete it and add it again.
 
 **About the commands below that start with `python`.** `python server.py` with `--check`, `--show-config`,
 `--new-key` or `--version` uses only what comes with Python, so any `python` that is 3.11 or newer runs them.
@@ -258,11 +259,11 @@ With your own config file, add `--config <path>` to the command (see Configure).
 The start prints what it uses, for example:
 
 ```text
-orca-duet MCP 0.1.1
+orca-duet MCP 0.2.0
 Settings: read from /home/you/.config/orca-duet-mcp/config.toml
 Sending: on (ask_orchestrator can send, at most 20 per hour)
 Bots: Orchestrator. Key file: /home/you/.config/orca-duet-mcp/key
-orca-duet MCP 0.1.1: listening on http://127.0.0.1:8791/mcp (Ctrl+C to stop).
+orca-duet MCP 0.2.0: listening on http://127.0.0.1:8791/mcp (Ctrl+C to stop).
 ```
 
 - `Settings:` says which config file was read. Without a file it says
@@ -720,14 +721,19 @@ To report a weak point, see [SECURITY.md](SECURITY.md).
 
 ## What has been tested
 
-The code after 0.1.1 uses the MCP package 2 in place of the MCP package 1. That is the part that speaks
+Version 0.2.0 uses the MCP package 2 in place of the MCP package 1. That is the part that speaks
 with claude.ai, so what was seen with 0.1.1 over the real path does not carry over to it. The lists below
 keep the two apart.
 
-Checked with the MCP package 2 (the code after 0.1.1; Windows 11, Python 3.12, mcp 2.3.0, uvicorn 0.55.0).
-These are automatic tests on one computer and our own requests to the server; no claude.ai, no Tailscale and
-no real Orca took part:
+Checked for version 0.2.0 (Windows 11, Python 3.12, mcp 2.3.0, uvicorn 0.55.0). But for the one entry
+about the real path, these are automatic tests on one computer and our own requests to the server, in which
+no claude.ai, no Tailscale and no real Orca took part:
 
+- The real path on 2026-12-10: a claude.ai conversation → Tailscale Funnel → a Windows 11 PC with the code
+  of this version → Orca. `list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply` worked.
+  The server ran the code as it was before the version number was set; its `server.py` differs from this
+  version in that number only. Written down is no more than this: not which connector was used (one added
+  for 0.1.1 or a new one), not which app, not how often a tool was called or what each answer held.
 - Unit tests (`test_server.py`) and end-to-end tests with a fake orca (`test_e2e.py`): 258 and 107
   tests, all passed and none skipped, on 2026-12-10. They were run in two virtual environments: one made from
   `requirements.txt` and `constraints.txt` alone (its `pip freeze` is the list in `constraints.txt`), and
@@ -791,7 +797,7 @@ no real Orca took part:
   and the files of the fake orca, the wording of these documents, ...): 82 made the tests fail. The one that
   did not takes a second guard away from the fake orca (the lock of a reader), while the first (a file is
   replaced in one step) still holds.
-- `pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-09.
+- `pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-10.
 - The list of packages for Windows, Linux and macOS with Python 3.11, 3.12, 3.13 and 3.14 was worked out
   with a resolver (12 combinations): each gives the versions in `constraints.txt` (`pywin32` on Windows
   only). Nothing was installed or run for 11 of the 12; see "Not checked yet".
@@ -885,13 +891,15 @@ Checked with version 0.1.0 and not repeated for 0.1.1 (Windows 11, Python 3.12, 
 
 Not checked yet:
 
-- **With the MCP package 2, everything outside the automatic tests.** The server on the MCP package 2 has not
-  been connected to claude.ai. Open are: whether the connector can be added and connects, whether a connector
-  that was added for 0.1.1 goes on working, and every tool over the real path (claude.ai → Tailscale Funnel →
-  this server → a real Orca). `check_live.py` against a real Orca was not run with it either.
-- With the MCP package 2: the tests on macOS and Linux, the tests with Python 3.11, 3.13 and 3.14, and the
-  workflow on GitHub. The tests ran on one Windows computer with Python 3.12. What the workflow showed for
-  0.1.1 (see above) does not hold for the new packages until it has run again.
+- **With version 0.2.0, the real path beyond the one trial above.** Not tried: `read_replies` through
+  claude.ai, `check_live.py` against a real Orca, and this version on a real macOS or Linux computer. Not
+  written down for the trial: whether a connector that was added for 0.1.1 goes on working, and the things
+  listed below for the runs with 0.1.1 (the door lock after wrong keys, the browser and the desktop app,
+  setting the server up from this README from the start).
+- With version 0.2.0: the workflow on GitHub has not run at the time of writing, so the tests on macOS and
+  Linux and the tests with Python 3.11, 3.13 and 3.14 are open. The tests ran on one Windows computer with
+  Python 3.12. What the workflow showed for 0.1.1 (see above) does not hold for the new packages until it
+  has run again.
 - Which of the two ways of talking claude.ai uses with a server on the MCP package 2, and whether it asks for
   the stream that stays open (`subscriptions/listen`), which this server does not offer.
 - That `opentelemetry-api`, a package the MCP package 2 brings in, sends nothing anywhere was not measured.

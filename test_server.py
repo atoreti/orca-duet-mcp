@@ -3118,12 +3118,24 @@ class ReleaseDocsTest(unittest.TestCase):
     TESTED = {"README.md": ("## What has been tested", "Checked for version 0.1.1", "Checked with version 0.1.0",
                             "Not checked yet:"),
               "README.ja.md": ("## 確かめた範囲", "版 0.1.1 で確かめた", "版 0.1.0 で確かめ", "まだ確かめていない:")}
-    # The code after 0.1.1 moved to another major version of the MCP package. What was run with it stands in
-    # a list of its own, in front of the list for 0.1.1.
-    NEWER = {"README.md": "Checked with the MCP package 2", "README.ja.md": "MCP の部品の 2 系で確かめた"}
+    # 0.2.0 moved to another major version of the MCP package. What was run with the MCP package 2 stands in a
+    # list of its own, in front of the list for 0.1.1. Its first words name the version in server.py: a
+    # version that has no list of its own does not borrow this one.
+    NEWER = {"README.md": f"Checked for version {server.__version__} (",
+             "README.ja.md": f"版 {server.__version__} で確かめた("}
+    # The one trial of this version over the real path is one entry of that list.
+    REAL = {"README.md": "- The real path on ", "README.ja.md": "- 本番の道("}
 
     def _read(self, name):
         return (self.HERE / name).read_text(encoding="utf-8")
+
+    def _real_path(self, name):
+        """The list for this version in two parts: its one entry about the real path, and all the rest."""
+        newer = self._newer(name)
+        self.assertEqual(newer.count(self.REAL[name]), 1)
+        a = newer.index(self.REAL[name])
+        b = newer.index("\n- ", a)
+        return newer[a:b], newer[:a] + newer[b:]
 
     def _tested(self, name):
         """The three lists of "What has been tested": this version, the version before, not checked."""
@@ -3135,7 +3147,7 @@ class ReleaseDocsTest(unittest.TestCase):
         return text[a:b], text[b:c], text[c:]
 
     def _newer(self, name):
-        """The list for the code after 0.1.1 (the MCP package 2): from its first line to the list for 0.1.1."""
+        """The list for this version (the MCP package 2): from its first line to the list for 0.1.1."""
         heading, now = self.TESTED[name][:2]
         text = self._section(name, heading)
         a, b = text.index(self.NEWER[name]), text.index(now)
@@ -3163,83 +3175,200 @@ class ReleaseDocsTest(unittest.TestCase):
         self.assertIsNotNone(last)                                  # the checklist was run for this version,
         self.assertEqual(last.group(2), server.__version__)         # not before the date of its changelog entry
         self.assertGreaterEqual(last.group(1) + ")", dates[0])
+        # the first lines of both READMEs and their sample start screen name this version, and the version
+        # before it is the one the changelog has next
+        version, older = server.__version__, heads[1].split()[1]
+        self.assertNotEqual(version, older)
+        status = {"README.md": (f"> Status: version {version}, an early release.", f"for what changed since {older}. "),
+                  "README.ja.md": (f"> 状態: 版 {version}(出たばかりの版)。", f"、{older} から変わった所は [CHANGELOG.md](CHANGELOG.md)")}
+        for name, phrases in status.items():
+            text = self._read(name)
+            with self.subTest(doc=name):
+                for ph in phrases:
+                    self.assertIn(ph, text)
+                self.assertEqual(re.findall(r"(?:> Status: version|> 状態: 版) ([\d.]+\d)", text), [version])
+                self.assertEqual(re.findall(r"(?m)^orca-duet MCP ([\d.]+\d)(?:$|: listening on )", text), [version, version])
+                self.assertEqual(len(re.findall(r"orca-duet MCP \d", text)), 2)      # and there is no third one
 
     def test_what_was_run_with_the_mcp_package_2_is_kept_apart_from_what_was_seen_with_0_1_1(self):
-        """0.1.1 ran on the MCP package 1 and was seen working with claude.ai. The code after it runs on the
-        MCP package 2 and was only tested automatically. The lists must not let the first stand for the second."""
+        """0.1.1 ran on the MCP package 1 and was seen working with claude.ai several times. This version runs
+        on the MCP package 2; over the real path it was tried once, and the rest is automatic tests. The lists
+        must not let the first stand for the second: this version's list has one entry about the real path,
+        which says what that one trial showed, and nothing of the runs with 0.1.1."""
+        import re
         mcp, uvicorn = self._pinned()
+        version = server.__version__
         self.assertEqual(mcp.split(".")[0], str(server.MCP_MAJOR))
         says = {"README.md": (f"Windows 11, Python 3.12, mcp {mcp}, uvicorn {uvicorn}",
-                              "no claude.ai, no Tailscale and\nno real Orca took part",
+                              "But for the one entry\nabout the real path, these are automatic tests on one computer",
+                              "in which\nno claude.ai, no Tailscale and no real Orca took part",
+                              "- The real path on ", "- Unit tests (`test_server.py`)",
                               "all passed and none skipped", "`requirements.txt` and `constraints.txt` alone",
                               "Both ways a client can talk",
                               "(`subscriptions/listen`) is answered with \"method not found\"\n  when the client accepts a stream",
                               "A start with the MCP package 1 still installed", "Calls at the same moment",
                               "Header values and the screen", "each broken on purpose",
-                              "`pip-audit` over `constraints.txt`: no known vulnerabilities",
+                              "`pip-audit` over `constraints.txt`: no known vulnerabilities on 2026-12-10.\n- The list of packages",
                               "Nothing was installed or run for 11 of the 12"),
                 "README.ja.md": (f"Windows 11・Python 3.12・mcp {mcp}・uvicorn {uvicorn}",
-                                 "claude.ai・Tailscale・本物の Orca は使っていません",
+                                 "本番の道の1件のほかは、1台の PC での自動の試験",
+                                 "そこでは claude.ai・Tailscale・本物の Orca は使っていません",
+                                 "- 本番の道(", "- 単体の試験(`test_server.py`)",
                                  "全部通り、飛ばされた試験は無い", "`requirements.txt` と `constraints.txt` だけから作った",
                                  "2 系のサーバーと話す2つの形", "(`subscriptions/listen`)には「その方法は無い」と答え",
                                  "1 系の部品が入ったままでの起動", "同時の呼び出し", "見出しの値と画面", "1つずつわざと壊す",
-                                 "`constraints.txt` への `pip-audit`: 2026-12-09 の時点で既知の弱点なし",
+                                 "`constraints.txt` への `pip-audit`: 2026-12-10 の時点で既知の弱点なし。\n- Windows・Linux・macOS と",
                                  "12通りのうち11通りは、入れても動かしてもいない")}
         old = {"README.md": ("which used the MCP package 1, and not repeated with the MCP package 2", "mcp 1.30.0",
                              'In this list, "this version" means 0.1.1'),
                "README.ja.md": ("MCP の部品は 1 系。2 系ではやり直していない", "mcp 1.30.0", "この一覧の「この版」は 0.1.1 のことです")}
-        open_ = {"README.md": ("- **With the MCP package 2, everything outside the automatic tests.**",
-                               "has not\n  been connected to claude.ai", "whether the connector can be added and connects",
-                               "whether a connector\n  that was added for 0.1.1 goes on working",
-                               "`check_live.py` against a real Orca was not run with it either",
-                               "the tests on macOS and Linux, the tests with Python 3.11, 3.13 and 3.14, and the\n  workflow on GitHub",
-                               "does not hold for the new packages until it has run again",
+        # the one trial: the day, the path, the four tools, which code ran, and that no more was written down
+        trial = {"README.md": ("- The real path on 2026-12-10: a claude.ai conversation → Tailscale Funnel → a Windows 11 PC with the code\n"
+                               "  of this version → Orca.",
+                               "`list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply` worked.",
+                               "The server ran the code as it was before the version number was set",
+                               "its `server.py` differs from this\n  version in that number only",
+                               "Written down is no more than this:", "not which connector was used",
+                               "not which app", "not how often a tool was called or what each answer held."),
+                 "README.ja.md": ("- 本番の道(2026-12-10): claude.ai の会話 → Tailscale Funnel → この版のコードを動かした Windows 11 の PC → Orca。",
+                                  "`list_needs_you`・`show_item`・`ask_orchestrator`・`wait_reply` が通った。",
+                                  "サーバーが動かしていたのは、版の数字を付ける前のコード",
+                                  "その `server.py` とこの版の違いは、版の数字だけ",
+                                  "残っている記録はここまでで", "どのコネクタを使ったか", "どのアプリか",
+                                  "道具を何回呼んだか、それぞれの答えの中身は、残っていない。")}
+        # what the runs with 0.1.1 showed and this trial did not: none of it may stand in the entry
+        of_0_1_1 = ("read_replies", "check_live", "phone", "スマホ", "browser", "ブラウザ", "Orca 1.4", "origin", "Origin",
+                    "calls.log", "once each", "1回ずつ", "first run", "second run", "1回目", "2回目", "2026-12-09",
+                    "macOS", "Linux", "The user said", "使っている人の話", "sending", "送信", "PowerShell", "`/`")
+        open_ = {"README.md": (f"- **With version {version}, the real path beyond the one trial above.**",
+                               "Not tried: `read_replies` through\n  claude.ai", "`check_live.py` against a real Orca",
+                               "this version on a real macOS or Linux computer",
+                               "Not\n  written down for the trial: whether a connector that was added for 0.1.1 goes on working",
+                               f"- With version {version}: the workflow on GitHub has not run at the time of writing",
+                               "so the tests on macOS and\n  Linux and the tests with Python 3.11, 3.13 and 3.14 are open",
+                               "The tests ran on one Windows computer with\n  Python 3.12",
+                               "does not hold for the new packages until it\n  has run again",
                                "Which of the two ways of talking claude.ai uses", "`opentelemetry-api`"),
-                 "README.ja.md": ("- **MCP の部品の 2 系では、自動の試験の外の事を全部。**", "まだ claude.ai につないでいません",
-                                  "コネクタを足せてつながるか", "0.1.1 の時に足したコネクタがそのまま使えるか",
-                                  "本物の Orca に対する `check_live.py` も、2 系では回していません",
-                                  "macOS と Linux の試験、Python 3.11・3.13・3.14 の試験、GitHub の自動の試験",
+                 "README.ja.md": (f"- **版 {version} の本番の道のうち、上の1回の外の事。**",
+                                  "試していない事: claude.ai からの `read_replies`", "本物の Orca に対する `check_live.py`",
+                                  "macOS と Linux の実機でのこの版",
+                                  "上の1回について記録が無い事: 0.1.1 の時に足したコネクタがそのまま使えるか",
+                                  f"- 版 {version} では、GitHub の自動の試験をこれを書いた時点でまだ走らせていません",
+                                  "macOS と Linux の試験、Python 3.11・3.13・3.14 の試験は、これからです",
+                                  "試験を回したのは、Windows の PC 1台の Python 3.12 だけです",
                                   "もう一度走らせるまで、新しい部品には当てはまりません",
                                   "2つの形のどちらで話すか", "`opentelemetry-api`")}
+        # the words of before the version was set, and of before the trial, are gone from every document
+        gone = ("The code after 0.1.1", "the code after 0.1.1", "0.1.1 の後のコード", "the code after it for",
+                "Checked with the MCP package 2", "MCP の部品の 2 系で確かめた",
+                "everything outside the automatic tests", "自動の試験の外の事を全部",
+                "has not\n  been connected to claude.ai", "まだ claude.ai につないでいません",
+                "has not been tried with claude.ai", "claude.ai からまだ試していない",
+                "was not run with it either", "2 系では回していません")
         for name in self.TESTED:
             newer, (now, _, never) = self._newer(name), self._tested(name)
+            entry, rest = self._real_path(name)
             head = now.split("\n\n")[0]                # the sentence in front of the list for 0.1.1
             with self.subTest(doc=name):
                 order = [newer.index(ph) for ph in says[name]]
                 self.assertEqual(order, sorted(order))
+                self.assertEqual(newer.index("\n- "), newer.index("\n" + self.REAL[name]))    # the trial is told first
                 for ph in old[name]:
                     self.assertIn(ph, head)
                 order = [never.index(ph) for ph in open_[name]]
                 self.assertEqual(order, sorted(order))
                 self.assertTrue(never.split("\n\n", 1)[1].startswith(open_[name][0]))     # it is the first thing said
-                # nothing of the real path stands in the list for the MCP package 2
+                order = [entry.index(ph) for ph in trial[name]]
+                self.assertEqual(order, sorted(order))
+                self.assertTrue(entry.startswith(trial[name][0]))
+                self.assertTrue(entry.endswith(trial[name][-1]))            # and the entry ends there
+                for claim in of_0_1_1:
+                    self.assertNotIn(claim, entry, claim)
+                self.assertEqual(re.findall(r"`(\w+)`", entry.split(trial[name][2])[0]),      # four tools, no fifth
+                                 ["list_needs_you", "show_item", "ask_orchestrator", "wait_reply"])
+                self.assertEqual(re.findall(r"\d{4}-\d{2}-\d{2}", entry), ["2026-12-10"])     # one day, one trial
+                self.assertNotRegex(entry, r"\d+ (calls?|times|jobs|checks)|\d+回|\d+件")      # no count was written down
+                # outside that entry, nothing of the real path stands in the list for this version
                 for claim in ("→", "The real path", "本番の道(", "phone", "スマホ", "Orca 1.4", "check_live",
                               "The workflow on GitHub", "GitHub の自動の試験", "jobs passed", "件の仕事"):
-                    self.assertNotIn(claim, newer)
+                    self.assertNotIn(claim, rest, claim)
                 self.assertNotIn("mcp 1.", newer)
+                for ph in gone:
+                    self.assertNotIn(ph, self._read(name), ph)
                 self.assertNotIn(f"mcp {mcp}", now)             # and the list for 0.1.1 does not claim the new package
                 self.assertRegex(newer, {"README.md": r"\): \d+ and \d+\n  tests, all passed",       # the numbers
                                          "README.ja.md": r"単体 \d+ 件と通し \d+ 件が全部通り"}[name])     # are filled in
             self.assertNotIn("@@", self._read(name))
         log = self._read("CHANGELOG.md")
-        heads = [ln for ln in log.split("\n") if ln.startswith("## ")]
-        self.assertEqual(heads[0], "## Unreleased")             # until this code gets its version, README and
-        new = log[log.index("## Unreleased"):log.index("\n## ", log.index("## Unreleased") + 3)]     # changelog agree
-        for ph in (f"(`mcp` {mcp}) in place of the MCP package 1 (`mcp` 1.30.0)", "runs\n  with `mcp` 2.x only",
-                   "**After you update, install the pinned packages again**",
-                   "**This has not been tried with claude.ai.**", "whether a connector added for 0.1.1 goes on\n  working, is open",
-                   "(`serverInfo.version`) is now the version of this server", "`subscriptions/listen` is answered with \"method not found\"",
-                   "has a `packages` line"):
-            with self.subTest(changelog=ph):
-                self.assertIn(ph, new)
-        self.assertNotRegex(new, r"\(\d{4}-\d{2}-\d{2}\)")       # no date, so no version, is given to it here
+        # the changelog has the move under this version and its date, and tells the trial as the README does
+        heads = [ln for ln in log.split("\n") if ln.startswith(f"## {version} (")]
+        self.assertEqual(len(heads), 1, heads)
+        day = re.fullmatch(r"## " + re.escape(version) + r" \((\d{4}-\d{2}-\d{2})\)", heads[0])
+        self.assertIsNotNone(day, heads[0])
+        new = log[log.index(heads[0]):log.index("\n## ", log.index(heads[0]) + 3)]
+        told = (f"(`mcp` {mcp}) in place of the MCP package 1 (`mcp` 1.30.0)", "runs\n  with `mcp` 2.x only",
+                "**After you update, install the pinned packages again**",
+                "- **Tried with claude.ai once, on one computer.** On 2026-12-10, from a claude.ai conversation through\n"
+                "  Tailscale Funnel to a Windows 11 PC, `list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply`\n"
+                "  worked with the code of this version.",
+                "Everything else that was checked for this version is an automatic\n  test on one Windows computer with Python 3.12",
+                "Not tried:\n  `read_replies` through claude.ai, `check_live.py` against a real Orca, and a real macOS or Linux computer.",
+                "The workflow on GitHub (macOS, Linux, Python 3.11, 3.13 and 3.14) had not run for this version when this\n  was written.",
+                "What was seen over the real path with 0.1.1 is not counted for this version.",
+                "(`serverInfo.version`) is now the version of this server", "`subscriptions/listen` is answered with \"method not found\"",
+                "has a `packages` line")
+        order = [new.find(ph) for ph in told]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn(-1, order, [ph for ph, at in zip(told, order) if at < 0])
+        self.assertGreaterEqual(day.group(1), "2026-12-10")      # the version is not dated before its trial
+        entry = new[new.index(told[3]):new.index(told[7]) + len(told[7])]
+        self.assertEqual(re.findall(r"`(\w+)`", entry.split("Everything else")[0]),
+                         ["list_needs_you", "show_item", "ask_orchestrator", "wait_reply"])
+        for claim in ("phone", "browser", "Orca 1.4", "once each", "13 jobs", "2026-12-09", "origin"):
+            self.assertNotIn(claim, entry, claim)
+        for ph in ("The version number and the date are set when they are published",
+                   "**This has not been tried with claude.ai.**", "working, is open"):
+            self.assertNotIn(ph, log, ph)
+        # the checklist: a table of its own for this version, in which a step that was not run says so and
+        # nothing of the run for 0.1.1 stands; the run for 0.1.1 is kept above it under its own heading
         check = self._read("docs/prepublish-checklist.md")
-        last = check[check.index("## Last run ("):]
-        for ph in ("**This table is the run for 0.1.1. The checklist has not been run again for the code after 0.1.1**",
-                   "Run every step again before that code is published"):
-            self.assertIn(ph, last)
-        self.assertLess(last.index("has not been run again"), last.index("| Check | Result |"))
-        self.assertIn("`python -m pip show mcp`", self._section("SECURITY.md", "## Reporting a vulnerability"))
+        self.assertEqual((check.count("\n## Last run ("), check.count("\n## Run for version 0.1.1 (2026-12-09)\n")), (1, 1))
+        a, b = check.index("\n## Run for version 0.1.1 ("), check.index("\n## Last run (")
+        self.assertLess(a, b)
+        before, last = check[a:b], check[b:]
+        self.assertTrue(last.startswith(f"\n## Last run ({day.group(1)}, version {version})\n"), last[:60])
+        self.assertNotIn("\n## ", last[3:])                      # it is the last thing in the file
+        self.assertLess(last.index(f"**This table is the run for {version}**"), last.index("| Check | Result |"))
+        self.assertIn("No result of the run for 0.1.1 above is counted here.", last.split("| Check | Result |")[0])
+        rows = dict(ln.strip("| ").split(" | ", 1) for ln in last.split("|---|---|\n")[1].strip("\n").split("\n"))
+        for step, result in (("Real key string in any file", "not run: "),
+                             ("Live read-only check against a real Orca (`check_live.py`)", "not run for this version"),
+                             ("Clone from GitHub without login, install as in the README, run the tests", "not run: "),
+                             ("The workflow on GitHub (`.github/workflows/tests.yml`)", "not run for this version"),
+                             ("Private way to report in `SECURITY.md`", "not run: "),
+                             ("Safeguards broken on purpose", "not run again for this version: ")):
+            with self.subTest(step=step):
+                self.assertTrue(rows[step].startswith(result), rows[step][:60])
+        path = rows["The real path with this version (claude.ai → Tailscale Funnel → Windows → Orca)"]
+        for ph in ("one trial on 2026-12-10, before this run and not repeated by it:",
+                   "`list_needs_you`, `show_item`, `ask_orchestrator` and `wait_reply` worked.",
+                   "as it was reported by those who did it", "this run saw no record of it",
+                   "shows the line with the version number and no other",
+                   "Not tried: `read_replies` through claude.ai, a real macOS or Linux computer"):
+            self.assertIn(ph, path)
+        for claim in ("13 jobs", "Orca 1.4", "289 passed", "342 passed", "16 checks passed", "phone", "once each",
+                      "2026-12-09", "first run", "second run", "@@"):
+            self.assertNotIn(claim, last, claim)
+        self.assertRegex(rows["Unit and end-to-end tests (Windows 11, Python 3.12, mcp " + mcp + ")"],
+                         r"\A\d+ passed \(\d+ unit, \d+ end-to-end\), none skipped, in two virtual environments")
+        for ph in ("**This table is the run for 0.1.1, kept as it was written then. None of its results is counted for 0.2.0**",
+                   "13 jobs, all passed", "16 checks passed with Orca 1.4.299"):
+            self.assertIn(ph, before)                            # the older run is still there to be read
+        self.assertNotIn("The checklist has not been run again", check)
+        how = self._section("SECURITY.md", "## Reporting a vulnerability")
+        self.assertIn("`python -m pip show mcp`", how)
+        self.assertIn("was written\n  for `mcp` 1.x and from 0.2.0 on for `mcp` 2.x", how)
+        self.assertNotIn("the code after it", how)
 
     def test_whoever_comes_from_0_1_1_is_told_to_install_the_packages_again(self):
         """The server stops with one sentence when the old packages are still there. Both READMEs and the
@@ -3252,14 +3381,20 @@ class ReleaseDocsTest(unittest.TestCase):
         self.assertTrue(said.startswith(quoted.strip("`")), said)
         says = {"README.md": ("\n## Install\n", "\n## Configure\n",
                               "**Coming from version 0.1.1 or earlier: install the packages again.**",
+                              "From 0.2.0 on it is written for the MCP package 2 (`mcp` 2.x)",
                               "type the two `pip` lines for your system above once more", quoted,
                               "says the same in its `packages` line",
                               "The key, the config file and the files in `state_dir` are used as they\nare",
-                              "has not been tried with claude.ai yet"),
+                              "Whether a connector that was added in claude.ai for 0.1.1 goes on working is not written down",
+                              "the one\ntrial of this version with claude.ai does not say which connector it used",
+                              "If yours does not connect, delete it and add it again."),
                 "README.ja.md": ("\n## 入れ方\n", "\n## 設定\n", "**版 0.1.1 以前から替える人は、部品を入れ直してください。**",
+                                 "0.2.0 からは 2 系(`mcp` 2.x)向け",
                                  "上の自分の OS の `pip` の2行をもう一度打つ", quoted, "`packages` の行で同じ事を知らせます",
                                  "鍵・設定ファイル・`state_dir` の中のファイルは、そのまま使います",
-                                 "claude.ai からまだ試していない")}
+                                 "0.1.1 の時に claude.ai に足したコネクタがそのまま使えるかは、記録がありません",
+                                 "この版を claude.ai から試した1回は、どのコネクタを使ったかを残していない",
+                                 "つながらない時は、コネクタを削除して足し直してください。")}
         rows = {"README.md": ("| `settings` |", "| `packages` |", "is a `FAIL` with the command that installs the pinned packages again",
                               "A Python without the package is a `note`", "| `orca command` |"),
                 "README.ja.md": ("| `settings` |", "| `packages` |", "なら `FAIL` で、固定した部品を入れ直す命令が出ます",

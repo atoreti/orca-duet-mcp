@@ -41,7 +41,7 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     tomllib = None
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 # The major version of the MCP package (https://pypi.org/project/mcp/) this server is written for. Its 1.x and
 # 2.x have different names for the same things, so the server runs with this one only.
 MCP_MAJOR = 2
