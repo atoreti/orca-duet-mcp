@@ -4481,6 +4481,24 @@ class SameMomentWritesTest(_Base):
         self.assertEqual(sorted(d["id"] for d in sent),
                          sorted(f"msg_t{t}n{i:05d}" for t in range(threads) for i in range(each)))
 
+    def test_a_read_that_falls_into_a_line_being_added_gives_whole_records_only(self):
+        """wait_reply and read_replies read the sent list without the lock of the writers, so a read can find
+        the last line half there. (The test above reads after all threads have ended and cannot see that.)
+        Whatever piece of the last line a read finds: the records before it are given, and the piece is not
+        taken for a record."""
+        server._remember_sent("msg_aaaaaa111", H1)
+        server._remember_sent("msg_bbbbbb222", H1)
+        before = server.CFG.sent_file.read_bytes()
+        server._remember_sent("msg_cccccc333", H1)
+        line = server.CFG.sent_file.read_bytes()[len(before):]
+        self.assertTrue(line.endswith(b"}\n") and line.count(b"\n") == 1, line)
+        for cut in range(len(line) + 1):
+            server.CFG.sent_file.write_bytes(before + line[:cut])
+            whole = cut >= len(line) - 1                # all of it, or all but the end of the line
+            with self.subTest(cut=cut):
+                self.assertEqual([d["id"] for d in server._load_sent()],
+                                 ["msg_aaaaaa111", "msg_bbbbbb222"] + (["msg_cccccc333"] if whole else []))
+
 
 if __name__ == "__main__":
     unittest.main()

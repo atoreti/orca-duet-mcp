@@ -10,6 +10,11 @@ The folder named by the FAKE_ORCA_DIR environment variable holds:
 - scenario.json  what the fake Orca contains and how it should misbehave (written by the tests)
 - journal.jsonl  one line per call: the arguments and what the fake saw of the environment
 - outbox.json    questions "sent" so far, and the replies made for them
+- trouble.txt    only when the fake itself could not do its work (see Trouble below); the tests fail on it
+
+Several fakes can run at the same moment, and the tests read these files while they do. So every read and
+every write of them happens under one lock (_OneAtATime), and a file that is replaced is replaced in one step
+(_write). Use read_journal(), read_outbox() and write_scenario() from a test, not the files themselves.
 
 Answers use the envelope the real CLI prints with --json:
   {"id": ..., "ok": true, "result": {...}, "_meta": {...}}
@@ -48,43 +53,129 @@ def install(folder, source: Path | None = None) -> None:
             encoding="utf-8", newline="\n")
 
 
+class Trouble(RuntimeError):
+    """The fake itself could not do its work: the lock was not free in time, or one of its files cannot be
+    read. That is a fault of the test setup, not an answer a real Orca would give. The fake then writes
+    nothing more, notes the trouble in trouble.txt and fails; the tests fail when that file is there."""
+
+
+def lock_wait() -> float:
+    """Seconds to wait for the lock (FAKE_ORCA_LOCK_WAIT makes it short for the test of the timeout)."""
+    return float(os.environ.get("FAKE_ORCA_LOCK_WAIT", "20"))
+
+
 class _OneAtATime:
     """The server can run several tool calls at the same moment, so several of these fake orca processes can
-    run side by side. This lets one of them at a time add to the journal or change the outbox: a lock file
-    that only one process can create. (About the files of the fake only; nothing a real Orca needs.)"""
+    run side by side, and the tests read the files meanwhile. This lets one of them at a time read or change
+    the journal, the outbox and the scenario: a lock of the operating system on a lock file. Such a lock ends
+    with the process that holds it, so a fake that is stopped half-way leaves nothing behind. When the lock
+    is not free in time, that is Trouble: going on without it could lose a line or read a file half-written.
+    (About the files of the fake only; nothing a real Orca needs.)"""
 
     def __init__(self, home: Path):
-        self.path = home / "one-at-a-time.lock"
-        self.mine = False
+        self.path = Path(home) / "one-at-a-time.lock"
+        self.fd = None
+
+    @staticmethod
+    def _take(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    @staticmethod
+    def _give_back(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
 
     def __enter__(self):
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
+        wait = lock_wait()
+        deadline = time.monotonic() + wait
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT)
+        while True:
             try:
-                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-                self.mine = True
-                break
-            except (FileExistsError, PermissionError):
+                self._take(fd)
+                self.fd = fd
+                return self
+            except OSError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise Trouble(f"the lock on the files of the fake orca was not free within {wait:g} s") from None
                 time.sleep(0.005)
-        return self                 # after 20 s it goes on without the lock: better than a test that hangs
 
     def __exit__(self, *exc):
-        if self.mine:
-            try:
-                os.unlink(self.path)
-            except OSError:
-                pass
+        fd, self.fd = self.fd, None
+        try:
+            self._give_back(fd)
+        finally:
+            os.close(fd)
 
 
 def _read(path: Path, default):
+    """What the file holds; `default` when it is not there. Call it with the lock held. A file that is there
+    and cannot be read as JSON is Trouble: an empty answer in its place would look like "no reply yet"."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return default
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        raise Trouble(f"{path.name} of the fake orca is not whole JSON ({len(text)} characters)") from None
 
 
 def _write(path: Path, data) -> None:
-    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8", newline="\n")
+    """Replace the file in one step: the new text goes to a file next to it, which then takes its name. A
+    reader never finds half of it, also when the writer is stopped in the middle. Call it with the lock held."""
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8", newline="\n")
+    for attempt in range(200):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:         # Windows: another program (a virus scanner, a backup) has the file open
+            if attempt == 199:
+                tmp.unlink(missing_ok=True)
+                raise Trouble(f"{path.name} of the fake orca could not be replaced") from None
+            time.sleep(0.01)
+
+
+def write_scenario(home, scenario: dict) -> None:
+    """For the tests: what the fake Orca contains from now on."""
+    with _OneAtATime(Path(home)):
+        _write(Path(home) / "scenario.json", scenario)
+
+
+def read_outbox(home) -> dict:
+    """For the tests: the questions sent so far and the replies made for them."""
+    with _OneAtATime(Path(home)):
+        return _read(Path(home) / "outbox.json", {"sent": [], "replies": []})
+
+
+def read_journal(home) -> list:
+    """For the tests: one dict per call of the fake, in the order the calls were noted."""
+    with _OneAtATime(Path(home)):
+        try:
+            text = (Path(home) / "journal.jsonl").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return []
+    return [json.loads(x) for x in text.splitlines()]
+
+
+def trouble(home) -> str:
+    """For the tests: what the fake noted when it could not do its work; empty when all went well."""
+    try:
+        return (Path(home) / "trouble.txt").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
 
 
 def _answer(result=None, error=None, code: int = 0) -> int:
@@ -113,15 +204,27 @@ def main(argv: list) -> int:
     if not home:
         return _fail("fake_not_configured", "FAKE_ORCA_DIR is not set")
     home = Path(home)
-    sc = _read(home / "scenario.json", {})
+    try:
+        return _run(argv, home)
+    except Trouble as e:
+        # Nothing more is written to the journal or the outbox. One short line in a file of its own (added
+        # in one write, which needs no lock) tells the tests, and the caller gets an error.
+        with (home / "trouble.txt").open("a", encoding="utf-8", newline="\n") as f:
+            f.write(f"{' '.join(argv[:2])}: {e}\n")
+        return _fail("fake_orca_trouble", str(e))
+
+
+def _run(argv: list, home: Path) -> int:
     handle = os.environ.get("ORCA_TERMINAL_HANDLE", "")
-    with _OneAtATime(home), (home / "journal.jsonl").open("a", encoding="utf-8", newline="\n") as f:
-        f.write(json.dumps({
-            "argv": argv,
-            "handle": handle,
-            "agent_identity": sorted(k for k in os.environ if k.upper() in (
-                "ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN", "ORCA_STRUCTURED_SESSION")),
-        }, ensure_ascii=False) + "\n")
+    with _OneAtATime(home):
+        sc = _read(home / "scenario.json", {})
+        with (home / "journal.jsonl").open("a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps({
+                "argv": argv,
+                "handle": handle,
+                "agent_identity": sorted(k for k in os.environ if k.upper() in (
+                    "ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN", "ORCA_STRUCTURED_SESSION")),
+            }, ensure_ascii=False) + "\n")
 
     if sc.get("sleep"):
         time.sleep(float(sc["sleep"]))
@@ -164,9 +267,12 @@ def main(argv: list) -> int:
             box["sent"].append({"id": qid, "to": _opt(argv, "--to"), "type": _opt(argv, "--type"),
                                 "subject": _opt(argv, "--subject"), "body": _opt(argv, "--body"), "handle": handle})
             if send.get("reply") is not None:       # the bot answers at once
+                said = send["reply"]
+                if send.get("echo"):                # ... and its reply ends with the last line of the question,
+                    said += " " + str(_opt(argv, "--body")).splitlines()[-1]       # so replies can be told apart
                 box["replies"].append({
                     "id": f"msg_rep{len(box['replies']) + 1:07d}", "to_handle": handle, "thread_id": qid,
-                    "subject": "Re: " + str(_opt(argv, "--subject")), "body": send["reply"],
+                    "subject": "Re: " + str(_opt(argv, "--subject")), "body": said,
                     "payload": json.dumps({"requestId": qid, "botAnswer": {"from": str(_opt(argv, "--to"))[4:]}}),
                     "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 })
@@ -187,7 +293,7 @@ def main(argv: list) -> int:
             return _fail(inbox.get("code", "inbox_failed"), inbox.get("message", "could not read the inbox"))
         if inbox.get("result") is not None:
             return _answer(inbox["result"])
-        box = _read(home / "outbox.json", {"sent": [], "replies": []})
+        box = read_outbox(home)
         messages = [*inbox.get("messages", []), *box["replies"]]
         return _answer({"messages": messages, "count": len(messages)})
 

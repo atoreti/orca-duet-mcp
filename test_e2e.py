@@ -19,6 +19,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 import fake_orca
 
@@ -144,18 +145,21 @@ class LiveServer:
         self.instructions = None
 
     # -- the fake Orca
+    # (Its files are read and written through fake_orca, under the lock the fakes use among themselves: a
+    # fake may be running at this moment.)
     def set_scenario(self, scenario: dict) -> None:
-        (self.fake / "scenario.json").write_text(json.dumps(scenario), encoding="utf-8", newline="\n")
+        fake_orca.write_scenario(self.fake, scenario)
 
     def journal(self) -> list:
-        p = self.fake / "journal.jsonl"
-        if not p.exists():
-            return []
-        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()]
+        return fake_orca.read_journal(self.fake)
 
     def outbox(self) -> dict:
-        p = self.fake / "outbox.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {"sent": [], "replies": []}
+        return fake_orca.read_outbox(self.fake)
+
+    def trouble(self) -> str:
+        """What the fake orca noted when it could not do its own work (its lock, its files); "" when all is
+        well. Anything here is a fault of the test setup, and what a test saw after it cannot be trusted."""
+        return fake_orca.trouble(self.fake)
 
     # -- the server process
     def start(self, timeout: float = 60):
@@ -195,16 +199,19 @@ class LiveServer:
         if self.out is not None:
             self.out.close()
             self.out = None
+        trouble = self.trouble()
         shutil.rmtree(self.tmp, ignore_errors=True)
+        if trouble:             # never in silence: a fake that gave up looks like "no reply" to the server
+            raise AssertionError("the fake orca could not do its work: " + trouble)
 
     def log_text(self) -> str:
         return "".join(p.read_text(encoding="utf-8") for p in self.state.glob("*.log"))
 
     # -- an MCP client
-    def mcp(self, fn, headers: dict | None = None):
+    def mcp(self, fn, headers: dict | None = None, way: str | None = None):
         """Connect a real MCP client over HTTP with the key and run `await fn(client)`; the client has
         `list_tools()` and `call_tool(name, arguments)`. `headers` are extra HTTP headers for every request.
-        Which way in is used is `self.way` (see SINGLE above)."""
+        Which way in is used is `way`, or `self.way` when none is given (see SINGLE above)."""
         import httpx2
         from mcp import Client, ClientSession
         from mcp.client.streamable_http import streamable_http_client
@@ -212,7 +219,7 @@ class LiveServer:
         async def go():
             async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {self.key}", **(headers or {})},
                                           timeout=httpx2.Timeout(30, read=120)) as http:
-                if self.way == "single":
+                if (way or self.way) == "single":
                     async with Client(streamable_http_client(self.url, http_client=http), mode="auto") as c:
                         # "auto" asks the server first; had it fallen back to the handshake, the tests of
                         # this way in would show nothing.
@@ -247,12 +254,12 @@ class LiveServer:
         return self.post({"jsonrpc": "2.0", "id": 1, "method": method, "params": {**(params or {}), "_meta": ENVELOPE}},
                          {"mcp-protocol-version": SINGLE, "mcp-method": method, **(headers or {})}, **kw)
 
-    def call(self, tool: str, *, http_headers: dict | None = None, **args) -> str:
+    def call(self, tool: str, *, http_headers: dict | None = None, way: str | None = None, **args) -> str:
         async def one(s):
             res = await s.call_tool(tool, args)
             assert len(res.content) == 1, res.content
             return res.content[0].text
-        return self.mcp(one, http_headers)
+        return self.mcp(one, http_headers, way)
 
     def call_lines(self) -> list:
         """calls.log, one dict per line."""
@@ -278,6 +285,9 @@ class _Live(unittest.TestCase):
     def setUp(self):
         self.srv.set_scenario(base_scenario())
         self._seen = len(self.srv.journal())
+
+    def tearDown(self):
+        self.assertEqual(self.srv.trouble(), "")        # the fake orca did its own work in every call
 
     def calls(self) -> list:
         """What the fake orca was asked since this test began (argument lists)."""
@@ -1430,21 +1440,58 @@ class SameMomentCallsTest(_Live):
             t.join(120)
         return out
 
+    WAYS = ("handshake", "single")
+
+    def _sent_list(self):
+        p = self.srv.state / "sent.jsonl"
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
+
     def test_send_limit_holds_for_sends_at_the_same_moment(self):
+        """Eight sends at once with a limit of three, half of them through each way in. Looked at here: every
+        one of the eight got an answer; three were accepted and each was told an id of its own; these are the
+        three questions the fake Orca got and the three the server noted in sent.jsonl, each with the text
+        of the call that was told its id; and each id leads to the reply to that question, not to another."""
         sc = base_scenario()
-        sc["sleep"], sc["send"] = self.SLOW, {"reply": "ok"}
+        sc["sleep"], sc["send"] = self.SLOW, {"reply": "re:", "echo": True}
         self.srv.set_scenario(sc)
-        before = len(self.srv.call_lines())
-        results = self._together(8, lambda i: self.srv.call("ask_orchestrator", subject="s", body=f"b{i}"))
-        refused = [r for r in results if isinstance(r, str) and r.startswith("Refused:")]
-        self.assertEqual(len(results) - len(refused), 3, results)       # the limit, not one more
-        for r in refused:
-            self.assertIn("send limit reached (3 per hour)", r)
+        before, noted = len(self.srv.call_lines()), len(self._sent_list())
+        results = self._together(8, lambda i: self.srv.call("ask_orchestrator", way=self.WAYS[i % 2],
+                                                            subject=f"s{i}", body=f"b{i}"))
+        for i, r in enumerate(results):                 # an answer for each, not an error or a lost connection
+            self.assertIsInstance(r, str, f"call {i}: {r!r}")
+        refused = {i for i, r in enumerate(results) if r.startswith("Refused:")}
+        accepted = {i: json.loads(r) for i, r in enumerate(results) if i not in refused}
+        self.assertEqual((len(accepted), len(refused)), (3, 5), results)        # the limit, not one more, for
+        for i in refused:                                                       # both ways in together
+            self.assertIn("send limit reached (3 per hour)", results[i])
+        for i, d in accepted.items():
+            self.assertEqual((d["sent"], d["status"], d["to"]), (True, "accepted", f"bot:{LEAD}"), f"call {i}")
+            self.assertIn(f'wait_reply(question_id="{d["questionId"]}")', d["nextSteps"])
+        ids = {i: d["questionId"] for i, d in accepted.items()}
+        self.assertEqual(len(set(ids.values())), 3, ids)                        # three different questions
+        # what the fake Orca got: these three, each with the text of the call that was told its id
+        box = self.srv.outbox()
+        self.assertEqual({s["id"]: (s["subject"], s["body"]) for s in box["sent"]},
+                         {qid: (f"s{i}", f"{PREFIX}\nb{i}") for i, qid in ids.items()})
         sends = [a for a in self.calls() if a[:2] == ["orchestration", "send"]]
-        self.assertEqual(len(sends), 3)                                 # orca was started three times only
-        lines = self.srv.call_lines()[before:]                          # every line is whole (it parsed)
+        self.assertEqual(len(sends), 3)                                         # orca was started three times only
+        # what the server noted for itself
+        mine = self._sent_list()[noted:]
+        self.assertEqual(sorted(d["id"] for d in mine), sorted(ids.values()))
+        self.assertEqual({d["handle"] for d in mine}, {HANDLE})
+        lines = self.srv.call_lines()[before:]                                  # every line is whole (it parsed)
         self.assertEqual(sorted((c["tool"], c.get("note", "")) for c in lines),
                          [("ask_orchestrator", "")] * 3 + [("ask_orchestrator", "refused")] * 5)
+        # each id leads to the reply to its own question
+        sc["sleep"] = 0
+        self.srv.set_scenario(sc)
+        for i, qid in ids.items():
+            waited = json.loads(self.srv.call("wait_reply", question_id=qid, way=self.WAYS[(i + 1) % 2]))
+            self.assertEqual((waited["status"], [r["body"] for r in waited["replies"]]), ("replied", [f"re: b{i}"]), qid)
+        read = {q["questionId"]: [r["body"] for r in q["replies"]]
+                for q in json.loads(self.srv.call("read_replies"))["questions"]}
+        self.assertEqual(read, {qid: [f"re: b{i}"] for i, qid in ids.items()})
+        self.assertTrue(self.srv.call("ask_orchestrator", subject="one more", body="x").startswith("Refused:"))
 
     def test_each_call_keeps_its_own_origin(self):
         sc = base_scenario()
@@ -1459,6 +1506,115 @@ class SameMomentCallsTest(_Live):
         lines = self.srv.call_lines()[before:]
         self.assertEqual(sorted(c["origin"] for c in lines), origins)
         self.assertEqual({c["tool"] for c in lines}, {"show_item"})
+
+
+class FakeOrcaFilesTest(unittest.TestCase):
+    """The fake orca itself, when several of it run at the same moment (as they do when tool calls overlap).
+    A fault of the fake must show as a failed test, never as an answer the server could take for "nothing
+    was sent" or "no reply yet"."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="orca-duet-e2e-fake-"))
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        fake_orca.install(self.home)
+        fake_orca.write_scenario(self.home, {"send": {"reply": "re:", "echo": True}})
+        self.env = clean_env() | {"FAKE_ORCA_DIR": str(self.home), "ORCA_TERMINAL_HANDLE": HANDLE,
+                                  "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def _start(self, *argv, **env):
+        p = subprocess.Popen([sys.executable, *argv], cwd=self.home, env=self.env | env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, encoding="utf-8")
+
+        def end():                                      # also when the test failed half-way
+            if p.poll() is None:
+                p.kill()
+            p.communicate()
+        self.addCleanup(end)
+        return p
+
+    def _send(self, i, **env):
+        return self._start("orchestration", "send", "--to", f"bot:{LEAD}", "--type", "question",
+                           "--subject", f"s{i}", "--body", f"first line\nb{i}", "--json", **env)
+
+    def test_sends_and_reads_at_the_same_moment_lose_nothing(self):
+        n = 12
+        procs = [self._send(i) for i in range(n)]
+        readers = [self._start("orchestration", "inbox", "--terminal", HANDLE, "--json") for _ in range(n)]
+        seen = []
+        while any(p.poll() is None for p in procs):     # this process reads too, while they write
+            seen.append(len(fake_orca.read_outbox(self.home)["sent"]))
+            fake_orca.read_journal(self.home)
+            time.sleep(0.01)
+        outs = [p.communicate(timeout=60) for p in procs + readers]
+        self.assertEqual([p.returncode for p in procs + readers], [0] * (2 * n), outs)
+        self.assertEqual(seen, sorted(seen))            # the list only grew
+        ids = [json.loads(out)["result"]["messageId"] for out, _ in outs[:n]]
+        self.assertEqual(len(set(ids)), n)              # an id is given once
+        box = fake_orca.read_outbox(self.home)
+        self.assertEqual({s["id"]: s["body"] for s in box["sent"]}, {qid: f"first line\nb{i}" for i, qid in enumerate(ids)})
+        self.assertEqual({r["thread_id"]: r["body"] for r in box["replies"]}, {qid: f"re: b{i}" for i, qid in enumerate(ids)})
+        for out, _ in outs[n:]:                         # every reader got a whole list, of some moment
+            got = json.loads(out)
+            self.assertTrue(got["ok"], out)
+            self.assertEqual(got["result"]["count"], len(got["result"]["messages"]))
+        self.assertEqual(len(fake_orca.read_journal(self.home)), 2 * n)
+        self.assertEqual(fake_orca.trouble(self.home), "")
+        self.assertEqual(sorted(p.name for p in self.home.glob("*.tmp")), [])
+
+    def test_a_lock_that_is_not_free_in_time_is_a_failure_and_nothing_is_written_without_it(self):
+        with fake_orca._OneAtATime(self.home):          # this process keeps the lock
+            procs = [self._send(0, FAKE_ORCA_LOCK_WAIT="0.3"),
+                     self._start("orchestration", "inbox", "--terminal", HANDLE, "--json", FAKE_ORCA_LOCK_WAIT="0.3")]
+            outs = [p.communicate(timeout=60) for p in procs]
+        for p, (out, err) in zip(procs, outs):
+            self.assertEqual(p.returncode, 1, out + err)
+            got = json.loads(out)
+            self.assertEqual((got["ok"], got["error"]["code"]), (False, "fake_orca_trouble"))
+            self.assertIn("was not free within 0.3 s", got["error"]["message"])
+        self.assertEqual(fake_orca.read_journal(self.home), [])                         # nothing was written
+        self.assertEqual(fake_orca.read_outbox(self.home), {"sent": [], "replies": []})  # without the lock
+        noted = fake_orca.trouble(self.home).splitlines()
+        self.assertEqual(sorted(x.split(":")[0] for x in noted), ["orchestration inbox", "orchestration send"])
+        # ... and the tests that use the fake fail on that note
+        ls = LiveServer()
+        (ls.fake / "trouble.txt").write_text(fake_orca.trouble(self.home), encoding="utf-8", newline="\n")
+        self.assertIn("was not free within", ls.trouble())
+        with self.assertRaisesRegex(AssertionError, "the fake orca could not do its work: orchestration"):
+            ls.stop()
+        self.assertFalse(ls.tmp.exists())               # (the temporary folder is still removed)
+        # A fake that is stopped while it holds the lock does not keep it.
+        holder = self._start("-c", "import sys, time; sys.path.insert(0, sys.argv[1]); import fake_orca\n"
+                                   "lock = fake_orca._OneAtATime(sys.argv[2]).__enter__()\n"
+                                   "print('held', flush=True); time.sleep(60)", str(HERE), str(self.home))
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        with self.assertRaises(fake_orca.Trouble), mock.patch.dict(os.environ, {"FAKE_ORCA_LOCK_WAIT": "0.2"}):
+            fake_orca.read_outbox(self.home)
+        holder.kill()
+        holder.communicate(timeout=30)
+        self.assertEqual(fake_orca.read_outbox(self.home), {"sent": [], "replies": []})
+
+    def test_a_file_that_is_not_whole_is_a_failure_not_an_empty_answer(self):
+        (self.home / "outbox.json").write_text('{"sent": [{"id": "msg_fake000001"', encoding="utf-8", newline="\n")
+        for p in (self._start("orchestration", "inbox", "--terminal", HANDLE, "--json"), self._send(0)):
+            out, err = p.communicate(timeout=60)
+            self.assertEqual(p.returncode, 1, out + err)
+            self.assertEqual(json.loads(out)["error"]["code"], "fake_orca_trouble")     # not an empty list of letters
+        self.assertIn("outbox.json of the fake orca is not whole JSON", fake_orca.trouble(self.home))
+        self.assertEqual((self.home / "outbox.json").read_text(encoding="utf-8"), '{"sent": [{"id": "msg_fake000001"')
+        with self.assertRaises(fake_orca.Trouble):
+            fake_orca.read_outbox(self.home)
+        (self.home / "scenario.json").write_text('{"bots": ', encoding="utf-8", newline="\n")
+        out, _ = self._start("bot", "item", "list", "--bot", LEAD, "--status", "needs-you", "--json").communicate(timeout=60)
+        self.assertEqual(json.loads(out)["error"]["code"], "fake_orca_trouble")         # not "no such bot"
+
+    def test_a_file_is_replaced_in_one_step(self):
+        box = {"sent": [{"id": "msg_fake000001"}], "replies": []}
+        with fake_orca._OneAtATime(self.home):
+            fake_orca._write(self.home / "outbox.json", box)
+            with mock.patch.object(os, "replace", side_effect=OSError("stopped in the middle")):
+                with self.assertRaises(OSError):
+                    fake_orca._write(self.home / "outbox.json", {"sent": [], "replies": [], "more": "x" * 100000})
+        self.assertEqual(fake_orca.read_outbox(self.home), box)         # the file a reader finds is the old one, whole
 
 
 class CheckLiveTest(unittest.TestCase):
