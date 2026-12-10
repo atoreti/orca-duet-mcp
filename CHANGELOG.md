@@ -43,7 +43,13 @@ Changes that are in the repository after 0.1.1. The version number and the date 
   (the request is still refused). It can write two warnings with a header value in them,
   `Invalid Host header` and `Invalid Origin header`, and only when its own check of those headers is
   switched on, which this server does not do. The filter that removes such values stays and now covers
-  these two.
+  these two. All of this is about the server's screen and its log files, not about the answer to the one
+  who sent the header. One answer of the MCP package 2 does repeat a header value to its sender: a request
+  that names a protocol version the server does not serve is answered, as the protocol has it, with the
+  versions the server serves and the version that was asked for (error -32022, `requested`), and for a
+  notification that version is read from the `MCP-Protocol-Version` header. The server leaves that answer
+  as it is. A header and a body that name different versions are refused with a fixed sentence (error
+  -32020) that names neither.
 - What a caller sends, and the screen. With the right key, the MCP package 2 and OpenTelemetry (a package it
   uses to read the trace context a request carries in `_meta`) write a line on the server's screen about a
   request they cannot serve, and as they come many of those lines repeat what the caller sent: the name of a

@@ -3278,6 +3278,40 @@ class ReleaseDocsTest(unittest.TestCase):
         order = [check.index(ph) for ph in ('f"settings: ', 'f"packages: ', 'f"orca command: ')]
         self.assertEqual(order, sorted(order))
 
+    def test_the_documents_say_which_output_is_kept_free_of_header_values(self):
+        """Header values stay off the screen and out of the logs. The answer is another matter: the version
+        negotiation of the protocol repeats a version header to its sender (test_e2e.py shows both on the real
+        server). The documents must say the first without claiming the second."""
+        says = {"README.md": ("**What the MCP package prints about a request has no value of that request in it.**",
+                              "The same holds for headers: no header value is printed or logged",
+                              "one\n  answer does repeat a header value to the one who sent it",
+                              "the\n  version that was asked for (`requested`)",
+                              "for a notification, that version is read from the\n  `MCP-Protocol-Version` header",
+                              "- Header values and the screen.", "This test looks at what\n  the server prints and logs; it does not read the answers.",
+                              "- Protocol versions that do not fit (", "error -32022", "as `requested`",
+                              "here a header value\n  goes back to the one who sent it", "error -32020",
+                              "a fixed sentence that names neither",
+                              "Neither refusal prints a line on the\n  screen or writes one to `calls.log` or `errors.log`"),
+                "README.ja.md": ("**MCP の部品が要求について画面に出す行には、その要求の値を入れません。**",
+                                 "見出しの値は画面にも記録にも出しません", "送った本人への答えに見出しの値が戻る場合が1つあります",
+                                 "求められた版(`requested`)", "この版は `MCP-Protocol-Version` の見出しから読まれます",
+                                 "- 見出しの値と画面。", "答えの本文は読んでいない", "- 合わない版(", "エラー -32022", "求められた版(`requested`)が返る",
+                                 "見出しの値が送った本人へ戻る", "エラー -32020", "どちらの値も入らない決まった文",
+                                 "画面には1行も出ず、`calls.log` と `errors.log` にも1行も書かれない"),
+                "CHANGELOG.md": ("- Header values on the screen.",
+                                 "All of this is about the server's screen and its log files, not about the answer",
+                                 "does repeat a header value to its sender", "(error -32022, `requested`)",
+                                 "read from the `MCP-Protocol-Version` header", "The server leaves that answer\n  as it is",
+                                 "(error\n  -32020) that names neither")}
+        for name, phrases in says.items():
+            text = self._read(name)
+            with self.subTest(doc=name):
+                order = [text.index(ph) for ph in phrases]
+                self.assertEqual(order, sorted(order))
+        for name in ("README.md", "README.ja.md"):      # the entry stands in the list for the MCP package 2
+            self.assertIn({"README.md": "- Protocol versions that do not fit (", "README.ja.md": "- 合わない版("}[name],
+                          self._newer(name))
+
     def test_the_security_policy_names_a_private_way_to_report(self):
         import re
         whole = self._read("SECURITY.md")

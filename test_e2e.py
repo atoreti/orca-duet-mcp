@@ -439,7 +439,11 @@ class HeaderValuesOnScreenTest(_Live):
     took the value out. The package 2.3.0 prints no such line. So this test no longer waits for a line: it
     sends, with the right key and through both ways in, every header the package looks at (and some it does
     not) with a marker in its value, checks that each request was answered as expected, and then looks for
-    the markers in everything the server printed and logged."""
+    the markers in everything the server printed and logged.
+
+    This is about the screen and the log files of the server. The answers are not read here (only their
+    status), and one answer of the MCP package does repeat a header value to the one who sent it: the version
+    negotiation of the protocol, see VersionThatDoesNotFitTest."""
 
     OK = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
     LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
@@ -486,9 +490,12 @@ class HeaderValuesOnScreenTest(_Live):
             ("handshake: protocol version of that way", "POST",
              {**self.OK, **self.OTHERS, "mcp-protocol-version": "2025-06-18"}, self.LIST, 200),
             ("handshake: DELETE", "DELETE", self.OTHERS, None, 405),
-            # a protocol version the package does not know is handed to the single-request way
-            ("unknown protocol version", "POST", {**self.OK, "mcp-protocol-version": "SECRET-version-marker"},
-             self._single(self.LIST), 400),
+            # A protocol version the package does not know is handed to the single-request way. The body names
+            # the version that way serves, so this one is refused because the two differ; the header value
+            # is not in that answer. (A version that is not served at all is answered with that version in
+            # it: VersionThatDoesNotFitTest looks at both answers.)
+            ("a version header that differs from the body", "POST",
+             {**self.OK, "mcp-protocol-version": "SECRET-version-marker"}, self._single(self.LIST), 400),
             # the single-request way
             ("single: content type", "POST", {**one, "content-type": "text/plain; charset=SECRET-ctype-marker",
                                               "mcp-method": "tools/list"}, self._single(self.LIST), 400),
@@ -527,6 +534,123 @@ class HeaderValuesOnScreenTest(_Live):
                 self.assertNotIn("text/plain", text)
                 self.assertNotIn("SECRET", text)
         self.assertEqual(tools, ["show_item"] * 3)      # the three tool calls went through the door and were served
+
+
+class VersionThatDoesNotFitTest(_Live):
+    """A request with the right key that names a protocol version the server cannot serve, or names two that
+    do not agree. The MCP package refuses these in two different ways, and they are kept apart here:
+
+    - one version, and the server does not serve it: the answer is the version negotiation of the protocol,
+      error -32022 with the versions the server serves and, as `requested`, the version that was asked for.
+      For a notification the package takes that value from the header `MCP-Protocol-Version`. So a value of
+      the caller goes back to that caller, in the answer. This server leaves that answer as the protocol has it;
+    - two versions that differ (the header and the body of the request): error -32020 with a fixed sentence,
+      and neither value in it.
+
+    What this server promises about header values is about its own screen and its log files, not about the
+    answer to the one who sent them. So each test looks at the three separately: the answer, the screen, the
+    logs. Neither refusal prints a line or writes one to calls.log or errors.log: the request ends in the MCP
+    package, before any tool of this server."""
+
+    LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    NOTE = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    VERSION = "io.modelcontextprotocol/protocolVersion"
+
+    @staticmethod
+    def _mark(word):
+        return f"SECRET-{word}-marker"
+
+    def _body(self, message, version=None):
+        """`message` with the envelope of the single-request way, naming `version` (None: no envelope)."""
+        return message if version is None else {**message, "params": {"_meta": {**ENVELOPE, self.VERSION: version}}}
+
+    def _quiet(self):
+        """(screen, logs), after what the server prints has had the time to arrive."""
+        time.sleep(1.0)
+        return self.srv.output(), self.srv.log_text()
+
+    def _refusals(self, cases, code, message):
+        """Sends each case and checks its answer; returns the text of all answers. Then the screen and the logs
+        are compared with what they were before: nothing was added to either."""
+        screen, logs = self._quiet()
+        answers = []
+        for what, header, payload, data in cases:
+            with self.subTest(answer=what):
+                method = payload["method"]
+                status, headers, body = self.srv.post(payload, {"mcp-protocol-version": header, "mcp-method": method})
+                answers.append(body)
+                self.assertEqual(status, 400, body[:300])
+                self.assertEqual(headers.get("content-type"), "application/json")
+                got = json.loads(body)
+                self.assertEqual(got.get("id", "absent"), payload.get("id"), body[:300])   # null for a notification
+                self.assertEqual(got["error"], {"code": code, "message": message, **({"data": data} if data else {})})
+                self.assertNotIn("result", got)
+        after_screen, after_logs = self._quiet()
+        with self.subTest(where="screen"):
+            self.assertEqual(after_screen[len(screen):], "")        # not a line, so no value either
+            self.assertTrue(after_screen.startswith(screen))
+            self.assertNotIn("SECRET", after_screen)
+        with self.subTest(where="logs"):
+            self.assertEqual(after_logs, logs)                      # no line in calls.log, none in errors.log
+            self.assertNotIn("SECRET", after_logs)
+        return "".join(answers)
+
+    def test_a_version_the_server_does_not_serve_is_answered_with_the_negotiation_of_the_protocol(self):
+        m = self._mark
+
+        def told(version):
+            return {"supported": [SINGLE], "requested": version}
+        answers = self._refusals((
+            # (what, the header, the message, `data` of the error)
+            ("a request, header and body name the same version", m("request"),
+             self._body(self.LIST, m("request")), told(m("request"))),
+            ("a notification, the version is in the header only", m("note-header"), self.NOTE, told(m("note-header"))),
+            ("a notification, header and body name the same version", m("note-both"),
+             self._body(self.NOTE, m("note-both")), told(m("note-both"))),
+            ("a version of the right form that is not served", "2099-01-01", self._body(self.LIST, "2099-01-01"),
+             told("2099-01-01")),
+        ), -32022, "Unsupported protocol version")
+        # The value went back to the caller, and only there (the screen and the logs were looked at above).
+        for word in ("request", "note-header", "note-both"):
+            self.assertEqual(answers.count(m(word)), 1)
+
+    def test_two_versions_that_differ_are_refused_without_naming_either(self):
+        m = self._mark
+        answers = self._refusals((
+            ("the header is unknown, the body names the served version", m("header"), self._body(self.LIST, SINGLE), None),
+            ("the header names the served version, the body is unknown", SINGLE, self._body(self.LIST, m("body")), None),
+            ("the header names the served version, the body an older one", SINGLE, self._body(self.LIST, "2025-06-18"), None),
+            ("both are unknown and differ", m("header-2"), self._body(self.LIST, m("body-2")), None),
+        ), -32020, "mcp-protocol-version header does not match the request envelope's protocol version")
+        self.assertNotIn("SECRET", answers)                 # this refusal repeats nothing of the request
+        self.assertNotIn("2025-06-18", answers)
+
+    def test_a_version_in_a_place_the_server_does_not_read_changes_nothing(self):
+        """The way in that starts with a handshake does not read the envelope of the other way, and a client that
+        asks for an unknown version in its handshake is offered one the server has. Nothing is refused here, and
+        the value is in no answer, not on the screen and not in the logs."""
+        m = self._mark
+        asks = (
+            ("no version header, an unknown version in the body", {}, self._body(self.LIST, m("ignored")), '"tools"'),
+            ("the header of the handshake way, another version in the body", {"mcp-protocol-version": "2025-06-18"},
+             self._body(self.LIST, m("ignored-2")), '"tools"'),
+            ("a handshake that asks for an unknown version", {},
+             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                 "protocolVersion": m("handshake"), "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}}},
+             '"protocolVersion"'),
+        )
+        _, logs = self._quiet()
+        for what, headers, payload, holds in asks:
+            with self.subTest(ask=what):
+                status, _, body = self.srv.post(payload, headers)
+                self.assertEqual(status, 200, body[:300])
+                self.assertIn(holds, body)
+                self.assertNotIn("SECRET", body)
+        offered = json.loads(body)["result"]["protocolVersion"]
+        self.assertRegex(offered, r"\A\d{4}-\d{2}-\d{2}\Z")          # a version of its own, not the one asked for
+        screen, after_logs = self._quiet()
+        self.assertNotIn("SECRET", screen)
+        self.assertEqual(after_logs, logs)                          # a tools/list is no call of a tool: no line
 
 
 class CallerValuesOnScreenTest(_Live):

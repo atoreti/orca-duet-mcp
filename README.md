@@ -549,6 +549,11 @@ before use, and use the server at your own responsibility (see also the no-warra
   error it shows the places in the code and the type, not the text. A caller may have put anything there, such
   as a link with a token in it. This is about the screen of the server and its log files. The answer that goes
   back to the caller is as the package gives it and can repeat the caller's own words (`Unknown tool: <name>`).
+  The same holds for headers: no header value is printed or logged (but for `Origin`, as said below), and one
+  answer does repeat a header value to the one who sent it. A request that names a protocol version the
+  server does not serve is answered, as the protocol has it, with the versions the server serves and the
+  version that was asked for (`requested`); for a notification, that version is read from the
+  `MCP-Protocol-Version` header.
 - **Sending is capped.** At most `send_limit_per_hour` questions per rolling hour (`0` makes the server read only).
   `wait_reply` is capped per question.
 - **If the key may have leaked, replace it at once**, in the order given in
@@ -734,7 +739,15 @@ no real Orca took part:
   requests in the test) were sent to the real server process with the right key, in both ways: no marked
   value reached the screen, `calls.log` or `errors.log`. The two warnings of the MCP package 2 that can hold
   a header value (`Host` and `Origin`; written only when its own check of them is switched on, which this
-  server does not do) lose the value when that check is switched on for the test.
+  server does not do) lose the value when that check is switched on for the test. This test looks at what
+  the server prints and logs; it does not read the answers.
+- Protocol versions that do not fit (2026-12-10; the real server process, the right key, the answer, the
+  screen and the log files looked at one by one). A version the server does not serve (4 requests) is
+  answered with error -32022, the versions the server serves and, as `requested`, the version that was asked
+  for; for a notification that version comes from the `MCP-Protocol-Version` header, so here a header value
+  goes back to the one who sent it. A header and a body that name different versions (4 requests) are
+  refused with error -32020 and a fixed sentence that names neither. Neither refusal prints a line on the
+  screen or writes one to `calls.log` or `errors.log`.
 - What a caller sends, and the screen (2026-12-10). Requests the MCP package cannot serve, with a marked value
   in them, were sent to the real server process with the right key, in both ways: a tool, a prompt and a
   resource the server does not have, `baggage` and `tracestate` entries in `_meta` that cannot be read,
