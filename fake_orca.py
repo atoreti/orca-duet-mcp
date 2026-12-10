@@ -10,11 +10,14 @@ The folder named by the FAKE_ORCA_DIR environment variable holds:
 - scenario.json  what the fake Orca contains and how it should misbehave (written by the tests)
 - journal.jsonl  one line per call: the arguments and what the fake saw of the environment
 - outbox.json    questions "sent" so far, and the replies made for them
-- trouble.txt    only when the fake itself could not do its work (see Trouble below); the tests fail on it
+- trouble.<process>.<random>.txt   only when a fake itself could not do its work (see Trouble below): one
+                 small file for each such fake, never one file for all of them; the tests fail on it
 
 Several fakes can run at the same moment, and the tests read these files while they do. So every read and
-every write of them happens under one lock (_OneAtATime), and a file that is replaced is replaced in one step
-(_write). Use read_journal(), read_outbox() and write_scenario() from a test, not the files themselves.
+every write of the first three happens under one lock (_OneAtATime), and a file that is replaced is replaced
+in one step (_write). A note of trouble is written without the lock, by a fake that could not get it, so no
+two fakes write the same file (note_trouble). Use read_journal(), read_outbox(), write_scenario() and
+trouble() from a test, not the files themselves.
 
 Answers use the envelope the real CLI prints with --json:
   {"id": ..., "ok": true, "result": {...}, "_meta": {...}}
@@ -56,7 +59,8 @@ def install(folder, source: Path | None = None) -> None:
 class Trouble(RuntimeError):
     """The fake itself could not do its work: the lock was not free in time, or one of its files cannot be
     read. That is a fault of the test setup, not an answer a real Orca would give. The fake then writes
-    nothing more, notes the trouble in trouble.txt and fails; the tests fail when that file is there."""
+    nothing more, notes the trouble in a file of its own (note_trouble) and fails; the tests fail when such
+    a note is there."""
 
 
 def lock_wait() -> float:
@@ -135,8 +139,13 @@ def _read(path: Path, default):
 def _write(path: Path, data) -> None:
     """Replace the file in one step: the new text goes to a file next to it, which then takes its name. A
     reader never finds half of it, also when the writer is stopped in the middle. Call it with the lock held."""
+    _put(path, json.dumps(data, ensure_ascii=False))
+
+
+def _put(path: Path, text: str) -> None:
+    """`text` becomes the file `path` in one step (see _write)."""
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8", newline="\n")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
     for attempt in range(200):
         try:
             os.replace(tmp, path)
@@ -170,12 +179,30 @@ def read_journal(home) -> list:
     return [json.loads(x) for x in text.splitlines()]
 
 
+def note_trouble(home, line: str) -> Path:
+    """Note that a fake could not do its work: one line, in a file of its own. Returns that file.
+
+    A fake that notes its trouble does not hold the lock (often the lock is the trouble), and several can do
+    so at the same moment. They must not share a file: lines that two processes add to one file at the same
+    moment are not both kept on Windows, where adding to a file is two steps, "go to the end" and "write"
+    (one of two notes was lost, or left as an empty line). So each note is a file whose name no other note
+    has (the process, and random characters for a process number that is used again or a process that notes
+    twice), and it appears whole, in one step."""
+    path = Path(home) / f"trouble.{os.getpid()}.{os.urandom(8).hex()}.txt"
+    _put(path, line.rstrip("\n") + "\n")
+    return path
+
+
 def trouble(home) -> str:
-    """For the tests: what the fake noted when it could not do its work; empty when all went well."""
-    try:
-        return (Path(home) / "trouble.txt").read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return ""
+    """For the tests: what the fakes noted when they could not do their work, one line per note; empty when
+    all went well."""
+    notes = []
+    for p in sorted(Path(home).glob("trouble.*.txt")):
+        try:
+            notes.append(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:       # (a test that cleans up meanwhile)
+            pass
+    return "".join(notes)
 
 
 def _answer(result=None, error=None, code: int = 0) -> int:
@@ -207,10 +234,9 @@ def main(argv: list) -> int:
     try:
         return _run(argv, home)
     except Trouble as e:
-        # Nothing more is written to the journal or the outbox. One short line in a file of its own (added
-        # in one write, which needs no lock) tells the tests, and the caller gets an error.
-        with (home / "trouble.txt").open("a", encoding="utf-8", newline="\n") as f:
-            f.write(f"{' '.join(argv[:2])}: {e}\n")
+        # Nothing more is written to the journal or the outbox. One short line, in a file that only this
+        # process writes (so it needs no lock), tells the tests, and the caller gets an error.
+        note_trouble(home, f"{' '.join(argv[:2])}: {e}")
         return _fail("fake_orca_trouble", str(e))
 
 

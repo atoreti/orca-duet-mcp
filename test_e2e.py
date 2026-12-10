@@ -1628,8 +1628,9 @@ class FakeOrcaFilesTest(unittest.TestCase):
 
     def test_a_lock_that_is_not_free_in_time_is_a_failure_and_nothing_is_written_without_it(self):
         with fake_orca._OneAtATime(self.home):          # this process keeps the lock
-            procs = [self._send(0, FAKE_ORCA_LOCK_WAIT="0.3"),
-                     self._start("orchestration", "inbox", "--terminal", HANDLE, "--json", FAKE_ORCA_LOCK_WAIT="0.3")]
+            procs = [p for i in range(3) for p in (
+                self._send(i, FAKE_ORCA_LOCK_WAIT="0.3"),
+                self._start("orchestration", "inbox", "--terminal", HANDLE, "--json", FAKE_ORCA_LOCK_WAIT="0.3"))]
             outs = [p.communicate(timeout=60) for p in procs]
         for p, (out, err) in zip(procs, outs):
             self.assertEqual(p.returncode, 1, out + err)
@@ -1638,12 +1639,17 @@ class FakeOrcaFilesTest(unittest.TestCase):
             self.assertIn("was not free within 0.3 s", got["error"]["message"])
         self.assertEqual(fake_orca.read_journal(self.home), [])                         # nothing was written
         self.assertEqual(fake_orca.read_outbox(self.home), {"sent": [], "replies": []})  # without the lock
-        noted = fake_orca.trouble(self.home).splitlines()
-        self.assertEqual(sorted(x.split(":")[0] for x in noted), ["orchestration inbox", "orchestration send"])
-        # ... and the tests that use the fake fail on that note
+        # Each of the six left its note, whole, though they gave up within the same moment and without the
+        # lock (the notes do not depend on which of them was the faster: see the next test).
+        noted = sorted(fake_orca.trouble(self.home).splitlines())
+        why = ": the lock on the files of the fake orca was not free within 0.3 s"
+        self.assertEqual(noted, ["orchestration inbox" + why] * 3 + ["orchestration send" + why] * 3)
+        self.assertEqual(len(list(self.home.glob("trouble.*.txt"))), 6)                 # a file for each note
+        # ... and the tests that use the fake fail on such a note
         ls = LiveServer()
-        (ls.fake / "trouble.txt").write_text(fake_orca.trouble(self.home), encoding="utf-8", newline="\n")
-        self.assertIn("was not free within", ls.trouble())
+        self.assertEqual(ls.trouble(), "")
+        fake_orca.note_trouble(ls.fake, noted[-1])
+        self.assertEqual(ls.trouble(), noted[-1] + "\n")
         with self.assertRaisesRegex(AssertionError, "the fake orca could not do its work: orchestration"):
             ls.stop()
         self.assertFalse(ls.tmp.exists())               # (the temporary folder is still removed)
@@ -1657,6 +1663,44 @@ class FakeOrcaFilesTest(unittest.TestCase):
         holder.kill()
         holder.communicate(timeout=30)
         self.assertEqual(fake_orca.read_outbox(self.home), {"sent": [], "replies": []})
+
+    def test_notes_of_trouble_at_the_same_moment_are_all_kept(self):
+        """Fakes that give up at the same moment each leave their note, and each note is whole. They hold no
+        lock then, so they must not write one file together: on Windows, of two lines that two processes add
+        to one file at the same moment, one can be lost or cut (the fake once noted its trouble that way; on
+        Windows with Python 3.11 and 3.13 the test above then found one note of two, or an empty line).
+        The result does not depend on how fast the processes are: the common instant only makes it likely
+        that they overlap, and a process that starts after it notes its trouble all the same."""
+        code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import fake_orca\n"
+                "at = float(sys.argv[3])\n"
+                "time.sleep(max(0.0, at - 0.05 - time.time()))\n"
+                "while time.time() < at:\n"
+                "    pass\n"
+                "fake_orca.note_trouble(sys.argv[2], sys.argv[4])\n")
+        n, want = 8, []
+        for round_ in range(5):
+            at = time.time() + 1.0
+            # lines of different lengths: one written over another would leave a rest of the longer one
+            lines = [f"orchestration send: note {round_}-{i} " + "x" * (7 * i) for i in range(n)]
+            procs = [self._start("-c", code, str(HERE), str(self.home), repr(at), line) for line in lines]
+            outs = [p.communicate(timeout=60) for p in procs]
+            self.assertEqual([p.returncode for p in procs], [0] * n, outs)
+            want += lines
+            self.assertEqual(sorted(fake_orca.trouble(self.home).splitlines()), sorted(want), f"round {round_}")
+        self.assertEqual(len(list(self.home.glob("trouble.*.txt"))), len(want))         # a file for each note
+        # one process that notes twice keeps both (the name of a note is more than the number of its process)
+        mine = [fake_orca.note_trouble(self.home, f"orchestration inbox: twice {i}") for i in range(50)]
+        self.assertEqual(len({p.name for p in mine}), 50)
+        want += [f"orchestration inbox: twice {i}" for i in range(50)]
+        self.assertEqual(sorted(fake_orca.trouble(self.home).splitlines()), sorted(want))
+        self.assertEqual(sorted(p.name for p in self.home.glob("*.tmp")), [])
+        # a note is there whole or not at all: one that cannot be put in place is no note, and that is an error
+        with mock.patch.object(os, "replace", side_effect=OSError("stopped in the middle")):
+            with self.assertRaises(OSError):
+                fake_orca.note_trouble(self.home, "orchestration send: half")
+        self.assertEqual(sorted(fake_orca.trouble(self.home).splitlines()), sorted(want))
+        self.assertEqual([p.name.split(".")[0] for p in self.home.glob("*.tmp")], ["trouble"])   # what was left of it
+        self.assertEqual(fake_orca.read_journal(self.home), [])         # a note touches no other file of the fake
 
     def test_a_file_that_is_not_whole_is_a_failure_not_an_empty_answer(self):
         (self.home / "outbox.json").write_text('{"sent": [{"id": "msg_fake000001"', encoding="utf-8", newline="\n")

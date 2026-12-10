@@ -734,8 +734,8 @@ no claude.ai, no Tailscale and no real Orca took part:
   The server ran the code as it was before the version number was set; its `server.py` differs from this
   version in that number only. Written down is no more than this: not which connector was used (one added
   for 0.1.1 or a new one), not which app, not how often a tool was called or what each answer held.
-- Unit tests (`test_server.py`) and end-to-end tests with a fake orca (`test_e2e.py`): 258 and 107
-  tests, all passed and none skipped, on 2026-12-10. They were run in two virtual environments: one made from
+- Unit tests (`test_server.py`) and end-to-end tests with a fake orca (`test_e2e.py`): 258 and 108
+  tests, all passed and none skipped, on 2026-12-11. They were run in two virtual environments: one made from
   `requirements.txt` and `constraints.txt` alone (its `pip freeze` is the list in `constraints.txt`), and
   one that held the packages of 0.1.1 and had the pinned packages installed again on top.
 - Both ways a client can talk to a server on the MCP package 2, at the same address: the one that starts
