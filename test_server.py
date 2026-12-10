@@ -3982,6 +3982,101 @@ class CallerValuesInDiagnosticsTest(_Base):
                 self.assertLess(text.index(before), text.index(this))
                 self.assertLess(text.index(this), text.index(shown))
 
+    def test_where_the_promise_ends_is_what_the_documents_say(self):
+        """The promise is about the screen of a server started as the README says, at the usual log level. The
+        documents name two things outside it, and both are shown here on the packages as installed: a log
+        handler of one's own, and the DEBUG level. When this fails, look again at what the documents say."""
+        import logging
+        m, h = self.MARK, self.HIDDEN
+
+        class Collector(logging.Handler):
+            def __init__(self):
+                super().__init__()
+                self.got = []
+
+            def emit(self, record):
+                self.got.append((record.name, record.getMessage()))
+
+            def lines(self):
+                return [text for _, text in self.got]
+
+        def put(name, first=False):
+            lg, mine = logging.getLogger(name), Collector()
+            if first:
+                lg.handlers.insert(0, mine)             # as if it had been there before the server started
+            else:
+                lg.addHandler(mine)
+            self.addCleanup(lg.removeHandler, mine)
+            return mine
+        at_root, before, after = put(""), put("mcp", first=True), put("mcp")
+        below, otel = put("mcp.server.mcpserver.server"), put("opentelemetry.baggage.propagation")
+        self._ask_the_package()
+        self.assertNotIn(m, self._printed())            # the screen: inside the promise
+        raw, clean = f"Tool 'tool-{m}' failed: 'Unknown tool: tool-{m}'", f"Tool {h} failed: {h}"
+        # a handler on a logger of the packages, or on one below: the line as the package wrote it
+        self.assertEqual((before.lines().count(raw), below.lines().count(raw)), (2, 2))
+        self.assertEqual(otel.lines().count(f"Baggage list-member `bag-{m}` doesn't match the format"), 2)
+        # (one that comes after the server's own on the same logger happens to get the line without its values)
+        self.assertEqual((after.lines().count(raw), after.lines().count(clean)), (0, 2))
+        # a handler on the root logger: none of the lines of the packages
+        self.assertGreater(len(before.got), 0)
+        self.assertEqual([name for name, _ in at_root.got if name.split(".")[0] in server._NoCallerValues.TREES], [])
+        # The usual level is INFO, and this server has no setting for another.
+        self.assertEqual(server.build_mcp().settings.log_level, "INFO")
+        src = (Path(__file__).resolve().parent / "server.py").read_text(encoding="utf-8")
+        self.assertNotIn("DEBUG", src)
+        self.assertNotIn("setLevel(", src)
+        # The DEBUG level: mcp 2.3.0 has lines that put a value into their text before they hand it over, and
+        # the guard lets a line without arguments through as it is.
+        import mcp.server.streamable_http as package
+        self.assertIn('logger.debug(f"Dropped message related to request {related_request_id} in JSON mode")',
+                      Path(package.__file__).read_text(encoding="utf-8"))
+        line = f"Dropped message related to request id-{m} in JSON mode"
+        lg, tree = logging.getLogger("mcp.server.streamable_http"), logging.getLogger("mcp")
+        lg.debug(line)
+        self.assertEqual(self._printed(), "")           # at the usual level it is not written
+        self.addCleanup(tree.setLevel, tree.level)
+        tree.setLevel(logging.DEBUG)
+        lg.debug(line)
+        self.assertEqual(self._printed(), line + "\n")
+        # ... and the documents say so
+        here = Path(__file__).resolve().parent
+        says = {"README.md": ("This is about the screen of the server and its log files.",
+                              "**What this promise covers.** \"The screen\" is the standard error output of a server started as this README\n  says",
+                              "\"its log files\" are the ones the server itself writes\n  (`calls.log`, `errors.log`)",
+                              "It holds at the usual log level, INFO; this server has no setting for another.",
+                              "A way of collecting logs that you add yourself is not covered",
+                              "a log handler on the loggers `mcp` or\n  `opentelemetry`, or on one below them, can get a line before its values are taken out",
+                              "a handler on the\n  root logger gets none of the lines of these packages",
+                              "The DEBUG level is not covered either",
+                              "lines with a value built into\n  their text (the id of a request, for example), and such a line is printed as it is",
+                              "- What a caller sends, and the screen (",
+                              "started as this README says, at the usual log level. What is outside the promise was seen in a unit test"),
+                "README.ja.md": ("これは、サーバーの画面と記録のファイルの話です。",
+                                 "**この約束が及ぶ範囲。** 「画面」は、この README のとおりに起動したサーバーの標準エラー出力のことです",
+                                 "「記録のファイル」は、サーバー自身が書く `calls.log` と `errors.log` のことです",
+                                 "通常の段(INFO)の時の話で、このサーバーに段を変える設定はありません",
+                                 "自分で記録の集め先を足した時は、約束の外になります",
+                                 "その下の出口に付けた集め先には、値を消す前の行が届くことがあります",
+                                 "一番上の出口(ルート)に付けた集め先には、この2つの部品の行が届きません",
+                                 "詳細な段(DEBUG)を有効にした時も、約束の外になります",
+                                 "値(たとえば要求の id)を先に文へ埋め込んで出す行があり、その行はそのまま出ます",
+                                 "- 呼んだ側が送る値と画面(",
+                                 "この README のとおりに起動したサーバーの画面を、通常の段で見た結果。約束の外の事は、単体の試験で見た"),
+                "CHANGELOG.md": ("- Header values on the screen.", "- What a caller sends, and the screen.",
+                                 "- What \"the screen\" and \"the log files\" mean in the two entries above: the standard error output of a server\n  started as the README says",
+                                 "at the\n  usual log level (INFO)",
+                                 "A way of collecting logs that you add yourself is not covered",
+                                 "are no longer passed up to the root logger",
+                                 "can get a\n  line before its values are taken out",
+                                 "The DEBUG level is not covered either",
+                                 "such a line is\n  printed as it is")}
+        for name, phrases in says.items():
+            text = (here / name).read_text(encoding="utf-8")
+            with self.subTest(doc=name):
+                order = [text.index(ph) for ph in phrases]
+                self.assertEqual(order, sorted(order))
+
 
 class KeyFileTest(_Base):
     """Making and replacing the key file when several do it at the same moment, and a key file that cannot

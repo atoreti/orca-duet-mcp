@@ -555,6 +555,14 @@ before use, and use the server at your own responsibility (see also the no-warra
   server does not serve is answered, as the protocol has it, with the versions the server serves and the
   version that was asked for (`requested`); for a notification, that version is read from the
   `MCP-Protocol-Version` header.
+  **What this promise covers.** "The screen" is the standard error output of a server started as this README
+  says (also when you send that output to a file), and "its log files" are the ones the server itself writes
+  (`calls.log`, `errors.log`). It holds at the usual log level, INFO; this server has no setting for another.
+  A way of collecting logs that you add yourself is not covered: a log handler on the loggers `mcp` or
+  `opentelemetry`, or on one below them, can get a line before its values are taken out, and a handler on the
+  root logger gets none of the lines of these packages, because the server keeps them from being passed up.
+  The DEBUG level is not covered either: at that level the MCP package has lines with a value built into
+  their text (the id of a request, for example), and such a line is printed as it is.
 - **Sending is capped.** At most `send_limit_per_hour` questions per rolling hour (`0` makes the server read only).
   `wait_reply` is capped per question.
 - **If the key may have leaked, replace it at once**, in the order given in
@@ -720,7 +728,7 @@ Checked with the MCP package 2 (the code after 0.1.1; Windows 11, Python 3.12, m
 These are automatic tests on one computer and our own requests to the server; no claude.ai, no Tailscale and
 no real Orca took part:
 
-- Unit tests (`test_server.py`) and end-to-end tests with a fake orca (`test_e2e.py`): 257 and 107
+- Unit tests (`test_server.py`) and end-to-end tests with a fake orca (`test_e2e.py`): 258 and 107
   tests, all passed and none skipped, on 2026-12-10. They were run in two virtual environments: one made from
   `requirements.txt` and `constraints.txt` alone (its `pip freeze` is the list in `constraints.txt`), and
   one that held the packages of 0.1.1 and had the pinned packages installed again on top.
@@ -769,7 +777,11 @@ no real Orca took part:
   marked value reached the screen, `calls.log` or `errors.log`. The lines about these requests are still
   printed, with `(value not shown)` in place of the values. Without the filter, 22 of the 170 requests sent
   by hand put their marked value on the screen. The answers to the caller are as the package gives them: 25
-  of the 170 repeat the marked value to the one who sent it.
+  of the 170 repeat the marked value to the one who sent it. All of this was seen on the screen of a server
+  started as this README says, at the usual log level. What is outside the promise was seen in a unit test:
+  a log handler of one's own on a logger of the packages gets the marked value, one on the root logger gets
+  none of their lines, and at the DEBUG level a line of the MCP package with a request id built into it
+  comes out with that id.
 - The changes for the MCP package 2, each broken on purpose (63 variants: the settings that keep every
   result one JSON body, the version and the capabilities the server reports, the check of the installed
   package, the lock around the log files, the filter for header values, the wording of these documents, ...):

@@ -71,6 +71,14 @@ Changes that are in the repository after 0.1.1. The version number and the date 
   is the name of one of the five tools, of one of their arguments, or of a method of the protocol. This is
   about the screen; the answer to the caller is as the package gives it and can repeat the caller's own words
   (`Unknown tool: <name>`).
+- What "the screen" and "the log files" mean in the two entries above: the standard error output of a server
+  started as the README says, and the files the server itself writes (`calls.log`, `errors.log`), at the
+  usual log level (INFO). A way of collecting logs that you add yourself is not covered, and it meets a
+  change: the lines of `mcp` and `opentelemetry` are no longer passed up to the root logger, so a handler
+  there does not get them, and a handler on the loggers of these packages or on one below them can get a
+  line before its values are taken out. The DEBUG level is not covered either: at that level the MCP package
+  has lines with a value built into their text (the id of a request, for example), and such a line is
+  printed as it is.
 
 ### Added
 
