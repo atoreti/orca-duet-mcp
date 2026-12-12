@@ -1,0 +1,208 @@
+# The table of the command gate (gate.py): which orca commands orca_read, orca_write and orca_write_confirm
+# may run. This is the only place where that is decided. gate.py explains the order in which a line is judged.
+#
+# Made from `orca --help` and `orca agent-context --json` of the Orca version named below, on Windows. A
+# newer Orca may have commands this table does not name: they are judged by their first word and their verb,
+# and a write the table does not know is "confirm" (run only by orca_write_confirm, which is off by default).
+#
+# You can edit this file. A line you move to a more open kind is your decision: the server cannot tell
+# whether a command is safe, it only knows what this table says.
+orca_version = "1.4.305"
+
+# ---- 1. Flags that refuse the whole line, whatever the command.
+[blocked]
+flags = [
+    # point orca at another computer or another Orca
+    "environment", "pairing-code", "on", "on-client", "host", "target-host", "pairing-address",
+    # say who is sending, or take over someone else's place
+    "from", "takeover-legacy", "dispatch-capability",
+    # go on although Orca would stop, or answer a confirmation in advance
+    "force", "yes", "approve", "allow-failed-archive-hook", "reclaim-stale-lock",
+    # name a file or folder of this computer
+    "file", "files", "path", "repo-path", "out", "dir", "destination", "data-root", "config",
+    # run code or a command line
+    "command", "expression", "shell", "extra-agent-args", "run-hooks",
+    # raw data in the place of the checked fields
+    "payload",
+    # open this computer to others
+    "allow-public", "grant-desktop-control", "bind",
+]
+# ... and every flag whose name ends like this (--body-file, --text-file, --spec-file, --text-stdin, ...).
+suffixes = ["-file", "-stdin"]
+
+# ---- 2. The first word of the command decides the group. A first word in neither list is out of scope.
+[groups]
+in_scope = [
+    "bot", "orchestration", "agent", "chat", "worktree", "terminal", "automations", "reference", "search",
+    "status", "ports", "repo", "project", "webhooks", "workspace", "mcp", "skills", "agent-context",
+    "claude-teams",
+]
+machine = [
+    "open", "serve", "host", "environment", "pair", "plugin", "auth", "terminal-daemon", "vm", "diagnostics",
+    "computer", "emulator", "speech", "account",
+]
+
+# ---- 3. In scope, the last word of the command decides, unless the command is named in [commands] or [per_call].
+[verbs]
+read = [
+    "list", "show", "read", "current", "status", "ps", "installed", "models", "find", "search-refs", "inbox",
+    "run-list", "run-show", "run-current", "task-list", "gate-list", "worker-list", "worker-show", "worker-read",
+    "dispatch-show", "brief", "request-show", "chats", "connectors", "tools", "runs", "calls", "preview", "report",
+    "setups", "get", "trigger-options", "ports", "search", "agent-context",
+]
+# (Listed so that the table says it; a verb that is in neither list is "confirm" as well.)
+destroy = ["rm", "remove", "delete", "cancel", "cancel-run", "close", "reset", "forget", "uninstall", "unshare"]
+
+# ---- 4. Whole commands. An entry here wins over the verb.
+[commands]
+# reads whose verb does not say so
+"webhooks check" = "read"
+"agent wait" = "read"
+"terminal wait" = "read"
+"agent hooks status" = "read"
+
+# writes inside Orca that can be undone in Orca
+"chat rename" = "write"
+"terminal rename" = "write"
+"terminal set-pane-title" = "write"
+"terminal switch" = "write"
+"terminal focus" = "write"
+"worktree activate" = "write"
+"bot chats open" = "write"
+"reference add" = "write"
+"repo hide" = "write"
+"repo unhide" = "write"
+"orchestration worker-keep-open" = "write"
+
+# work of a bot: not run; the request goes through ask_orchestrator
+"orchestration send" = "ask_bot"
+"orchestration ask" = "ask_bot"
+"orchestration reply" = "ask_bot"
+"orchestration dispatch" = "ask_bot"
+"orchestration worker-start" = "ask_bot"
+"orchestration task-create" = "ask_bot"
+"orchestration task-update" = "ask_bot"
+"orchestration gate-create" = "ask_bot"
+"orchestration gate-resolve" = "ask_bot"
+"orchestration deny" = "ask_bot"
+"orchestration coordinator-start" = "ask_bot"
+"orchestration coordinator-stop" = "ask_bot"
+"bot create" = "ask_bot"
+"bot item add" = "ask_bot"
+"bot item set" = "ask_bot"
+"bot item comment" = "ask_bot"
+"bot item done" = "ask_bot"
+"bot item cancel" = "ask_bot"
+"bot item link" = "ask_bot"
+"bot item reassign" = "ask_bot"
+"bot work forget" = "ask_bot"
+
+# left out on purpose
+"agent send" = "excluded"                   # enters a chat as if the owner had typed it: no first line of this server
+"agent launch" = "excluded"                 # starts an agent with a prompt, the same way
+"terminal send" = "excluded"                # types into a terminal: that is running a command line
+"bot reply" = "excluded"                    # speaks as a bot
+"claude-teams" = "excluded"
+"orchestration check" = "excluded"          # marks mail as handled: it would take mail an agent never sees
+"orchestration run-create" = "excluded"     # would take this server's own Run binding away
+"orchestration run-use" = "excluded"
+"orchestration reset" = "excluded"          # deletes the tasks or messages of every agent
+"bot import read" = "excluded"              # reads files of this computer
+"bot import sources" = "excluded"
+"bot import plan" = "excluded"
+"bot import done" = "excluded"
+"skills share" = "excluded"                 # publishes outside this computer
+
+# they change this computer or this Orca as a whole
+"skills install" = "machine"
+"skills update" = "machine"
+"agent hooks on" = "machine"
+"agent hooks off" = "machine"
+"agent hooks prepare-codex" = "machine"
+"project setup-clone" = "machine"
+"project setup-create" = "machine"
+"project setup-delete" = "machine"
+"project setup-existing-folder" = "machine"
+"project setup-update" = "machine"
+"bot google-setup answer" = "machine"
+"bot google-setup done" = "machine"
+"bot google-setup fail" = "machine"
+"bot google-setup need-user" = "machine"
+"bot google-setup set" = "machine"
+"bot google-setup show" = "machine"
+"bot google-setup start" = "machine"
+"bot google-setup step" = "machine"
+"bot composio events" = "machine"
+"bot composio setup" = "machine"
+"bot tools add" = "machine"                 # gives a bot an MCP server by a URL or a command line
+"bot tools connect" = "machine"
+
+# ---- Commands whose kind depends on the flags of the call.
+# default: the kind without any of the flags below. confirm_flags: with one of them a "write" becomes
+# "confirm". blocked_flags: with one of them the line is refused.
+[per_call."worktree set"]
+default = "write"                           # a comment, a display name, read/unread, a status
+confirm_flags = ["parent-worktree", "parent-environment", "no-parent", "issue", "pr", "linear-issue",
+                 "gitlab-issue", "gitlab-mr"]
+
+[per_call."worktree create"]
+default = "confirm"
+blocked_flags = ["agent", "prompt", "setup", "model", "effort"]     # no agent is started from here
+
+[per_call."terminal create"]
+default = "confirm"                         # an empty terminal; --command is blocked for every command
+
+# ---- Commands `orca agent-context --json` does not list (seen with `orca <command> --help`, Orca 1.4.305).
+[extra."bot item list"]
+flags = ["help", "json", "bot", "status", "all", "chat", "here", "link", "everyone", "limit", "cursor"]
+
+[extra."bot item show"]
+flags = ["help", "json", "after"]
+positionals = 1
+
+[extra."bot item add"]
+flags = ["help", "json", "title", "description", "done-means", "status", "link", "for", "chat"]
+
+[extra."bot item set"]
+flags = ["help", "json", "expected-version", "title", "description", "done-means", "status", "comment", "ask",
+         "option", "recommended", "multi", "note", "reason"]
+positionals = 1
+
+[extra."bot item comment"]
+flags = ["help", "json", "text"]
+positionals = 1
+
+[extra."bot item done"]
+flags = ["help", "json", "note", "reason"]
+positionals = 1
+
+[extra."bot item cancel"]
+flags = ["help", "json", "reason"]
+positionals = 1
+
+[extra."bot item link"]
+flags = ["help", "json"]
+positionals = 1
+variadic = true
+
+[extra."bot item reassign"]
+flags = ["help", "json", "to", "chat", "note", "expected-version"]
+positionals = 1
+
+[extra."bot work list"]
+flags = ["help", "json", "bot"]
+
+[extra."bot work forget"]
+flags = ["help", "json"]
+
+[extra."webhooks list"]
+flags = ["help", "json", "bot"]
+
+[extra."webhooks show"]
+flags = ["help", "json", "hook"]
+
+[extra."webhooks calls"]
+flags = ["help", "json", "hook", "call"]
+
+[extra."webhooks check"]
+flags = ["help", "json", "hook", "on"]
