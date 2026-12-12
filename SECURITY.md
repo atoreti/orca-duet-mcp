@@ -31,13 +31,30 @@ This is a small project without a team behind it: there is no promised response 
 ## What counts
 
 - Getting past the key (`Authorization: Bearer`) or the lockout.
-- Making the server run any orca command other than the four allowed shapes, or run anything else.
-- Making the server send to a bot other than the configured orchestrator, or send more than the hourly limit.
+- Making the server run an orca command that is neither one of its fixed shapes nor let through by the
+  command gate (`gate.py`, `policy.toml`), or run anything else. A command the table lets through although it
+  should not counts too.
+- Making the server send to a bot other than the configured orchestrator and the bots of `send_bots`, or send
+  or write more than the hourly limits.
+- Making the server send a message that starts with the mark of a carried answer
+  (`[Carried answer via answer_item]` or `[Carried answer via answer_ticket]`) through any tool other than
+  `answer_item` and `answer_ticket`, or without the first line the code writes.
+- Making a tool that is turned off answer a call.
 - Tool results that carry more than the README promises (items that are not open, unrelated inbox messages,
   local paths, the account name, the key).
 - The key or message text ending up in the logs.
 
 Problems in Orca, Tailscale or claude.ai themselves belong to those projects; please report them there.
+
+## Known limits (not vulnerabilities of this server)
+
+- The mark of a carried answer is the claim of the AI that carried the words; no machine verifies that the
+  owner said them. With "Always allow" chosen in claude.ai, a tool is called without the owner seeing it.
+- The mark means something only to a bot that has a rule about it. This server cannot give a bot that rule.
+- With the default settings of 0.3.0, a caller with the key can read what the reading commands of orca
+  return, also the records of chats.
+
+The README says the same under "Who wrote a message: the marks".
 
 ## If your own key may have leaked
 

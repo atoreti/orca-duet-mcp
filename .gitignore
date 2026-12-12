@@ -13,3 +13,4 @@ calls.log
 sent.jsonl
 config.toml
 .env
+.state/

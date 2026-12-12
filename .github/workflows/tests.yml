@@ -42,7 +42,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt -c constraints.txt
       - name: Unit tests
-        run: python -m unittest test_server -v
+        run: python -m unittest test_server test_parts test_gate test_autostart -v
       - name: End-to-end tests (real server process, fake orca)
         run: python -m unittest test_e2e -v
 

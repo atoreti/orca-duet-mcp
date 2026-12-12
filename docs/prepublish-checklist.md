@@ -71,6 +71,13 @@ Steps nobody has run are listed under "Not checked yet".
 
 `LICENSE` is MIT. Copyright holder: atoreti.
 
+## Version 0.3.0 (not published): this checklist has not been run for it
+
+0.3.0 stands under "Unreleased" in the changelog, without a date. Nothing of it was pushed. Before it is
+published, run every step above for it and write a new "Last run" table. What was tried for 0.3.0 so far is
+in the README ("Checked for version 0.3.0"): the tests on one Windows computer, a real Orca 1.4.305 on that
+computer, no Mac, no Linux, no claude.ai. No result of the tables below is counted for 0.3.0.
+
 ## Run for version 0.1.1 (2026-12-09)
 
 **This table is the run for 0.1.1, kept as it was written then. None of its results is counted for 0.2.0**,
