@@ -6,11 +6,19 @@
   Without -Install and without -Uninstall this script registers nothing: it prints what -Install would
   register and ends. That is also what -DryRun does, whatever else is given.
 
-  -Install registers ONE task for the user who runs this script. The task runs keep_running.py when that
+  -Install registers ONE task for the user who runs this script, in a task folder of its own
+  (\orca-duet-mcp\), named after the port: "keep-running-8791". The task runs keep_running.py when that
   user logs on and then every minute. keep_running.py looks at the port and starts the server only when
   nothing listens there. No administrator rights are asked for and none are needed.
 
-  -Uninstall removes that task and nothing else. The server, its settings and its key stay as they are.
+  The port is not chosen here. keep_running.py reads it from the settings the server itself reads (the
+  config file and the ORCA_DUET_* variables), and this script asks keep_running.py for it before anything
+  is registered. -Port is only a cross-check: when it is given and the settings of the server name another
+  port, nothing is registered and the script says so.
+
+  -Uninstall removes that task and nothing else, and only when the task is one this script made: its
+  program and the script it runs must be the ones named in the plan. The server, its settings and its key
+  stay as they are.
 
   Do not install this when the computer already has something that starts the server again
   (two keepers for one port only get in each other's way).
@@ -33,15 +41,15 @@ param(
     [switch]$Install,
     [switch]$Uninstall,
     [switch]$DryRun,
-    [ValidateRange(1, 65535)][int]$Port = 8791,
-    [string]$BindHost = "127.0.0.1",
+    # Only a cross-check (0 = not given): the port is read from the settings of the server.
+    [ValidateRange(0, 65535)][int]$Port = 0,
     # The Python that has the pinned packages. Default: the virtual environment next to server.py.
     [string]$Python = "",
+    # The config file of the server (passed on to it as --config). Empty: the server's default.
     [string]$Config = "",
     # The Orca worktree the terminal tab is made in (as `orca terminal create --worktree` takes it).
     [string]$Worktree = "",
-    [ValidateSet("orca", "plain")][string]$StartIn = "orca",
-    [string]$TaskName = "orca-duet-mcp keep running"
+    [ValidateSet("orca", "plain")][string]$StartIn = "orca"
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,10 +60,20 @@ if ($Install -and $Uninstall) {
     exit 2
 }
 
+# The task folder and the start of the task name are fixed: -Uninstall can only reach a task in this folder.
+$TaskPath = "\orca-duet-mcp\"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $here
 $keeper = Join-Path $here "keep_running.py"
 if (-not $Python) { $Python = Join-Path $root ".venv\Scripts\python.exe" }
+
+foreach ($path in @($keeper, $Python)) {
+    if (-not (Test-Path -LiteralPath $path)) {
+        Write-Output "Not found: $path"
+        Write-Output "Nothing was changed."
+        exit 1
+    }
+}
 
 # pythonw.exe has no window, so nothing flashes on the screen every minute.
 $runner = $Python
@@ -63,18 +81,35 @@ $windowless = Join-Path (Split-Path -Parent $Python) "pythonw.exe"
 if (Test-Path -LiteralPath $windowless) { $runner = $windowless }
 
 function Quote([string]$text) {
+    # One argument of a Windows command line. A quote cannot be carried; backslashes at the end are doubled,
+    # because a backslash right before the closing quote would make that quote a part of the argument.
     if ($text -match '[\x00-\x1f"]') { throw "A path or value holds a quote or a control character: nothing was changed." }
-    return '"' + $text + '"'
+    $tail = [regex]::Match($text, '\\+$').Value
+    return '"' + $text + $tail + '"'
 }
 
-$words = @((Quote $keeper), "--host", (Quote $BindHost), "--port", "$Port", "--python", (Quote $Python),
-           "--start-in", $StartIn)
+# Ask the keeper which address it will look at. It reads the settings of the server and starts nothing.
+$ask = @($keeper, "--where")
+if ($Config) { $ask += @("--config", $Config) }
+if ($Port -ne 0) { $ask += @("--port", "$Port") }
+$where = & $Python @ask | Out-String
+if ($LASTEXITCODE -ne 0) {
+    Write-Output ($where.Trim())
+    Write-Output "The port could not be settled. Nothing was changed."
+    exit 1
+}
+$where = $where.Trim()
+$watched = [int]($where -split ":")[-1]
+$TaskName = "keep-running-$watched"
+
+$words = @((Quote $keeper), "--python", (Quote $Python), "--start-in", $StartIn)
 if ($Config) { $words += @("--config", (Quote $Config)) }
 if ($Worktree) { $words += @("--worktree", (Quote $Worktree)) }
 $arguments = $words -join " "
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 
-Write-Output "Task name : $TaskName"
+Write-Output "Task      : $TaskPath$TaskName"
+Write-Output "Looks at  : $where (from the settings of the server)"
 Write-Output "Runs as   : the user who runs this script (only while logged on; no administrator rights)"
 Write-Output "When      : at logon, then every minute"
 Write-Output "Program   : $runner"
@@ -85,25 +120,26 @@ if ($Uninstall) {
         Write-Output "Dry run: -Uninstall would remove the task named above. Nothing was changed."
         exit 0
     }
-    $found = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $found = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
     if (-not $found) {
-        Write-Output "There is no task with that name. Nothing was changed."
+        Write-Output "There is no such task. Nothing was changed."
         exit 0
     }
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+    # Only a task this script made is removed: one action, this program, this keeper script first.
+    $actions = @($found.Actions)
+    $mine = ($actions.Count -eq 1) -and ($actions[0].Execute -in @($runner, $Python)) `
+        -and ([string]$actions[0].Arguments).StartsWith((Quote $keeper) + " ")
+    if (-not $mine) {
+        Write-Output "The task with that name does not run this keeper (another program or another script)."
+        Write-Output "It was not made by this script, so it is left alone. Nothing was changed."
+        exit 1
+    }
+    Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Confirm:$false
     Write-Output "Removed the task. The server, its settings and its key were not touched."
     exit 0
 }
 
-foreach ($path in @($keeper, $Python)) {
-    if (-not (Test-Path -LiteralPath $path)) {
-        Write-Output "Not found: $path"
-        Write-Output "Nothing was registered."
-        exit 1
-    }
-}
-
-# These three only build objects in memory. Nothing is registered by them.
+# These only build objects in memory. Nothing is registered by them.
 $action = New-ScheduledTaskAction -Execute $runner -Argument $arguments -WorkingDirectory $root
 $atLogon = New-ScheduledTaskTrigger -AtLogOn -User $user
 $everyMinute = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)
@@ -116,8 +152,8 @@ if ($DryRun -or -not $Install) {
     exit 0
 }
 
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($atLogon, $everyMinute) `
+Register-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Action $action -Trigger @($atLogon, $everyMinute) `
     -Settings $settings -Principal $principal `
-    -Description "Starts the orca-duet MCP server when nothing listens on port $Port." | Out-Null
+    -Description "Starts the orca-duet MCP server when nothing listens on $where." | Out-Null
 Write-Output "Registered. To remove it: run this script with -Uninstall."
 exit 0

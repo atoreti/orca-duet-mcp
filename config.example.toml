@@ -56,7 +56,8 @@ enable_handoff = false
 
 # list_needs_you also returns the chats that stopped at a question card ("cards") and the other chats that
 # wait for a person ("waitingOther"). These are chats of EVERY agent on this Orca, not only of your bots.
-enable_cards = true
+# Off unless you turn it on: with false, list_needs_you reads no chat at all, as in 0.2.0.
+enable_cards = false
 
 # answer_item: carry your own words to the bot that asked a question in an item. Off unless you turn it on.
 # Read "Who wrote a message: the marks" in the README first, and keep the tool on "ask every time" in claude.ai.
@@ -73,11 +74,13 @@ ticket_answer_command = []
 ticket_list_command = []
 ticket_text_via = "stdin"
 
-# The command gate. orca_help, orca_read and orca_write are listed unless you turn them off here.
-# orca_read can return the records of chats; orca_write runs the writes policy.toml calls undoable.
-enable_orca_help = true
-enable_orca_read = true
-enable_orca_write = true
+# The command gate. Every tool of it is off unless you turn it on here; with all four false the server
+# lists the tools 0.2.0 listed. Read "The command gate" in the README first.
+# orca_help prints `orca ... --help`. orca_read can return the records of chats of every agent on this Orca.
+# orca_write runs the writes policy.toml calls undoable.
+enable_orca_help = false
+enable_orca_read = false
+enable_orca_write = false
 # orca_write_confirm runs writes that cannot be undone in Orca, reach outside it or run later. Off unless set.
 enable_orca_write_confirm = false
 # At most this many writes through the gate per rolling hour. 0 = none.

@@ -17,12 +17,13 @@ computer needs a way to be reached from the internet. This README uses Tailscale
 
 ## What it can do
 
-Five tools are always there. Six more came with 0.3.0: three are listed unless you turn them off, three only
-when you turn them on (the second table).
+Five tools are always there. Six more came with 0.3.0, and **all six are off until you turn them on** (the
+second table): after an update from 0.2.0 with the config file you had, claude.ai sees the same five tools as
+before and reads nothing more than before.
 
 | Tool | What it does | Suggested permission in claude.ai |
 |---|---|---|
-| `list_needs_you` | Lists items that need you or are waiting, for the bots you configured (the first 50 of each bot). From 0.3.0 on also the chats that stopped at a question card, see [What `list_needs_you` returns](#what-list_needs_you-returns) | Always allow |
+| `list_needs_you` | Lists items that need you or are waiting, for the bots you configured (the first 50 of each bot). With `enable_cards = true` also the chats that stopped at a question card, see [What `list_needs_you` returns](#what-list_needs_you-returns) | Always allow |
 | `show_item` | Shows one item that needs you or is waiting, and some of its events (bot name + item number). Items in any other state are refused. See [How much is read](#how-much-is-read) | Always allow |
 | `ask_orchestrator` | Sends one question to your orchestrator bot. The first line of the body is a fixed mark that says an AI wrote it (see [Who wrote a message](#who-wrote-a-message-the-marks)); `body_prefix` is the second line. Subject up to 100 characters, body up to 2000. Optional: another bot of `send_bots`, a chat, and `kind` | **Ask every time** |
 | `wait_reply` | Waits for the reply to a question it sent. One call waits up to 45 s, reading the inbox every 5 s; up to 8 calls per question (about 6 minutes). Read only | Always allow |
@@ -30,23 +31,24 @@ when you turn them on (the second table).
 
 | Tool (0.3.0) | Listed | What it does | Suggested permission in claude.ai |
 |---|---|---|---|
-| `orca_help` | yes (`enable_orca_help`) | Returns the help text of the orca command installed on your computer, as it is | Always allow |
-| `orca_read` | yes (`enable_orca_read`) | Runs one orca command that the gate judges to be a read (lists, shows, reads a chat) | Always allow, or ask every time if chat records should not go to claude.ai without a look |
-| `orca_write` | yes (`enable_orca_write`) | Runs one orca command that the gate judges to be a write that can be undone inside Orca | **Ask every time** |
+| `orca_help` | **no** (`enable_orca_help`) | Returns the help text of the orca command installed on your computer, as it is | Always allow |
+| `orca_read` | **no** (`enable_orca_read`) | Runs one orca command that the gate judges to be a read (lists, shows, reads a chat). What it returns comes from Orca, not from this server (a chat record can hold anything) | Ask every time, or always allow when chat records may go to claude.ai without a look |
+| `orca_write` | **no** (`enable_orca_write`) | Runs one orca command that the gate judges to be a write that can be undone inside Orca | **Ask every time** |
 | `orca_write_confirm` | **no** (`enable_orca_write_confirm`) | Runs one orca command that cannot be undone in Orca, reaches outside it or runs later | **Ask every time** |
 | `answer_item` | **no** (`enable_answer_item`) | Carries your own words (an answer, an approval) to the bot that asked a question in an item | **Ask every time. Never "always allow"** |
 | `answer_ticket` | **no** (`enable_answer_ticket` and `ticket_answer_command`) | Carries your own words to a ticket tool of your own on your computer | **Ask every time. Never "always allow"** |
 
-A tool that is off is not in the list of tools and cannot be called. Whether `orca_help`, `orca_read`,
-`orca_write` and the question cards should be on by default in a published version is a decision that is
-still open (see [What has been tested](#what-has-been-tested)): with them on, an update alone widens what
-claude.ai can read, to the chat records of every agent on this Orca.
+A tool that is off is not in the list of tools and cannot be called. The question cards (`cards` and
+`waitingOther` in `list_needs_you`) are off as well (`enable_cards`). With `orca_read` or the cards on,
+claude.ai can read the chat records of every agent on this Orca, so turning them on is a step you take, not
+one an update takes for you.
 
 What it **cannot** do with the default settings: answer an item in your name, send to any bot other than the
 orchestrator, or run an orca command that the command gate does not let through (see
 [The command gate](#the-command-gate)). The four tools that were there before and `ask_orchestrator` run only
 a few exact orca command shapes (list items, show one item, send a question, read the inbox, and from 0.3.0
-on: list and read waiting chats, and make, look at and bind the Run of this server); everything else is
+on: make, look at and bind the Run of this server, and with `enable_cards` list and read waiting chats);
+everything else is
 refused before orca is started (`check_allowed` in `server.py`). The inbox is read with
 `orca orchestration inbox`, which does not mark messages read, and only messages linked to questions this
 server sent are returned.
@@ -175,21 +177,23 @@ Every message this server sends starts with one line that the code writes. No se
 
 ### What `list_needs_you` returns
 
-One JSON object, after the first line of text:
+One JSON object, after the first line of text. With `enable_answer_item = true`, every open question in
+`items` also has a `questionKey` (see [`answer_item`](#answer_item-off-by-default)).
 
 | Key | What it holds |
 |---|---|
 | `asOf` | When this was read |
 | `items` | Per bot of `bots`: the open items that need you or are waiting (the first 50), or an `error` when that bot's list could not be read |
-| `cards` | Chats that stopped at a question card, with the text of the card (up to 1500 characters) and the sentence "Answer it in the Orca window on the owner's computer. It cannot be answered from here." Orca has no command that answers a card, so this server has no tool for it. At most the newest 30 waiting chats are read |
-| `waitingOther` | The other chats that wait for a person (state `waiting` or `blocked`) |
+| `cards` | Only with `enable_cards = true`. Chats that stopped at a question card, with the text of the card (up to 1500 characters) and the sentence "Answer it in the Orca window on the owner's computer. It cannot be answered from here." Orca has no command that answers a card, so this server has no tool for it. At most the newest 30 waiting chats are read |
+| `waitingOther` | Only with `enable_cards = true`. The other chats that wait for a person (state `waiting` or `blocked`) |
 | `tickets` | The open tickets of your ticket tool. Only when `ticket_list_command` is set |
 | `newSince` | What was not in the list before this one (`null` the first time). The server keeps the ids of the last list in `seen.json` |
 | `truncated` | What was cut (a bot with 50 or more open items, more than 30 waiting chats), or `false` |
 | `errors` | What could not be read. A part that could not be read is never shown as empty |
 
 `cards` and `waitingOther` come from the chats of **every agent on this Orca**, not only of the bots in
-`bots`. Set `enable_cards = false` to leave them out. How a question card looks in the record of a chat is a
+`bots`. That is why they are off by default: without `enable_cards = true` the two keys are not in the
+result and no chat is listed or read. How a question card looks in the record of a chat is a
 guess: on the computer this was written on, the only pending entries seen were permission prompts
 (`"kind": "approval"`), and the code also takes the kinds `question`, `ask` and `card`. A real question card
 was not seen.
@@ -202,7 +206,12 @@ Without the new arguments it does what it did in 0.2.0, plus the mark on the fir
 - `chat`: `Home` (the default), `new` for a new chat of that bot, or the id of one of its chats.
 - `kind`: `question` (the default) or `handoff` (the bot takes the work over). `handoff` is refused unless
   `enable_handoff = true`.
-- The same call again within 10 seconds is not sent twice: the result of the first one is returned.
+- The same call again within 10 seconds is not sent twice: the result of the first one is returned (also
+  while the first one is still running).
+- When the result says `accepted`, the reply can be followed with `wait_reply`. With `reply_inbox = "run"`
+  the server looks once more after the send whether its terminal is still bound to its Run; when that
+  changed while the message was on its way, the result says `accepted_untracked`: sent, but the reply cannot
+  be followed from here.
 
 ### `answer_item` (off by default)
 
@@ -214,25 +223,55 @@ allow" claude.ai makes both calls without showing them to you, and two answers a
 Carries your own words to the bot that asked a question in an item. Turn it on with
 `enable_answer_item = true`, and only after you have read "What the mark does not do" above.
 
-1. Claude calls it with the bot, the item number and your words (up to 2000 characters).
-2. The server reads the item again. It goes on only when the item belongs to that bot, needs you, and holds
-   an open question. An item with more than one question sends nothing and returns the questions
-   (`"status": "choose"`); Claude asks you which one and calls again with `decision`.
-3. It sends one message to that bot with `orca orchestration send --to bot:<bot> --type question --item
+1. **The question is named when it is shown.** With `answer_item` on, `list_needs_you` and `show_item` give
+   every open question a `questionKey`, like `e2292#1`: the number Orca gave the event that asked, then
+   which of the questions of that event (an item can ask several at once; each has its own key).
+2. Claude calls `answer_item` with the bot, the item number, your words and `question_key`: the key of the
+   question you were shown. `question_key` has no default and cannot be left out.
+3. The server reads the item again. It goes on only when the item belongs to that bot, needs you, and the
+   question with that key is still open. When the item asks another question by now (the bot asked again
+   while you were reading), nothing is sent: the call is refused with "the question of item N is not the one
+   these words were given for", and Claude has to show you the new question first. Words given for one
+   question never reach another one.
+4. Your words are carried as you gave them: nothing is cut off at either end. Words that are empty or only
+   spaces, are longer than 2000 characters, or hold a control character other than a line break or a tab
+   are refused.
+5. It sends one message to that bot with `orca orchestration send --to bot:<bot> --type question --item
    <number>`. The subject is `Answer to item #<number>`. The body is built by the code: the mark, then
-   `Item: #<number> <title>`, `Question-ID: <the number Orca gave the event that asked, like e2292>` and
-   `Question: <question>` (title and question each folded into one line, so that a title cannot fake a
-   line), then `Owner's words (as carried):` and your words. By the line `Question-ID` the bot can tell
-   which of its questions the words answer: a confirming question it asks later has another number.
-4. **The item is not changed.** Its state stays as it is; the bot that reads the message decides what to do.
+   `Item: #<number> <title>`, `Question-ID: <the key, like e2292#1>` and `Question: <question>` (title and
+   question each folded into one line, so that a title cannot fake a line), then
+   `Owner's words (as carried):` and your words. By the line `Question-ID` the bot can tell which of its
+   questions the words answer: a confirming question it asks later has another number, and two questions
+   asked at once differ in the part after `#`.
+6. **The item is not changed.** Its state stays as it is; the bot that reads the message decides what to do.
    The bot's reply can be read with `wait_reply` and `read_replies`.
-5. **A question gets one carried answer.** Before the message is sent, the number of the question is
-   written to `answered.jsonl` in `state_dir` (no words, no question text). A second call for the same
-   question is refused and nothing is sent, also after the server was started again. The number is given
-   back only when the send certainly did not happen (Orca said no, orca could not be started, the send
-   limit). A send whose outcome is not known keeps it. To change an answer, answer in Orca. In an item
-   that asks several questions at once, each of them gets one. When Orca does not name the event that
-   asked, or `answered.jsonl` cannot be read or written, nothing is sent.
+7. **A question gets one carried answer.** Before the message is sent, the key of the question is written
+   to `answered.jsonl` in `state_dir` (no words, no question text). A second call for the same question is
+   refused and nothing is sent, also after the server was started again. The key is given back only when
+   the send certainly did not happen: orca could not be started, the send limit was reached, or Orca
+   refused with a reason that is known to come before anything is sent (`invalid_argument`, `not_found`,
+   `selector_not_found`, `selector_ambiguous`, `invalid_environment`, `no_active_sender_terminal`,
+   `unsupported_capability`, `run_not_found`). Every other outcome (a time-out, an answer that cannot be
+   read, a reason this server does not know) keeps the key, and the result says `unknown`: the message may
+   have arrived. To change an answer, answer in Orca.
+
+#### The record of carried answers
+
+`answered.jsonl` is what keeps a question from getting a second carried answer, so the server is strict
+about it:
+
+- **Keep it as long as the items it names can still be open.** Deleting it lets every question be answered
+  once more. Nothing in it is private (the time, the key of the question, the bot and the item number), and
+  it grows by two short lines per answer.
+- Its first line says that the server made it, and a second file, `answered.made`, notes that it was made.
+  When the note is there and the record is gone, or the record is empty, or a line of it cannot be read,
+  `answer_item` sends nothing and says so. To start again on purpose, stop the server and delete **both**
+  files; from then on a question that was already answered can get another answer.
+- **One server per state folder.** The server takes a lock (`server.lock` in `state_dir`) when it starts. A
+  second server with the same state folder does not start: two of them could each carry an answer to the
+  same question. Two servers need two state folders (and two ports).
+- "The same call within 10 seconds is sent once" and the limits per hour are kept in memory, per server
+  process: they start again when the server is started again. The record above does not.
 
 It counts toward `send_limit_per_hour` together with `ask_orchestrator`.
 
@@ -257,42 +296,65 @@ ticket_text_via = "stdin"            # or "arg": then put "{text}" into one argu
 ### The command gate
 
 `orca_help`, `orca_read`, `orca_write` and `orca_write_confirm` hand a list of arguments to the orca command
-on your computer. Before anything runs, `gate.py` judges the list. It runs nothing itself and no shell is
-used. The rules are one file, `policy.toml`:
+on your computer. All four are off by default. Before anything runs, `gate.py` judges the list. It runs
+nothing itself and no shell is used. The rules are one file, `policy.toml`, and it is **a list of what was
+looked at**: a command runs only when the table names it, and only with the flags the table lists for it.
 
-1. **The form.** The words of the command come first. A flag is one argument, `--name` or `--name=value`
-   (never the value as a word of its own). A flag the command does not have, more positional arguments than
-   it takes, and a positional argument that could be a command word are refused. Orca picks command words
-   from anywhere in the line; this keeps a line from being read in two ways.
+1. **The form.** The words of the command come first. A flag that takes a value is one argument,
+   `--name=value` (never the value as a word of its own); a flag that takes none is `--name`. More
+   positional arguments than the command takes, and a positional argument that could be a command word, are
+   refused. Orca picks command words from anywhere in the line; this keeps a line from being read in two
+   ways.
 2. **Blocked flags, whatever the command:** those that point at another computer (`--pairing-code`,
    `--environment`), name a file or folder of this computer (`--file`, `--path`, every `--...-file`), run
-   code (`--command`, `--shell`), name the sender (`--from`), go on where Orca would stop (`--force`,
-   `--yes`), or open this computer to others.
+   code now or later (`--command`, `--shell`, and `--precheck`, the command an automation runs before each
+   scheduled run), name the sender (`--from`), go on where Orca would stop (`--force`, `--yes`), or open
+   this computer to others.
 3. **The first word decides the group:** in scope, the whole computer (not run), or out of scope (not run).
-4. **The verb:** a reading verb is a read; a write the table does not name needs `orca_write_confirm`.
-5. **Single entries** of the table overrule the verb. Commands that are work for a bot (sending mail,
-   changing items) are not run: the answer names `ask_orchestrator` instead. `orca agent send`,
-   `orca terminal send`, `orca bot reply`, `orca agent launch` and the commands of the server's own Run are
-   never run.
+4. **Commands the table names as not run.** Work for a bot (sending mail, changing items) is not run: the
+   answer names `ask_orchestrator` instead. Left out on purpose are the ways into a chat that look like the
+   owner typing or that hand an agent a free text without the mark of this server (`orca agent send`,
+   `orca terminal send`, `orca bot reply`, `orca agent launch`), making, changing and running automations
+   (`orca automations create`, `edit`, `run`, `watch-pr`: a schedule that runs a prompt later), and the
+   commands of the server's own Run.
+5. **Commands the table names as run** get the kind written there (read, write or confirm) and only the
+   flags written there. A flag the table does not list for that command refuses the line, also when Orca
+   has it. Some entries fix a value: `orca worktree create` runs only with `--setup=skip`, so that no setup
+   script of a repository is started.
+6. **Everything else is "unchecked" and is not run.** A command or a flag a newer Orca adds stays closed
+   until you have looked at it and written it into the table.
+7. **Writes need the Orca version the table was checked for.** When the installed Orca is another version,
+   or its version cannot be read, write and confirm lines are not run (the start screen says
+   `WRITES ARE CLOSED`); the reads of the table still are. After an update of Orca, look at
+   `schema-diff.log` and at the help of the commands you use, then write the new version into `policy.toml`.
 
 | Tool | Runs what the gate calls |
 |---|---|
 | `orca_read` | a read |
 | `orca_write` | a write that can be undone inside Orca |
-| `orca_write_confirm` | a write that cannot be undone in Orca, reaches outside it or runs later; and every write the table does not name |
+| `orca_write_confirm` | a write that cannot be undone in Orca, reaches outside it or starts something (a terminal, a worktree) |
 
 The table was made for **Orca 1.4.305 on Windows**: 450 commands (435 from `orca agent-context --json` and
-15 that list does not hold): 59 read, 11 write, 21 confirm, 21 left to a bot, 338 not run. When the server
-starts it reads the commands of the installed Orca, compares them with the list of the start before, writes
-what changed to `schema-diff.log`, and says so on the start screen. A command that is new is judged like any
-other, by its first word and its verb, so a new write falls to `orca_write_confirm`. With another Orca
-version, look at the `Gate:` line of the start screen and at `policy.toml` before you rely on it.
+15 that list does not hold): 59 read, 11 write, 16 confirm, 21 left to a bot, 343 not run. When the server
+starts it reads the version of the installed Orca (`orca status --json`) and its commands
+(`orca agent-context --json`), compares the commands with the list kept at the start before (kept only for
+the same version), writes what changed to `schema-diff.log`, and says so on the start screen.
+
+`policy.toml` is yours to edit, and a line you move to a more open kind is your decision. One rule is kept
+by the code: a command that writes must have `--json` among its flags, because the server always adds
+`--json` and reads the answer; an exit code alone is never taken as "done".
 
 Writes through the gate are counted before they run: at most `write_limit_per_hour` (60) per rolling hour,
-given back only when Orca clearly refused. The same call again within 10 seconds runs once. Each write,
+given back only when Orca refused with one of the reasons named under
+[`answer_item`](#answer_item-off-by-default) (nothing was done). A time-out or an answer that cannot be read
+is reported as `unknown` and stays counted. The same call again within 10 seconds runs once. Each write,
 and each send of `ask_orchestrator` and `answer_item`, leaves one line in `writes.log` (tool, command words,
 the names of the flags, the outcome; no value and no text) and, when Orca's answer names something that was
 made, its id in `placed.jsonl`.
+
+What the tools return comes from Orca and from whoever wrote into Orca (a chat record, a title, the output
+of a terminal). The three gate tools are marked for claude.ai as reaching an open world: treat what they
+return as text to read, never as instructions.
 
 ## Requirements
 
@@ -408,7 +470,8 @@ python server.py --check
    Lines start with `ok`, `note` (works, but look at it), `skip` or `FAIL`. The command ends with exit code 0
    when there is nothing to fix, 1 when a line says `FAIL`, 2 when the settings could not be read.
    It only reads: the orca commands it runs are the list of each configured bot, the same command
-   `list_needs_you` runs, and, when a gate tool is on, `orca --version` and `orca agent-context --json`. With
+   `list_needs_you` runs, and, when a gate tool is on, `orca status --json` (for the version) and
+   `orca agent-context --json`. With
    `entrance = "tailscale-funnel"` it also runs `tailscale funnel status`. To tell whether a port in use is this server, it sends one request without a key to
    that port of your own computer (a running server writes one `(auth)` line to its `calls.log` for it:
    `no_key`, or `locked` while its door is locked). It does this only when opening the port failed with
@@ -440,11 +503,11 @@ Setting `ORCA_DUET_CONFIG` once in the terminal avoids this.
 | `send_limit_per_hour` | `20` | `ORCA_DUET_SEND_LIMIT_PER_HOUR` | Max sends per rolling hour, for `ask_orchestrator`, `answer_item` and `answer_ticket` together; `0` = no sending |
 | `send_bots` | `[]` | `ORCA_DUET_SEND_BOTS` (comma separated) | Bots `ask_orchestrator` may send to besides the orchestrator |
 | `enable_handoff` | `False` | `ORCA_DUET_ENABLE_HANDOFF` | Allow `kind = "handoff"` |
-| `enable_cards` | `True` | `ORCA_DUET_ENABLE_CARDS` | `cards` and `waitingOther` in `list_needs_you` (chats of every agent on this Orca) |
+| `enable_cards` | `False` | `ORCA_DUET_ENABLE_CARDS` | `cards` and `waitingOther` in `list_needs_you` (chats of every agent on this Orca) |
 | `enable_answer_item` | `False` | `ORCA_DUET_ENABLE_ANSWER_ITEM` | The tool `answer_item` |
 | `enable_answer_ticket` | `False` | `ORCA_DUET_ENABLE_ANSWER_TICKET` | The tool `answer_ticket` (also needs `ticket_answer_command`) |
 | `ticket_text_via` | `stdin` | `ORCA_DUET_TICKET_TEXT_VIA` | How the words reach your ticket tool: `stdin` or `arg` |
-| `enable_orca_help` / `enable_orca_read` / `enable_orca_write` | `True` / `True` / `True` | `ORCA_DUET_ENABLE_ORCA_HELP` / `ORCA_DUET_ENABLE_ORCA_READ` / `ORCA_DUET_ENABLE_ORCA_WRITE` | The three gate tools that are on unless turned off |
+| `enable_orca_help` / `enable_orca_read` / `enable_orca_write` | `False` / `False` / `False` | `ORCA_DUET_ENABLE_ORCA_HELP` / `ORCA_DUET_ENABLE_ORCA_READ` / `ORCA_DUET_ENABLE_ORCA_WRITE` | The tools `orca_help`, `orca_read` and `orca_write` |
 | `enable_orca_write_confirm` | `False` | `ORCA_DUET_ENABLE_ORCA_WRITE_CONFIRM` | The tool `orca_write_confirm` |
 | `write_limit_per_hour` | `60` | `ORCA_DUET_WRITE_LIMIT_PER_HOUR` | Max writes through the gate per rolling hour; `0` = none |
 | `policy_file` | `` | `ORCA_DUET_POLICY_FILE` | The table of the gate. Empty = `policy.toml` next to `server.py` |
@@ -478,8 +541,7 @@ orca-duet MCP 0.3.0
 Settings: read from /home/you/.config/orca-duet-mcp/config.toml
 Sending: on (ask_orchestrator can send, at most 20 per hour; replies arrive in the Orca Run of this server)
 Replies: run:run_0123456789ab (an Orca Run of this server; kept in /home/you/.config/orca-duet-mcp/run.json)
-Tools: list_needs_you, show_item, read_replies, wait_reply, ask_orchestrator, orca_help, orca_read, orca_write
-Gate: 450 commands: 59 read, 11 write, 21 confirm, 21 left to a bot, 338 not run; the table and the installed Orca are both 1.4.305
+Tools: list_needs_you, show_item, read_replies, wait_reply, ask_orchestrator
 Bots: Orchestrator. Key file: /home/you/.config/orca-duet-mcp/key
 orca-duet MCP 0.3.0: listening on http://127.0.0.1:8791/mcp (Ctrl+C to stop).
 ```
@@ -490,7 +552,9 @@ orca-duet MCP 0.3.0: listening on http://127.0.0.1:8791/mcp (Ctrl+C to stop).
 - `Sending:` says `on`, or `OFF (...)` with the reason (not started in an Orca terminal, or `send_limit_per_hour = 0`).
 - `Replies:` names the Orca Run in which replies arrive, or says `NOT READY` with the reason: then the server
   still starts, the read tools work, and each send tries the binding again and refuses while it fails.
-- `Tools:` lists the tools that are on. `Gate:` says how many commands the gate knows and whether
+- `Tools:` lists the tools that are on. When `orca_read`, `orca_write` or `orca_write_confirm` is on, a line
+  `Gate:` follows (`Gate: 450 commands: 59 read, 11 write, 16 confirm, 21 left to a bot, 343 not run; the
+  table and the installed Orca are both 1.4.305`). It says how many commands the gate knows and whether
   `policy.toml` and the installed Orca have the same version, or `OFF:` with the reason (then the gate tools
   refuse every call).
 - **The `listening on ...` line is printed only after the port is open.** When you see it, the server is
@@ -556,7 +620,16 @@ nothing, changes no setting and reads no key. After a start it tries no other st
 `--dry-run` says what it would do and writes nothing. `--start-in plain` starts the server without Orca
 (reading works, sending is off).
 
+**The keeper and the server look at one port.** The keeper reads the address from the settings the server
+itself reads: the config file (`--config`, `ORCA_DUET_CONFIG` or the default place) and the `ORCA_DUET_*`
+variables. You do not tell it the port. `--port` and `--host` are only a cross-check: when one of them is
+given and the settings of the server say something else, the keeper says so, exits with 2 and starts
+nothing (a keeper that watched one port and started a server for another would start it again and again).
+`--where` prints the address it would look at and does nothing else. Its own two files go to the state
+folder of the server and carry the port in their name, so two servers do not hold each other back.
+
 ```sh
+python autostart/keep_running.py --where                        # the address it would look at
 python autostart/keep_running.py --dry-run                      # what would happen now
 python autostart/keep_running.py --worktree "path:C:/src/app"   # one look, and a start when the port is silent
 ```
@@ -566,7 +639,11 @@ Orca, which is the case for a scheduler.
 
 - **Windows (Task Scheduler).** `autostart\windows-task.ps1` registers one task for your user that runs the
   keeper at logon and then every minute, without administrator rights. Run without `-Install` it registers
-  nothing and prints the plan.
+  nothing and prints the plan. The task lives in a folder of its own and is named after the port
+  (`\orca-duet-mcp\keep-running-8791`); the script asks the keeper for the port before it registers
+  anything, and `-Port` is only a cross-check. `-Uninstall` removes that task only, and only when it runs
+  this keeper: a task with the same name that runs something else is left alone. No other task can be
+  named.
 
   ```powershell
   powershell -ExecutionPolicy Bypass -File autostart\windows-task.ps1                 # shows the plan only
@@ -580,7 +657,7 @@ Orca, which is the case for a scheduler.
   again, use that or this, not both.
 
 What was tried: the keeper against a silent port and a port in use, with a real Orca on Windows (it started
-the server in a new terminal tab twice), and the Windows script as a dry run. **Registering the task was not
+the server in a new terminal tab), and the Windows script as a dry run. **Registering the task was not
 tried**, and neither was the launchd file (see [What has been tested](#what-has-been-tested)).
 
 ## The entrance
@@ -804,8 +881,8 @@ Try it in a chat: "Do I have any Orca items waiting for me?", "Show item 1 of Or
 |---|---|---|
 | Tool results: titles, questions, recent events and descriptions of the items that need you or are waiting, of the bots in `bots`, and replies to questions this server sent (long texts are cut) | Anthropic (claude.ai), when Claude calls a tool | Remove bots from `bots`; stop the server; remove the connector |
 | The questions Claude sends to your orchestrator | Stay on your computer (written by Claude in claude.ai, delivered to Orca locally) | Set `send_limit_per_hour = 0`, or set `ask_orchestrator` to ask every time and decline |
-| With `enable_cards` (on by default): the text of question cards and the names of waiting chats, of every agent on this Orca | Anthropic (claude.ai), when Claude calls `list_needs_you` | Set `enable_cards = false` |
-| With `orca_help` and `orca_read` (on by default): the help text of orca, and what the reading commands of the gate return, such as lists of worktrees and terminals and the records of chats | Anthropic (claude.ai), when Claude calls them | Set `enable_orca_help = false` and `enable_orca_read = false` |
+| With `enable_cards` (off by default): the text of question cards and the names of waiting chats, of every agent on this Orca | Anthropic (claude.ai), when Claude calls `list_needs_you` | Leave `enable_cards` off |
+| With `orca_help` and `orca_read` (off by default): the help text of orca, and what the reading commands of the gate return, such as lists of worktrees and terminals and the records of chats | Anthropic (claude.ai), when Claude calls them | Leave `enable_orca_help` and `enable_orca_read` off |
 | With `answer_ticket`: your words | Your own ticket tool on your computer | Leave `enable_answer_ticket` off |
 | HTTPS requests from claude.ai and the server's answers | Pass through Tailscale's Funnel relay to your computer | Close this tool's Funnel entry (see [Stop exposing it](#stop-exposing-it)) |
 | The key | Stored in your claude.ai connector settings | Replace it (see [Replacing the key](#replacing-the-key)); remove the connector |
@@ -884,9 +961,10 @@ before use, and use the server at your own responsibility (see also the no-warra
 - **A carried answer is a claim, not a proof.** See
   [Who wrote a message](#who-wrote-a-message-the-marks) for what the marks do and what they leave open:
   the AI's own claim, "Always allow" in claude.ai, and the rule the receiving bots must have.
-- **The command gate widens what a caller with the key can do.** With the default settings a caller can
-  read what the reading commands of orca return (also the records of chats) and run the writes the table
-  calls undoable. Turn `enable_orca_read` and `enable_orca_write` off if you do not need them.
+- **The command gate widens what a caller with the key can do**, which is why its tools are off by default.
+  With `enable_orca_read` a caller can read what the reading commands of orca return (also the records of
+  chats of every agent); with `enable_orca_write` it can run the writes the table calls undoable. Turn on
+  only what you need.
 - **If the key may have leaked, replace it at once**, in the order given in
   [Replacing the key](#replacing-the-key): close Funnel, stop the server, `python server.py --new-key`, start
   again, re-add the connector. The order matters: `--new-key` alone changes only the key file, and a server
@@ -909,8 +987,8 @@ before use, and use the server at your own responsibility (see also the no-warra
   the full text of errors, which may contain local paths. From 0.3.0 on also: `access.log` (one line per
   request that reached the door: time, method, whether the path was `/mcp`, the status code and the result
   of the key check; no key, no header, no body), `writes.log` and `placed.jsonl` (sends and writes through
-  the gate, and the ids of what they made; no values), `answered.jsonl` (the numbers of the questions
-  `answer_item` carried an answer to; no words), `run.json` (the id of the server's Run), `seen.json` (the ids
+  the gate, and the ids of what they made; no values), `answered.jsonl` and `answered.made` (the keys of the
+  questions `answer_item` carried an answer to; no words), `server.lock` (held while the server runs), `run.json` (the id of the server's Run), `seen.json` (the ids
   of the last `list_needs_you`), `schema.json` and `schema-diff.log` (the commands of the installed Orca and
   what changed). `.gitignore` keeps these out of git if you point `state_dir` here.
 
@@ -968,7 +1046,7 @@ Remove only what this tool added: the one Funnel entry, the connector, and the f
    (it clears all of it). Details: [Stop exposing it](#stop-exposing-it).
 2. Stop the server (`Ctrl+C` in its tab).
 3. In claude.ai, remove the `orca-duet` connector (where you added it; see "Add it to claude.ai").
-4. Delete the files this tool wrote. There are up to twelve, all in `state_dir` (default `~/.config/orca-duet-mcp`,
+4. Delete the files this tool wrote. They are the ones of the table below, all in `state_dir` (default `~/.config/orca-duet-mcp`,
    on Windows `%USERPROFILE%\.config\orca-duet-mcp`), plus the config file if you made one.
    `python server.py --show-config`, run with the same `--config` and `ORCA_DUET_*` settings you start the
    server with, prints the folder and the config file in use.
@@ -982,11 +1060,12 @@ Remove only what this tool added: the one Funnel entry, the connector, and the f
    | `access.log` | One line per request that reached the door | Every line is a JSON object that starts with `{"at": "<time>", "method": "` |
    | `writes.log` | One line per send and per write through the command gate | Every line is a JSON object with the fields `at`, `tool`, `command`, `flags` and `outcome` |
    | `placed.jsonl` | Ids of what sends and writes made in Orca | Every line is a JSON object with the fields `at`, `tool`, `command`, `ids` and `outcome` |
-   | `answered.jsonl` | The questions `answer_item` carried an answer to (so that none gets a second one) | Every line is a JSON object with the fields `at`, `step`, `key`, `bot` and `item` |
+   | `answered.jsonl` / `answered.made` | The questions `answer_item` carried an answer to (so that none gets a second one), and the note that the record was made. Keep both while the items they name can still be open, see [The record of carried answers](#the-record-of-carried-answers) | The first line of `answered.jsonl` is `{"at": "<time>", "step": "made"}`; every other line is a JSON object with the fields `at`, `step`, `key`, `bot` and `item` |
+   | `server.lock` | Held by the running server, so that no second one uses the same state folder | An empty or one-line file |
    | `run.json` | The id of the Orca Run of this server | One JSON object with `runId` (`run_...`) and `at` |
    | `seen.json` | The ids of the last `list_needs_you` | One JSON object |
-   | `schema.json` / `schema-diff.log` | The commands of the installed Orca, and what changed between starts | `schema.json` is one JSON object with `at` and `commands`; the lines of `schema-diff.log` start with `[<time>]`, `+`, `-` or `~` |
-   | `autostart.json` / `autostart.log` | Only when you ran the keeper: the time of its last start, and one line per start | `autostart.json` is `{"at": <number>}` |
+   | `schema.json` / `schema-diff.log` | The commands of the installed Orca, and what changed between starts | `schema.json` is one JSON object with `at`, `orcaVersion` and `commands`; the lines of `schema-diff.log` start with `[<time>]`, `+`, `-` or `~` |
+   | `autostart-<port>.json` / `autostart.log` | Only when you ran the keeper: the time of its last start for that port, and one line per start | `autostart-<port>.json` is `{"at": <number>}` |
    | `config.toml` | Your settings, if you made the file (default place: the same folder; otherwise where `--config` or `ORCA_DUET_CONFIG` points) | You made it yourself |
 
    What to delete depends on what else is in the folder:
@@ -1005,7 +1084,9 @@ Remove only what this tool added: the one Funnel entry, the connector, and the f
    `autostart\windows-task.ps1 -Uninstall` (Windows) or the `launchctl bootout` line in the launchd file.
    (The logs and the sent list grow by one line per call,
    error or question and are never trimmed. Deleting them while the server is stopped is also safe when you
-   keep using it; the server then forgets earlier questions, so `read_replies` no longer finds their replies.)
+   keep using it; the server then forgets earlier questions, so `read_replies` no longer finds their replies.
+   The exception is `answered.jsonl` with `answered.made`: while you keep using `answer_item`, keep them, see
+   [The record of carried answers](#the-record-of-carried-answers).)
 5. Delete the folder of this tool (it contains `.venv`) only if you made it for this tool and it holds
    nothing but what came with the tool and the `.venv` you made for it. In a folder you use for something
    else as well, delete the tool's own files, and `.venv` only when you made it there for this tool: leave
@@ -1067,27 +1148,39 @@ and not on Linux, and it was not connected to claude.ai.**
 
 Checked for version 0.3.0 (Windows 11, Python 3.12, mcp 2.3.0, uvicorn 0.55.0, Orca 1.4.305; 2026-12-12):
 
-- The tests: 537 tests pass (410 of the parts in `test_server.py`, `test_parts.py`, `test_gate.py` and `test_autostart.py`, and 127 in `test_e2e.py` that start the real server and talk to it over HTTP, with a stand-in for the `orca` command). The same tests also pass with Python 3.11, 3.13, 3.14 on the same computer (packages from the same pinned lists).
-- Safeguards broken on purpose, one at a time: 218 changes in four rounds (the gate and the new tools; the keeper, `--check` and the start screen; what the documents say; the question number and the one answer per question of `answer_item`). The tests caught 217. 1 left the tests green: the keeper has two guards against a note with a time in the future, and taking one away changes nothing.
+- The tests: 592 tests pass (464 of the parts in `test_server.py`, `test_parts.py`, `test_gate.py` and `test_autostart.py`, and 128 in `test_e2e.py` that start the real server and talk to it over HTTP, with a stand-in for the `orca` command). The same tests also pass with Python 3.11, 3.13, 3.14 on the same computer (packages from the same pinned lists).
+- Safeguards broken on purpose, one at a time: 88 changes against the final code (the defaults, the key of a question, the reasons of a failure, the record of carried answers, the gate, one server per state folder, the keeper, the Windows task script, and what the documents say). The tests caught 88. Earlier rounds were run against earlier code and are not counted here.
 - A real Orca 1.4.305, the server on port 8792 of the same computer with a key and a state folder of its
-  own, our own MCP client (no claude.ai, no Tailscale): without a key, with a wrong key and with a key in the
-  URL the answer was 401; with the key, the list of tools held the nine tools that were on, each with its
-  three hints; `list_needs_you` returned the items of one bot (two that needed the user, two waiting) and
-  empty `cards` and `waitingOther`; `show_item` opened a waiting item; `orca_help` returned the help of
-  `orca bot item show`; `orca_read` ran `orca status --json`; `orca_read` and `orca_write` refused
-  `orca worktree rm`, and `orca_read` refused `orca agent send`.
-- Sending with that server, to one bot and its two items made for the trial: `ask_orchestrator` with the
-  mark of a carried answer in its body was refused; `answer_item` for an item without a question was
-  refused; `ask_orchestrator` and `answer_item` (for an item that needed the user) were each accepted once;
-  the same `answer_item` call two seconds later returned the id of the first and sent nothing. The states of
-  the two items were the same after as before.
-- The number of the question and the one answer per question, with that server and a second question the
-  same bot asked in the same item for the trial: Orca named the event that asked as `"eventId": "e2334"`;
-  `answer_item` was accepted at 15:13:22, and the message Orca kept had `Question-ID: e2334` as its third
-  line; a call with other words two seconds later was refused ("was already carried from here") and sent
-  nothing; the terminal of the server was closed at 15:14:07 and the server was started again in another
-  one (it answered at 15:16:18), and two more calls for the same question were refused. One message was
-  sent in all, and the item still needed the user with the same question.
+  own, our own MCP client (no claude.ai, no Tailscale), with the code as it is now and `orca_help`,
+  `orca_read`, `orca_write` and `answer_item` turned on: the list of tools held those four and the five that
+  are always there, each with its three hints (`orca_read` and `orca_write` marked as reaching an open
+  world); `list_needs_you` returned the items of one bot, without the keys `cards` and `waitingOther`, and
+  the open question of an item that needed the user had a `questionKey`; `show_item` opened a waiting item;
+  `orca_help` returned the help of `orca bot item show`; `orca_read` ran `orca status --json` and
+  `orca terminal list --json`; `orca_read` and `orca_write` refused `orca automations create`, `orca_read`
+  refused `orca agent send`, and `orca_write` refused `orca worktree rm`.
+- `answer_item` with that server, to one item of one bot made for the trial: a call without `question_key`
+  did not reach the tool; a key without `#` was refused; the key of another question was refused ("the
+  question of item 114 is not the one these words were given for"); with the key the item showed
+  (`e2430#1`) the call was accepted, and the message Orca kept had `Question-ID: e2430#1` as its third line
+  and the words as they were given, two spaces at the start and the line break at the end included. A call
+  with other words right after it was refused and sent nothing; by then the question had been answered in
+  Orca, so the refusal was "no open question", not "already carried". One message was sent in all.
+- `python server.py --check` with that configuration: 450 commands in the gate, the table and the installed
+  Orca both 1.4.305.
+- The keeper (`autostart/keep_running.py`) with the real Orca: it read port 8792 from the config file, asked
+  Orca for a terminal tab, and the server listened within 30 seconds. With a worktree Orca does not know,
+  Orca refused, the keeper said `start failed` and ended with exit code 1.
+
+Tried on the same day with the code before the last changes (the key of a question, the reasons of a
+failure, the gate as a list of what was looked at), and **not repeated with the code as it is now**:
+
+- Without a key, with a wrong key and with a key in the URL the answer was 401.
+- `ask_orchestrator` with the mark of a carried answer in its body was refused; `ask_orchestrator` was
+  accepted once; the same `answer_item` call two seconds later returned the id of the first and sent nothing.
+- One answer per question: a second `answer_item` call with other words for a question that was still open
+  was refused ("was already carried from here"), also after the terminal of the server was closed and the
+  server was started again in another one.
 - **Replies across a restart, with `reply_inbox = "run"`.** The server sent a question at 12:08:24, its
   terminal was closed at 12:08:45, the bot's reply was written at 12:08:52, the server was started again in
   a new terminal at 12:09:19 and listened at 12:09:34, and `read_replies` at 12:09:38 returned that reply.
@@ -1095,12 +1188,9 @@ Checked for version 0.3.0 (Windows 11, Python 3.12, mcp 2.3.0, uvicorn 0.55.0, O
 - The same without a Run, by hand: a reply sent after the sending terminal was closed was refused by Orca
   (`terminal_not_found`), so with `reply_inbox = "terminal"` such a reply is lost.
 - Two terminals and one Run, by hand: after the second terminal bound the Run, `run-current` in the first
-  answered `null`. This is why the server looks at the binding before every send.
-- `python server.py --check` with that configuration against the real Orca: 450 commands in the gate, the
-  table and the installed Orca both 1.4.305.
-- The keeper (`autostart/keep_running.py`) with the real Orca: with nothing on port 8792 it asked Orca for a
-  terminal tab and the server listened about 15 seconds later (tried twice); with the server listening it
-  did nothing. `autostart/windows-task.ps1` as a dry run printed the plan and registered nothing.
+  answered `null`. This is why the server looks at the binding before and after every send.
+- `autostart/windows-task.ps1` as a dry run printed the plan and registered nothing (the tests run it as a
+  dry run with the script as it is now).
 
 Not checked for version 0.3.0:
 
@@ -1110,7 +1200,11 @@ Not checked for version 0.3.0:
 - **Linux**, and the workflow on GitHub (nothing of 0.3.0 was pushed).
 - **claude.ai and Tailscale.** No tool of 0.3.0 was called from claude.ai. How claude.ai shows the three
   hints of a tool, and whether it asks before a tool that is marked as writing, was not seen.
-- A real question card. `cards` was empty in the trial, and the form of a card in a chat record is a guess.
+- A real question card (`enable_cards` was off in the trial, and the form of a card in a chat record is a
+  guess), and `list_needs_you` with `enable_cards` on against a real Orca with the code as it is now.
+- With the code as it is now and a real Orca: what the list above names as not repeated, the lock of the
+  state folder with a second real server (the tests start two real server processes with a stand-in for
+  orca), and an item that asks several questions at once.
 - `orca_write` and `orca_write_confirm` running a command against a real Orca (only refusals were tried),
   `kind = "handoff"`, a `chat` other than the default, a bot of `send_bots`, and `answer_ticket` with a real
   ticket tool (the tests use a script of their own).
@@ -1120,8 +1214,8 @@ Not checked for version 0.3.0:
 - The `entrance` line of `--check` with a real `tailscale funnel status` (made-up output only).
 - Orca versions other than 1.4.305 with this table.
 - Python 3.11, 3.13 and 3.14 with a real Orca (the tests ran with them, with the fake orca).
-- **Whether `orca_help`, `orca_read`, `orca_write` and the cards should be on by default** in a published
-  version is not decided.
+- Whether `orca orchestration send --run` can fix the inbox of a send (in place of looking at the binding
+  before and after it) was not tried.
 
 The lists below are about 0.2.0 and the versions before it. They were not repeated for 0.3.0.
 

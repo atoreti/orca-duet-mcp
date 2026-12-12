@@ -8,6 +8,11 @@ launchd on macOS; see windows-task.ps1 and the plist next to this file). Each ru
   2. nothing answers: start the server once, in a new terminal tab inside Orca (so that the server can send),
      and exit. The server is not watched after that; the next run looks at the port again.
 
+Where the server listens is read from the settings the server itself will read (its config file and the
+ORCA_DUET_* variables), so the keeper watches the port the server it starts will open. `--host` and `--port`
+are not needed; when one is given and the settings of the server say something else, the keeper says so and
+does nothing. `--where` prints the address and ends.
+
 Needs only what comes with Python. It never stops a server, never changes a setting and reads no key.
 `--dry-run` prints what a run would do and does nothing (no file is written either).
 
@@ -25,6 +30,11 @@ import sys
 import time
 from pathlib import Path
 
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover
+    tomllib = None
+
 HERE = Path(__file__).resolve().parent
 ENV_PREFIX = "ORCA_DUET_"
 TITLE = "orca-duet-mcp"
@@ -33,9 +43,64 @@ WAIT_SEC = 180
 LOG_MAX_BYTES = 200_000
 
 
-def default_state_dir() -> Path:
-    """The same folder the server uses when nothing else is set."""
-    return Path(os.environ.get(ENV_PREFIX + "STATE_DIR") or Path.home() / ".config" / "orca-duet-mcp")
+class SettingsError(Exception):
+    """Where the server will listen cannot be told. The keeper then does nothing."""
+
+
+def server_settings(config: str = "", env=None) -> dict:
+    """host, port and state_dir as the server will read them: built-in defaults < config file < ORCA_DUET_*
+    variables (server.py, load_config(); test_autostart.py holds the two against each other). `config` is
+    what the server gets as --config. Only these three keys are looked at; the key file is never opened."""
+    env = os.environ if env is None else env
+    home = Path.home() / ".config" / "orca-duet-mcp"
+    explicit = config or env.get(ENV_PREFIX + "CONFIG")
+    path = Path(explicit).expanduser() if explicit else home / "config.toml"
+    values = {"host": "127.0.0.1", "port": 8791, "state_dir": ""}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        if explicit or os.path.lexists(path):
+            raise SettingsError(f"the config file {path} is not there") from None
+        text = None
+    except (OSError, UnicodeDecodeError) as e:
+        raise SettingsError(f"the config file {path} cannot be read ({type(e).__name__})") from None
+    if text is not None:
+        if tomllib is None:
+            raise SettingsError("reading the config file needs Python 3.11 or newer")
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            raise SettingsError(f"the config file {path} is not valid TOML") from None
+        values.update({k: data[k] for k in values if k in data})
+    for key in values:
+        raw = env.get(ENV_PREFIX + key.upper())
+        if raw is not None:
+            try:
+                values[key] = int(raw) if key == "port" else raw
+            except ValueError:
+                raise SettingsError(f"{ENV_PREFIX}PORT is not a number") from None
+    port = values["port"]
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535 \
+            or not isinstance(values["host"], str) or not values["host"] or not isinstance(values["state_dir"], str):
+        raise SettingsError("host, port or state_dir of the server's settings has a value the server does not take")
+    values["state_dir"] = str(Path(values["state_dir"]).expanduser()) if values["state_dir"] else str(home)
+    return values
+
+
+def resolve(ns, env=None) -> None:
+    """Fill ns.host, ns.port and ns.state_dir from the settings of the server. A --host or --port that says
+    something else than those settings is an error: the keeper would watch one port and start a server on
+    another."""
+    s = server_settings(ns.config, env)
+    for key in ("host", "port"):
+        given = getattr(ns, key)
+        if given is not None and given != s[key]:
+            raise SettingsError(f"--{key} {given} was given, but the server will read {key} = {s[key]} from its "
+                                f"settings (config file and {ENV_PREFIX}* variables). Change the settings of the "
+                                f"server, or leave --{key} out")
+        setattr(ns, key, s[key])
+    if not ns.state_dir:
+        ns.state_dir = s["state_dir"]
 
 
 def default_orca_exe() -> str:
@@ -107,10 +172,17 @@ def _log(state: Path, text: str) -> None:
         pass                    # the log is a help, not a condition
 
 
+def note_file(state: Path, port: int) -> Path:
+    """The note of the last start that was tried, one for each port: two keepers that share a state folder
+    (two servers on two ports) do not hold each other back."""
+    return state / f"autostart-{port}.json"
+
+
 def tried_recently(state: Path, now: float, wait: float) -> float:
-    """Seconds since the last start was tried, when that is less than `wait`; otherwise -1."""
+    """Seconds since the last start was tried, when that is less than `wait`; otherwise -1. `state` is the
+    note file of the port (note_file())."""
     try:
-        at = float(json.loads((state / "autostart.json").read_text(encoding="utf-8"))["at"])
+        at = float(json.loads(state.read_text(encoding="utf-8"))["at"])
     except (OSError, ValueError, KeyError, TypeError):
         return -1
     age = now - at
@@ -118,7 +190,16 @@ def tried_recently(state: Path, now: float, wait: float) -> float:
 
 
 def run(ns, out=print, now=time.time) -> int:
-    """One run. Returns 0 when the server listens or a start was made (or would be), 1 when a start failed."""
+    """One run. Returns 0 when the server listens or a start was made (or would be), 1 when a start failed,
+    2 when it cannot be told where the server will listen."""
+    try:
+        resolve(ns)
+    except SettingsError as e:
+        out(f"cannot tell which port to look at: {e}. Nothing was done.")
+        return 2
+    if ns.where:
+        out(f"{ns.host}:{ns.port}")
+        return 0
     if listening(ns.host, ns.port):
         out(f"up: something listens on {ns.host}:{ns.port}. Nothing was done.")
         return 0
@@ -134,13 +215,14 @@ def run(ns, out=print, now=time.time) -> int:
         out("  " + json.dumps(cmd, ensure_ascii=False))
         out("dry run: nothing was started and nothing was written.")
         return 0
-    age = tried_recently(state, now(), ns.wait)
+    note = note_file(state, ns.port)
+    age = tried_recently(note, now(), ns.wait)
     if age >= 0:
         out(f"down: nothing listens on {ns.host}:{ns.port}, but a start was tried {int(age)} s ago. Waiting.")
         return 0
     try:
         state.mkdir(parents=True, exist_ok=True)
-        (state / "autostart.json").write_text(json.dumps({"at": now()}), encoding="utf-8", newline="\n")
+        note.write_text(json.dumps({"at": now()}), encoding="utf-8", newline="\n")
     except OSError as e:
         out(f"cannot start: the folder {state} cannot be written ({type(e).__name__}). Nothing was done.")
         return 1
@@ -167,8 +249,14 @@ def run(ns, out=print, now=time.time) -> int:
 
 def build_parser():
     ap = argparse.ArgumentParser(description="start the orca-duet MCP server when its port is silent")
-    ap.add_argument("--host", default="127.0.0.1", help="where the server listens (default 127.0.0.1)")
-    ap.add_argument("--port", type=int, default=8791, help="the port of the server (default 8791)")
+    ap.add_argument("--host", default=None,
+                    help="not needed: the address is read from the settings of the server. When given, it must "
+                         "be the host of those settings")
+    ap.add_argument("--port", type=int, default=None,
+                    help="not needed: the port is read from the settings of the server. When given, it must be "
+                         "the port of those settings")
+    ap.add_argument("--where", action="store_true",
+                    help="print host:port as the settings of the server say it, and do nothing else")
     ap.add_argument("--python", default=sys.executable,
                     help="the Python that has the pinned packages (default: the one that runs this script)")
     ap.add_argument("--server", default=str(HERE.parent / "server.py"), help="path of server.py")
@@ -181,8 +269,9 @@ def build_parser():
                     help="for --start-in orca: the Orca worktree the tab is made in, as `orca terminal create "
                          "--worktree` takes it (for example path:C:/src/app). Needed when this script does "
                          "not run inside Orca")
-    ap.add_argument("--state-dir", default=str(default_state_dir()),
-                    help="where autostart.json and autostart.log are kept (default: the state folder of the server)")
+    ap.add_argument("--state-dir", default="",
+                    help="where autostart-<port>.json and autostart.log are kept (default: the state folder of "
+                         "the server, from its settings)")
     ap.add_argument("--wait", type=float, default=WAIT_SEC,
                     help=f"seconds after a start in which no other start is tried (default {WAIT_SEC})")
     ap.add_argument("--dry-run", action="store_true", help="say what would be done; start and write nothing")
@@ -192,7 +281,7 @@ def build_parser():
 def parse(argv=None):
     ap = build_parser()
     ns = ap.parse_args(argv)
-    if not 1 <= ns.port <= 65535:
+    if ns.port is not None and not 1 <= ns.port <= 65535:
         ap.error("--port must be 1 to 65535")
     return ns
 

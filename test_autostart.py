@@ -3,6 +3,10 @@ Task Scheduler, and the launchd file for macOS.
 
 Nothing here registers a task, loads a launchd agent or starts the real server. The Windows script is run
 for real only with -DryRun (and only on Windows); the launchd file is only parsed.
+
+No test reaches the real Orca or the real home folder, also when the keeper is changed for the worse: every
+process a test starts gets a home folder made for the test, a PATH without orca, and a stand-in for the orca
+command that only writes down that it was called.
 """
 import importlib.util
 import json
@@ -18,6 +22,15 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+_TMP = tempfile.mkdtemp(prefix="orca-duet-test-auto-all-")
+# (before server.py is imported: it must never read the settings of the person who runs the tests)
+for _k in [k for k in os.environ if k.upper().startswith("ORCA_DUET_")]:
+    del os.environ[_k]
+_EMPTY = Path(_TMP) / "empty.toml"
+_EMPTY.write_text("", encoding="utf-8")
+os.environ["ORCA_DUET_CONFIG"] = str(_EMPTY)
+os.environ["ORCA_DUET_STATE_DIR"] = str(Path(_TMP) / "state")
 
 ROOT = Path(__file__).resolve().parent
 AUTO = ROOT / "autostart"
@@ -50,22 +63,52 @@ class _Listener:
         self.sock.close()
 
 
+def child_env(home: Path) -> dict:
+    """The environment of a process a test starts: a home folder of the test, no ORCA_* variable, and a PATH
+    on which there is no orca (the folder of this Python, and the system folder on Windows)."""
+    keep = {k: v for k, v in os.environ.items() if not k.upper().startswith("ORCA")
+            and k.upper() not in ("PATH", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOMEDRIVE", "HOMEPATH")}
+    path = [str(Path(sys.executable).parent)]
+    if os.name == "nt":
+        root = os.environ.get("SystemRoot", r"C:\Windows")
+        path += [str(Path(root) / "System32"), str(Path(root) / "System32" / "WindowsPowerShell" / "v1.0")]
+    else:
+        path += ["/usr/bin", "/bin"]
+    home.mkdir(parents=True, exist_ok=True)
+    return {**keep, "PATH": os.pathsep.join(path), "HOME": str(home), "USERPROFILE": str(home),
+            "LOCALAPPDATA": str(home / "local"), "APPDATA": str(home / "roaming")}
+
+
 class KeeperTest(unittest.TestCase):
     def setUp(self):
         self.state = Path(tempfile.mkdtemp(prefix="orca-duet-test-auto-"))
         self.addCleanup(shutil.rmtree, self.state, True)
         self.said = []
         self.clock = [1000.0]
+        # the settings of the server are looked for in a home folder of the test, never in the real one
+        self.home = self.state / "home"
+        self.home.mkdir()
+        for m in (mock.patch.object(Path, "home", return_value=self.home),
+                  mock.patch.dict(os.environ, {k: v for k, v in os.environ.items()
+                                               if not k.upper().startswith("ORCA")}, clear=True)):
+            m.start()
+            self.addCleanup(m.stop)
+
+    def config(self, port, more=""):
+        path = self.state / f"config-{port}.toml"
+        path.write_text(f"port = {port}\n{more}", encoding="utf-8", newline="\n")
+        return str(path)
 
     def ns(self, port, *more):
-        return keeper.parse(["--port", str(port), "--state-dir", str(self.state), "--python", "PY", "--server",
-                             "SERVER.py", "--orca", "ORCA", *more])
+        """A run for a server whose config file names `port` (the keeper reads it from there)."""
+        return keeper.parse(["--config", self.config(port), "--state-dir", str(self.state / "st"), "--python", "PY",
+                             "--server", "SERVER.py", "--orca", "ORCA", *more])
 
     def run_keeper(self, ns):
         return keeper.run(ns, out=self.said.append, now=lambda: self.clock[0])
 
     def files(self):
-        return sorted(p.name for p in self.state.iterdir())
+        return sorted(p.name for p in (self.state / "st").iterdir()) if (self.state / "st").exists() else []
 
     def test_a_port_that_answers_starts_nothing_and_writes_nothing(self):
         with _Listener() as up, mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen") as popen:
@@ -83,12 +126,14 @@ class KeeperTest(unittest.TestCase):
         popen.assert_not_called()
         run.assert_called_once()
         cmd = run.call_args.args[0]
-        line = "& 'PY' 'SERVER.py'" if os.name == "nt" else "PY SERVER.py"
+        cfg = self.config(port)
+        line = f"& 'PY' 'SERVER.py' '--config' '{cfg}'" if os.name == "nt" else f"PY SERVER.py --config {cfg}"
         self.assertEqual(cmd, ["ORCA", "terminal", "create", "--worktree", "path:C:/src/app", "--title",
                                "orca-duet-mcp", "--command", line, "--json"])
         self.assertNotIn("shell", run.call_args.kwargs)             # a list, never a shell line of our own
-        self.assertEqual(self.files(), ["autostart.json", "autostart.log"])
-        self.assertIn("asked Orca for a terminal tab", (self.state / "autostart.log").read_text(encoding="utf-8"))
+        self.assertEqual(self.files(), [f"autostart-{port}.json", "autostart.log"])
+        self.assertIn("asked Orca for a terminal tab",
+                      (self.state / "st" / "autostart.log").read_text(encoding="utf-8"))
 
     def test_after_a_start_no_other_start_is_tried_until_the_wait_is_over(self):
         port = _free_port()
@@ -106,7 +151,8 @@ class KeeperTest(unittest.TestCase):
         port = _free_port()
         for text in ('{"at": 99999999999}', "{", '{"at": "x"}', "[]"):
             with self.subTest(text):
-                (self.state / "autostart.json").write_text(text, encoding="utf-8")
+                (self.state / "st").mkdir(exist_ok=True)
+                (self.state / "st" / f"autostart-{port}.json").write_text(text, encoding="utf-8")
                 with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as run:
                     self.run_keeper(self.ns(port))
                 run.assert_called_once()
@@ -125,19 +171,19 @@ class KeeperTest(unittest.TestCase):
         port = _free_port()
         for result in (mock.Mock(returncode=1), FileNotFoundError("no orca"), subprocess.TimeoutExpired("orca", 60)):
             with self.subTest(str(result)[:20]):
-                (self.state / "autostart.json").unlink(missing_ok=True)
+                (self.state / "st" / f"autostart-{port}.json").unlink(missing_ok=True)
                 side = {"side_effect": result} if isinstance(result, BaseException) else {"return_value": result}
                 with mock.patch("subprocess.run", **side):
                     self.assertEqual(self.run_keeper(self.ns(port)), 1)
                 self.assertTrue(self.said[-1].startswith("start failed: "))
-        self.assertEqual((self.state / "autostart.log").read_text(encoding="utf-8").count("start failed"), 3)
+        self.assertEqual((self.state / "st" / "autostart.log").read_text(encoding="utf-8").count("start failed"), 3)
 
     def test_plain_starts_the_server_itself_without_orca(self):
         port = _free_port()
         with mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen") as popen:
-            self.assertEqual(self.run_keeper(self.ns(port, "--start-in", "plain", "--config", "C.toml")), 0)
+            self.assertEqual(self.run_keeper(self.ns(port, "--start-in", "plain")), 0)
         run.assert_not_called()
-        self.assertEqual(popen.call_args.args[0], ["PY", "SERVER.py", "--config", "C.toml"])
+        self.assertEqual(popen.call_args.args[0], ["PY", "SERVER.py", "--config", self.config(port)])
         self.assertNotIn("shell", popen.call_args.kwargs)
 
     def test_the_line_typed_into_the_terminal_keeps_every_path_one_word(self):
@@ -153,55 +199,187 @@ class KeeperTest(unittest.TestCase):
     def test_a_path_with_a_control_character_starts_nothing(self):
         port = _free_port()
         with mock.patch("subprocess.run") as run:
-            self.assertEqual(self.run_keeper(self.ns(port, "--config", "a\nb")), 1)
+            self.assertEqual(self.run_keeper(self.ns(port, "--python", "a\nb")), 1)
         run.assert_not_called()
         self.assertEqual(self.files(), [])
 
-    def test_the_default_port_and_folder_are_those_of_the_server(self):
+    # ---- one port for the keeper and the server it starts
+
+    def test_the_keeper_looks_where_the_server_of_these_settings_listens(self):
+        """The keeper and server.py read the same settings and must come to the same address: every case is
+        put to both (server.load_config is the product's own code)."""
+        import server
+        folder = self.state / "elsewhere"
+        files = {"none": None, "empty": "", "port": "port = 8123\n", "all": f'host = "127.0.0.2"\nport = 8124\n'
+                 f'state_dir = "{folder.as_posix()}"\n', "other keys": 'orchestrator = "X"\nsend_limit_per_hour = 3\n'}
+        envs = ({}, {"ORCA_DUET_PORT": "8200"}, {"ORCA_DUET_HOST": "127.0.0.3", "ORCA_DUET_STATE_DIR": str(folder)},
+                {"ORCA_DUET_STATE_DIR": ""})
+        seen = set()
+        for name, text in files.items():
+            for env in envs:
+                for how in ("--config", "ORCA_DUET_CONFIG", "the default place"):
+                    path, env2, arg = self.state / f"s-{name}.toml", dict(env), ""
+                    if how == "the default place":
+                        path = self.home / ".config" / "orca-duet-mcp" / "config.toml"
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                    path.unlink(missing_ok=True)
+                    if text is None and how != "the default place":
+                        continue                    # (a named file that is not there: both refuse, see below)
+                    if text is not None:
+                        path.write_text(text, encoding="utf-8", newline="\n")
+                    if how == "--config":
+                        arg = str(path)
+                    elif how == "ORCA_DUET_CONFIG":
+                        env2["ORCA_DUET_CONFIG"] = str(path)
+                    with self.subTest(file=name, env=sorted(env), how=how):
+                        want = server.load_config(arg or None, env=env2)
+                        got = keeper.server_settings(arg, env2)
+                        self.assertEqual((got["host"], got["port"], Path(got["state_dir"])),
+                                         (want.host, want.port, want.state_path))
+                        seen.add((got["host"], got["port"]))
+                    path.unlink(missing_ok=True)
+        self.assertEqual(seen, {("127.0.0.1", 8791), ("127.0.0.1", 8123), ("127.0.0.2", 8124), ("127.0.0.1", 8200), ("127.0.0.2", 8200),
+                                ("127.0.0.3", 8791), ("127.0.0.3", 8123), ("127.0.0.3", 8124)})
+
+    def test_settings_the_server_would_not_start_with_start_nothing(self):
+        import server
+        bad = {"not toml": "port = = 1\n", "a port that is no port": "port = 70000\n", "a word": 'port = "x"\n',
+               "true": "port = true\n", "no host": 'host = ""\n'}
+        for name, text in bad.items():
+            path = self.state / "bad.toml"
+            path.write_text(text, encoding="utf-8", newline="\n")
+            with self.subTest(name), mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen") as popen:
+                if name != "no host":               # (the server takes any text for host and fails when it listens)
+                    with self.assertRaises(server.ConfigError):
+                        server.load_config(str(path), env={}).validate()
+                ns = keeper.parse(["--config", str(path), "--state-dir", str(self.state / "st"), "--orca", "ORCA"])
+                self.assertEqual(self.run_keeper(ns), 2)
+                self.assertTrue(self.said[-1].startswith("cannot tell which port to look at: "), self.said[-1])
+                self.assertTrue(self.said[-1].endswith("Nothing was done."))
+                run.assert_not_called()
+                popen.assert_not_called()
+        for env in ({"ORCA_DUET_PORT": "eighty"}, {"ORCA_DUET_PORT": ""}, {"ORCA_DUET_CONFIG": str(self.state / "no.toml")}):
+            with self.subTest(env=env), self.assertRaises(keeper.SettingsError):
+                keeper.server_settings("", env)
+            with self.assertRaises(server.ConfigError):
+                server.load_config(env=env).validate()
+        with self.assertRaises(keeper.SettingsError):
+            keeper.server_settings(str(self.state / "no-such.toml"), {})
+        self.assertEqual(self.files(), [])
+
+    def test_a_port_given_to_the_keeper_that_is_not_the_port_of_the_server_starts_nothing(self):
+        """`--port 8792` for a server whose settings say 8791 would start that server again and again and
+        never see it: the keeper says so and does nothing."""
+        port, other = _free_port(), _free_port()
+        for more in (["--port", str(other)], ["--host", "127.0.0.9"], ["--port", str(other), "--dry-run"],
+                     ["--port", str(other), "--where"]):
+            with self.subTest(more), mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen") as popen:
+                self.assertEqual(self.run_keeper(self.ns(port, *more)), 2)
+                self.assertIn("but the server will read", self.said[-1])
+                self.assertTrue(self.said[-1].endswith("Nothing was done."))
+                run.assert_not_called()
+                popen.assert_not_called()
+        self.assertEqual(self.files(), [])
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as run:     # the same port: fine
+            self.assertEqual(self.run_keeper(self.ns(port, "--port", str(port), "--host", "127.0.0.1")), 0)
+        run.assert_called_once()
+
+    def test_where_prints_the_address_and_does_nothing(self):
+        port = _free_port()
+        with mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen") as popen:
+            self.assertEqual(self.run_keeper(self.ns(port, "--where")), 0)
+        self.assertEqual(self.said, [f"127.0.0.1:{port}"])
+        run.assert_not_called()
+        popen.assert_not_called()
+        self.assertEqual(self.files(), [])
+
+    def test_two_ports_in_one_state_folder_do_not_hold_each_other_back(self):
+        a, b = _free_port(), _free_port()
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as run:
+            self.run_keeper(self.ns(a))
+            self.run_keeper(self.ns(b))                         # right after: its own note, so it starts too
+            self.run_keeper(self.ns(a))                         # ... and the first one waits for its own
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(self.files(), sorted([f"autostart-{a}.json", f"autostart-{b}.json", "autostart.log"]))
+
+    def test_the_defaults_come_from_the_settings_of_the_server(self):
         ns = keeper.parse([])
-        self.assertEqual((ns.host, ns.port, ns.start_in, ns.dry_run), ("127.0.0.1", 8791, "orca", False))
+        self.assertEqual((ns.host, ns.port, ns.state_dir, ns.start_in, ns.dry_run), (None, None, "", "orca", False))
         self.assertEqual(Path(ns.server), ROOT / "server.py")
-        with mock.patch.dict(os.environ, {"ORCA_DUET_STATE_DIR": ""}):
-            self.assertEqual(keeper.default_state_dir(), Path.home() / ".config" / "orca-duet-mcp")
-        with mock.patch.dict(os.environ, {"ORCA_DUET_STATE_DIR": str(self.state)}):
-            self.assertEqual(keeper.default_state_dir(), self.state)
+        keeper.resolve(ns, {})                                  # no config file in the home of the test
+        self.assertEqual((ns.host, ns.port, Path(ns.state_dir)),
+                         ("127.0.0.1", 8791, self.home / ".config" / "orca-duet-mcp"))
 
     def test_it_needs_nothing_but_what_comes_with_python(self):
         text = KEEPER.read_text(encoding="utf-8")
-        names = set(re.findall(r"^(?:import|from) ([a-z_]+)", text, re.M))
+        names = set(re.findall(r"^[ ]*(?:import|from) ([a-z_]+)", text, re.M))
         self.assertEqual(names, {"argparse", "json", "os", "shlex", "shutil", "socket", "subprocess", "sys",
-                                 "time", "pathlib"})
+                                 "time", "pathlib", "tomllib"})
 
     def test_the_script_itself_runs_and_starts_a_stand_in_when_the_port_is_silent(self):
-        """The real file, as the scheduler would run it: first against a silent port with a stand-in for the
-        server (a Python that listens for a moment), then again while the stand-in listens."""
+        """The real file, unchanged, as the scheduler would run it: first against a silent port, with a
+        stand-in for the server that reads its port from the config file the way the server does; then again
+        while the stand-in listens. The port is named in the config file only."""
         port = _free_port()
-        stand_in = self.state / "stand_in.py"
+        work = self.state / "work"
+        work.mkdir()
+        stand_in = work / "stand_in.py"
         stand_in.write_text(
-            "import socket, sys, time\ns = socket.socket()\ns.bind(('127.0.0.1', int(sys.argv[1])))\n"
-            "s.listen(5)\ntime.sleep(20)\n", encoding="utf-8", newline="\n")
-        # "--config PORT" is how the stand-in gets its port: the keeper passes the pair on unchanged.
-        base = [sys.executable, str(KEEPER), "--port", str(port), "--state-dir", str(self.state / "st"),
-                "--start-in", "plain", "--server", str(stand_in)]
-        env = {k: v for k, v in os.environ.items() if not k.startswith("ORCA_DUET_")}
-        patched = self.state / "keeper_for_test.py"
-        patched.write_text(KEEPER.read_text(encoding="utf-8").replace(
-            'argv += ["--config", _plain(config, "the path of the config file")]',
-            'argv += [_plain(config, "the port of the stand-in")]'), encoding="utf-8", newline="\n")
-        base[1] = str(patched)
-        first = subprocess.run([*base, "--config", str(port)], capture_output=True, text=True, timeout=30, env=env)
+            "import socket, sys, time, tomllib\n"
+            "assert sys.argv[1] == '--config', sys.argv\n"
+            "port = tomllib.loads(open(sys.argv[2], encoding='utf-8').read())['port']\n"
+            "s = socket.socket()\ns.bind(('127.0.0.1', port))\ns.listen(5)\ntime.sleep(20)\n",
+            encoding="utf-8", newline="\n")
+        # The stand-in for orca: `<python> terminal create ...` runs the file "terminal" of the working folder.
+        called = work / "orca-was-called.txt"
+        (work / "terminal").write_text(
+            f"import sys\nopen({str(called)!r}, 'a', encoding='utf-8').write(' '.join(sys.argv) + '\\n')\nsys.exit(3)\n",
+            encoding="utf-8", newline="\n")
+        base = [sys.executable, str(KEEPER), "--config", self.config(port), "--start-in", "plain",
+                "--server", str(stand_in), "--orca", sys.executable]
+        env = child_env(self.state / "child-home")
+        first = subprocess.run(base, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, env=env, cwd=str(work))
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        self.assertIn("started without Orca", first.stdout)
+        self.assertIn(f"down: nothing listened on 127.0.0.1:{port}; started without Orca", first.stdout)
         for _ in range(100):
             if keeper.listening("127.0.0.1", port, 0.2):
                 break
             time.sleep(0.1)
         else:
             self.fail("the stand-in did not start to listen")
-        again = subprocess.run([*base, "--config", str(port)], capture_output=True, text=True, timeout=30, env=env)
+        again = subprocess.run(base, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, env=env, cwd=str(work))
         self.assertEqual(again.returncode, 0)
         self.assertIn(f"up: something listens on 127.0.0.1:{port}. Nothing was done.", again.stdout)
+        self.assertFalse(called.exists())                       # a plain start asks orca for nothing
+        # the state of the keeper went to the home folder of the child, not to the real one
+        self.assertEqual(sorted(p.name for p in (self.state / "child-home" / ".config" / "orca-duet-mcp").iterdir()),
+                         [f"autostart-{port}.json", "autostart.log"])
         # the stand-in ends by itself after 20 seconds; nothing else was started
+
+    def test_a_start_through_orca_reaches_only_the_stand_in_of_the_test(self):
+        """The same real file with --start-in orca: the orca it runs is the stand-in, and the process could
+        not find another one (no orca on its PATH, a home folder of its own)."""
+        port = _free_port()
+        work = self.state / "work"
+        work.mkdir()
+        called = work / "orca-was-called.txt"
+        (work / "terminal").write_text(
+            f"import json, sys\nopen({str(called)!r}, 'a', encoding='utf-8').write(json.dumps(sys.argv[1:]) + '\\n')\n",
+            encoding="utf-8", newline="\n")
+        env = child_env(self.state / "child-home")
+        base = [sys.executable, str(KEEPER), "--config", self.config(port), "--server", "SERVER.py", "--python", "PY"]
+        r = subprocess.run([*base, "--orca", sys.executable], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env,
+                           cwd=str(work))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        (line,) = called.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(json.loads(line)[:3], ["create", "--title", "orca-duet-mcp"])
+        # without --orca the process finds no orca at all: the start fails, and nothing of this computer ran
+        (self.state / "child-home" / ".config" / "orca-duet-mcp" / f"autostart-{port}.json").unlink()
+        r = subprocess.run(base, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env, cwd=str(work))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("start failed: ", r.stdout)
+        self.assertEqual(len(called.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertIsNone(shutil.which("orca", path=env["PATH"]))
 
 
 class WindowsTaskScriptTest(unittest.TestCase):
@@ -228,42 +406,123 @@ class WindowsTaskScriptTest(unittest.TestCase):
                      "Stop-Process", "Remove-Item", "tailscale", "8792"):
             self.assertNotIn(word, self.text)
 
-    @unittest.skipUnless(os.name == "nt", "the Task Scheduler is a part of Windows")
-    def test_a_real_dry_run_registers_nothing_and_says_so(self):
+    def test_the_task_has_a_folder_and_a_name_of_its_own_that_cannot_be_given(self):
+        """-Uninstall can only reach \orca-duet-mcp\keep-running-<port>: there is no parameter that names
+        another task, and a task is removed only when it runs this keeper."""
+        self.assertIn('$TaskPath = "\\orca-duet-mcp\\"', self.text)
+        self.assertIn('$TaskName = "keep-running-$watched"', self.text)
+        params = self.text[self.text.index("param("):self.text.index('$ErrorActionPreference')]
+        self.assertEqual(re.findall(r"\$([A-Za-z]+)(?: = [^,\n]+)?,?\n", params),
+                         ["Install", "Uninstall", "DryRun", "Port", "Python", "Config", "Worktree", "StartIn"])
+        removal = self.text.index("Unregister-ScheduledTask ")
+        check = self.text.index("if (-not $mine) {")
+        self.assertLess(check, removal)
+        self.assertLess(self.text.index("exit 1", check), removal)
+        self.assertIn("-TaskPath $TaskPath -TaskName $TaskName", self.text[removal:removal + 120])
+
+    def _shell(self):
         shell = shutil.which("powershell") or shutil.which("pwsh")
         if not shell:
             self.skipTest("no PowerShell found")
-        name = "orca-duet-mcp test task that must never exist"
+        return shell
 
-        def tasks():
-            r = subprocess.run([shell, "-NoProfile", "-Command",
-                                f"(Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue | "
-                                f"Measure-Object).Count"], capture_output=True, text=True, timeout=60)
-            return r.stdout.strip()
+    def _run(self, *more, port=None, config=True):
+        """The script as a person would run it, in a process that has a home folder of the test. The port is
+        named in a config file of the test (never the one of the person who runs the tests)."""
+        tmp = Path(tempfile.mkdtemp(prefix="orca-duet-test-ps1-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.port = port or _free_port()
+        cfg = tmp / "config.toml"
+        cfg.write_text(f"port = {self.port}\n", encoding="utf-8", newline="\n")
+        self.cfg = str(cfg)
+        args = [self._shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PS1), *more,
+                "-Python", sys.executable]
+        if config:
+            args += ["-Config", self.cfg]
+        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=120, env=child_env(tmp / "home"), cwd=str(tmp))
 
+    def _tasks(self):
+        r = subprocess.run([self._shell(), "-NoProfile", "-Command",
+                            "(Get-ScheduledTask -TaskPath '\\orca-duet-mcp\\' -ErrorAction SilentlyContinue | "
+                            "ForEach-Object { $_.TaskName }) -join ','"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    @unittest.skipUnless(os.name == "nt", "the Task Scheduler is a part of Windows")
+    def test_a_real_dry_run_registers_nothing_and_says_so(self):
+        before = self._tasks()
         for more in (["-DryRun"], [], ["-Install", "-DryRun"], ["-Uninstall", "-DryRun"]):
             with self.subTest(more):
-                r = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PS1), *more,
-                                    "-Port", "8799", "-Python", sys.executable, "-TaskName", name,
-                                    "-Worktree", "path:C:/src/my app"],
-                                   capture_output=True, text=True, timeout=120)
+                r = self._run(*more, "-Worktree", "path:C:/src/my app")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("Nothing was " + ("changed." if "-Uninstall" in more else "registered."), r.stdout)
-                self.assertIn('--port 8799', r.stdout)
+                self.assertIn(f"Task      : \\orca-duet-mcp\\keep-running-{self.port}\n", r.stdout)
+                self.assertIn(f"Looks at  : 127.0.0.1:{self.port} (from the settings of the server)", r.stdout)
+                self.assertNotIn("--port", r.stdout)            # the keeper reads it; the task does not name it
+                self.assertIn(f'--config "{self.cfg}"', r.stdout)
                 self.assertIn('--worktree "path:C:/src/my app"', r.stdout)
                 self.assertNotIn("Registered.", r.stdout)
-        self.assertEqual(tasks(), "0")
+                self.assertNotIn(f"keep-running-{self.port}", self._tasks())
+        self.assertEqual(self._tasks(), before)
+
+    @unittest.skipUnless(os.name == "nt", "the Task Scheduler is a part of Windows")
+    def test_a_port_that_is_not_the_port_of_the_server_registers_nothing(self):
+        before = self._tasks()
+        other = _free_port()
+        for more in (["-Install"], ["-Uninstall"], []):
+            with self.subTest(more):
+                r = self._run(*more, "-Port", str(other))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("but the server will read", r.stdout)
+                self.assertIn("The port could not be settled. Nothing was changed.", r.stdout)
+                self.assertNotIn("Task      :", r.stdout)
+        self.assertEqual(self._tasks(), before)
+        r = self._run("-Port", "0")                              # not given
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        port = _free_port()
+        r = self._run("-Port", str(port), port=port)             # the same port: fine
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"keep-running-{port}\n", r.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "the Task Scheduler is a part of Windows")
+    def test_removing_a_task_that_is_not_there_changes_nothing(self):
+        before = self._tasks()
+        r = self._run("-Uninstall")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("There is no such task. Nothing was changed.", r.stdout)
+        self.assertEqual(self._tasks(), before)
+
+    @unittest.skipUnless(os.name == "nt", "a Windows command line")
+    def test_the_arguments_of_the_task_come_back_as_they_were_given(self):
+        """The line the scheduler will run is given to a real program as a Windows command line: every
+        value arrives whole, also one that ends in backslashes (which would swallow the closing quote)."""
+        for tree in ("path:C:\\src\\my app\\", "path:C:\\src\\my app\\\\", "C:\\a b\\c", "plain", "a\\ b"):
+            with self.subTest(tree):
+                r = self._run("-Worktree", tree, "-StartIn", "plain")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                (line,) = [x for x in r.stdout.splitlines() if x.startswith("Arguments : ")]
+                show = "import json, sys; print(json.dumps(sys.argv[1:]))"
+                back = subprocess.run(f'"{sys.executable}" -c "{show}" ' + line[len("Arguments : "):],
+                                      capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+                self.assertEqual(back.returncode, 0, back.stderr)
+                self.assertEqual(json.loads(back.stdout),
+                                 [str(PS1.parent / "keep_running.py"), "--python", sys.executable, "--start-in",
+                                  "plain", "--config", self.cfg, "--worktree", tree])
+                # ... and the keeper takes exactly these words
+                ns = keeper.parse(json.loads(back.stdout)[1:])
+                self.assertEqual((ns.worktree, ns.config), (tree, self.cfg))
+        r = self._run("-Worktree", 'a"b')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("Arguments :", r.stdout)
 
     @unittest.skipUnless(os.name == "nt", "the Task Scheduler is a part of Windows")
     def test_install_and_uninstall_together_change_nothing(self):
-        shell = shutil.which("powershell") or shutil.which("pwsh")
-        if not shell:
-            self.skipTest("no PowerShell found")
-        r = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PS1), "-Install",
-                            "-Uninstall", "-TaskName", "orca-duet-mcp test task that must never exist"],
-                           capture_output=True, text=True, timeout=120)
-        self.assertNotEqual(r.returncode, 0)
+        r = self._run("-Install", "-Uninstall")
+        self.assertEqual(r.returncode, 2)
         self.assertIn("Nothing was changed.", r.stdout + r.stderr)
+        self.assertNotIn("Task      :", r.stdout)
 
 
 class LaunchdFileTest(unittest.TestCase):
@@ -274,7 +533,10 @@ class LaunchdFileTest(unittest.TestCase):
         self.assertIs(data["RunAtLoad"], True)
         args = data["ProgramArguments"]
         self.assertTrue(args[1].endswith("/autostart/keep_running.py"))
-        self.assertEqual(args[2:4], ["--port", "8791"])
+        # the port is not named here: the keeper reads it from the settings of the server
+        self.assertNotIn("--port", args)
+        self.assertNotIn("--host", args)
+        self.assertNotIn("8791", PLIST.read_text(encoding="utf-8"))
         self.assertNotIn("KeepAlive", data)             # the keeper ends after each look; it is not kept alive
         known = {a.option_strings[0] for a in self._options()}
         self.assertTrue({a for a in args if a.startswith("--")} <= known)

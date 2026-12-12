@@ -39,7 +39,12 @@ This is a small project without a team behind it: there is no promised response 
 - Making the server send a message that starts with the mark of a carried answer
   (`[Carried answer via answer_item]` or `[Carried answer via answer_ticket]`) through any tool other than
   `answer_item` and `answer_ticket`, or without the first line the code writes.
-- Making a tool that is turned off answer a call.
+- Making a tool that is turned off answer a call, or making `list_needs_you` read a chat while
+  `enable_cards` is off. From 0.3.0 on, the tools that came with it and the question cards are off by default.
+- Making `answer_item` carry words to a question other than the one named by `question_key`, or carry a
+  second answer to a question that already got one.
+- Making the keeper or the Windows task script start, register or remove anything other than what the
+  README says (the server of the configured port; the task `\orca-duet-mcp\keep-running-<port>`).
 - Tool results that carry more than the README promises (items that are not open, unrelated inbox messages,
   local paths, the account name, the key).
 - The key or message text ending up in the logs.
@@ -51,8 +56,11 @@ Problems in Orca, Tailscale or claude.ai themselves belong to those projects; pl
 - The mark of a carried answer is the claim of the AI that carried the words; no machine verifies that the
   owner said them. With "Always allow" chosen in claude.ai, a tool is called without the owner seeing it.
 - The mark means something only to a bot that has a rule about it. This server cannot give a bot that rule.
-- With the default settings of 0.3.0, a caller with the key can read what the reading commands of orca
-  return, also the records of chats.
+- With `enable_orca_read` or `enable_cards` turned on (both are off by default), a caller with the key can
+  read what the reading commands of orca return, also the chat records of every agent on that Orca. What
+  those records hold was written by others and can try to instruct the AI that reads it.
+- The command gate knows the commands of one Orca version. With another version it runs no writes; the
+  reads of its table still run.
 
 The README says the same under "Who wrote a message: the marks".
 

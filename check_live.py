@@ -131,6 +131,9 @@ async def _tool_checks(s, cfg, send, seed_ids, rep: Report) -> None:
             rep.add("list_needs_you, chats that wait for a person", ok,
                     f"{len(cards)} card(s), {len(other)} other waiting chat(s)" if ok else
                     "the chats could not be read; details in the server's errors.log")
+        else:
+            rep.add("list_needs_you returns no chats (enable_cards is off)",
+                    "cards" not in listed and "waitingOther" not in listed)
         for n, bot in enumerate(cfg.bot_list, 1):
             items = listed["items"].get(bot)
             label = f"list_needs_you, bot {n} of {len(cfg.bot_list)}"

@@ -81,14 +81,16 @@ class IsolationTest(unittest.TestCase):
         self.assertTrue(str(server.CFG.state_path).startswith(_TMP))
 
     def test_gate_log_goes_to_temp(self):
+        """The default state folder is looked for in a home folder made for this test: the real one of the
+        person who runs the tests is not even looked at (a server of theirs may be writing its log there)."""
         from starlette.testclient import TestClient
-        before = server.default_state_dir() / "calls.log"
-        size = before.stat().st_size if before.exists() else None
-        quiet = server.DoorNotices(emit=lambda line: None)
-        TestClient(server.BearerGate(lambda *a: None, "k" * 64, notices=quiet)).post("/mcp")
-        self.assertTrue((server.CFG.state_path / "calls.log").exists())
-        after = before.stat().st_size if before.exists() else None
-        self.assertEqual(size, after)
+        home = Path(tempfile.mkdtemp(prefix="home-", dir=_TMP))
+        with mock.patch.object(Path, "home", return_value=home):
+            self.assertEqual(server.default_state_dir(), home / ".config" / "orca-duet-mcp")
+            quiet = server.DoorNotices(emit=lambda line: None)
+            TestClient(server.BearerGate(lambda *a: None, "k" * 64, notices=quiet)).post("/mcp")
+            self.assertTrue((server.CFG.state_path / "calls.log").exists())
+            self.assertEqual(list(home.iterdir()), [])              # nothing was made in the default place
 
 
 class _Base(unittest.TestCase):
@@ -817,7 +819,7 @@ class SendLimiterTest(_Base):
         try:
             with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": H1}):
                 # Certain failures: orca said no, or the operating system could not start it.
-                for certain in (server.OrcaError("orca said no", kind="error"), FileNotFoundError(2, "no orca"),
+                for certain in (server.OrcaError("orca said no", kind="error", code="not_found"), FileNotFoundError(2, "no orca"),
                                 PermissionError(13, "denied"), NotADirectoryError(20, "not a folder")):
                     with self.subTest(certain=type(certain).__name__), \
                             mock.patch.object(server, "run_orca", side_effect=certain):
@@ -945,19 +947,25 @@ class SendOutcomeTest(_Base):
                     server.run_orca(server.build_list(ORCH))
                 self.assertEqual(cm.exception.kind, "unreadable")
 
-    def test_failure_with_an_odd_error_object_is_a_failure_and_does_not_count(self):
-        server.configure(test_config(send_limit_per_hour=1))
+    def test_failure_with_an_odd_error_object_is_not_known_to_be_a_failure_and_stays_counted(self):
+        """orca said {"ok": false} without a code that says "nothing was done". Whether the message went out
+        is then not known (0.2.0 took every "ok": false for "not sent"): the place stays taken."""
+        answers = ({"ok": False}, {"ok": False, "error": "text " + SECRET_PATH},
+                   {"ok": False, "error": ["x"]}, {"ok": False, "error": {"code": {"a": SECRET_PATH}}})
+        server.configure(test_config(send_limit_per_hour=len(answers)))
         try:
-            for answer in ({"ok": False}, {"ok": False, "error": "text " + SECRET_PATH},
-                           {"ok": False, "error": ["x"]}, {"ok": False, "error": {"code": {"a": SECRET_PATH}}}):
+            for answer in answers:
                 fake = mock.Mock(stdout=json.dumps(answer), stderr="", returncode=1)
                 with self.subTest(answer=str(answer)[:50]), mock.patch("subprocess.run", return_value=fake):
                     out = self._ask()
-                    self.assertTrue(out.startswith("Failed: orca returned an error"), out)
+                    d = _loads(out)
+                    self.assertEqual((d["sent"], d["status"]), (None, "unknown"), out)
+                    self.assertIn("orca returned an error", d["reason"])
                     self.assertNotIn("unexpected error", out)
                     self.assertNotIn("secret-folder", out)
-            with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}):
-                self.assertEqual(_loads(self._ask())["status"], "accepted")     # the limit was not used up
+            with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}) as ro:
+                self.assertTrue(self._ask().startswith("Refused: send limit reached"))     # every one was counted
+                ro.assert_not_called()
         finally:
             server.configure(test_config())
 
@@ -1117,7 +1125,7 @@ class SendToolListingTest(_Base):
     def test_listed_and_plain_when_sending_works(self):
         with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": H1}):
             tools = self._tools()
-        self.assertEqual(len(tools), 8)
+        self.assertEqual(len(tools), 5)
         self.assertNotIn("CANNOT SEND", tools["ask_orchestrator"])
         self.assertIn("sends per hour", tools["ask_orchestrator"])
         for word in ("accepted_untracked", "unknown", "never send the same question again"):
@@ -1154,7 +1162,7 @@ class SendToolListingTest(_Base):
     def test_listed_with_the_reason_outside_an_orca_terminal(self):
         with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": ""}):
             tools = self._tools()
-        self.assertEqual(len(tools), 8)
+        self.assertEqual(len(tools), 5)
         self.assertIn("CANNOT SEND AT THE MOMENT", tools["ask_orchestrator"])
         self.assertIn("inside Orca", tools["ask_orchestrator"])
 
@@ -1165,7 +1173,7 @@ class SendToolListingTest(_Base):
                 tools = self._tools()
         finally:
             server.configure(test_config())
-        self.assertEqual(len(tools), 8)
+        self.assertEqual(len(tools), 5)
         self.assertIn("CANNOT SEND AT THE MOMENT", tools["ask_orchestrator"])
         self.assertIn("send_limit_per_hour = 0", tools["ask_orchestrator"])
         self.assertNotIn("At most 0 sends", tools["ask_orchestrator"])
@@ -1958,10 +1966,22 @@ class StartScreenTest(_Base):
         self.assertNotIn("8799", lines[1])
         self.assertEqual(lines[2], "Sending: on (ask_orchestrator can send, at most 20 per hour; replies arrive "
                                    "in the Orca Run of this server)")
-        self.assertEqual(lines[3], "Tools: " + ", ".join(server.tools_on()))
-        self.assertTrue(lines[4].startswith("Gate: "), lines[4])
-        self.assertTrue(lines[5].startswith("Bots: Orchestrator. Key file: "), lines[5])
+        self.assertEqual(lines[3], "Tools: list_needs_you, show_item, read_replies, wait_reply, ask_orchestrator")
+        self.assertTrue(lines[4].startswith("Bots: Orchestrator. Key file: "), lines[4])    # no gate: no Gate line
+        self.assertNotIn("Gate:", out)
         self.assertNotIn("listening on", out)   # that line belongs to serve(), after the port is open
+
+    def test_the_gate_gets_a_line_when_one_of_its_tools_is_on(self):
+        for setting in ("enable_orca_read", "enable_orca_write", "enable_orca_write_confirm"):
+            path = Path(_TMP) / "gate-on.toml"
+            path.write_text(f"{setting} = true\n", encoding="utf-8", newline="\n")
+            with mock.patch.object(server, "ensure_run", return_value="run:run_0123456789ab"), \
+                    mock.patch.object(server, "init_gate", return_value="what the gate says") as made:
+                code, out, err, serve = self._start({"ORCA_TERMINAL_HANDLE": H1, "ORCA_DUET_CONFIG": str(path)})
+            made.assert_called_once()
+            lines = out.splitlines()
+            self.assertEqual(lines[4:6], [f"Tools: list_needs_you, show_item, read_replies, wait_reply, "
+                                          f"ask_orchestrator, {setting[len('enable_'):]}", "Gate: what the gate says"])
 
     def test_start_goes_on_when_the_run_cannot_be_bound_and_says_so(self):
         with mock.patch.object(server, "ensure_run", side_effect=server.Refused("no Run")):
@@ -2261,15 +2281,29 @@ class CheckCommandTest(_Base):
         path.write_text(text, encoding="utf-8", newline="\n")
         return {"ORCA_DUET_CONFIG": str(path)}
 
+    GATE_ON = "enable_orca_help = true\nenable_orca_read = true\nenable_orca_write = true\n"
+
     def test_the_gate_is_made_without_saving_anything_and_gets_a_line(self):
-        code, out, err, _ = self._check()
+        code, out, err, _ = self._check(self._config(self.GATE_ON))
         self.assertEqual(self.gate_calls, [False])
         self.assertIn("ok   gate: " + self.GATE_SAYS, out.splitlines())
         self.assertIn("ok   tools: list_needs_you, show_item, read_replies, wait_reply, ask_orchestrator, "
                       "orca_help, orca_read, orca_write", out.splitlines())
+        for one in ("enable_orca_read", "enable_orca_write", "enable_orca_write_confirm"):
+            self._check(self._config(f"{one} = true\n"))
+            self.assertEqual(self.gate_calls, [False], one)
+
+    def test_with_the_settings_of_0_2_0_the_tools_are_those_of_0_2_0_and_no_gate_is_made(self):
+        code, out, err, _ = self._check()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.gate_calls, [])
+        self.assertNotIn("gate:", out)
+        self.assertIn("ok   tools: list_needs_you, show_item, read_replies, wait_reply, ask_orchestrator",
+                      out.splitlines())
 
     def test_a_gate_that_cannot_be_made_fails_the_check(self):
-        code, out, err, _ = self._check(gate_says="OFF: the table of the command gate cannot be used (x)")
+        code, out, err, _ = self._check(self._config(self.GATE_ON),
+                                        gate_says="OFF: the table of the command gate cannot be used (x)")
         self.assertEqual(code, 1)
         self.assertIn("FAIL gate: the table of the command gate cannot be used (x). orca_read and orca_write "
                       "refuse every call until this is fixed", out.splitlines())
@@ -2890,13 +2924,19 @@ class RemovalDocsTest(unittest.TestCase):
         import re
         built = sorted(set(re.findall(r'self\.state_path / "([^"]+)"', src)))
         self.assertEqual(built, written)
+        # ... but for the lock of the state folder and the note next to the record of carried answers
+        more = sorted(set(re.findall(r'CFG\.state_path / "([^"]+)"', src)) |
+                      set(re.findall(r'_file\.with_name\("([^"]+)"\)', src)))
+        self.assertEqual(more, ["answered.made", "server.lock"])
+        written += more
         # ... and the keeper writes two more, which the table names as well
         keeper = (self.HERE / "autostart" / "keep_running.py").read_text(encoding="utf-8")
-        kept = sorted(set(re.findall(r'state / "([^"]+)"', keeper)) | set(re.findall(r'with_name\("([^"]+)"\)', keeper)))
-        self.assertEqual(kept, ["autostart.json", "autostart.log", "autostart.log.1"])
+        kept = sorted(set(re.findall(r'state / f?"([^"]+)"', keeper)) | set(re.findall(r'with_name\("([^"]+)"\)', keeper)))
+        self.assertEqual(kept, ["autostart-{port}.json", "autostart.log", "autostart.log.1"])
         for name, (uninstall, _, _) in self.DOCS.items():
             text = self._section(name, uninstall)
-            for f in written + ["config.toml", "autostart.json", "autostart.log"]:
+            port = "autostart-<port>.json" if name == "README.md" else "autostart-<番号>.json"
+            for f in written + ["config.toml", port, "autostart.log"]:
                 with self.subTest(doc=name, file=f):       # a row of its own, or one of two names in a row
                     self.assertRegex(text, r"\| (?:`[^`|]+` / )?`" + re.escape(f) + r"`(?: / `[^`|]+`)? \|")
 
@@ -4360,6 +4400,7 @@ class CallerValuesInDiagnosticsTest(_Base):
         # every tool this server can register: the ones that are off by default are turned on for the count
         server.configure(test_config(enable_answer_item=True, enable_answer_ticket=True,
                                      ticket_answer_command=[sys.executable, "-c", "pass", "{id}"],
+                                     enable_orca_help=True, enable_orca_read=True, enable_orca_write=True,
                                      enable_orca_write_confirm=True))
         try:
             tools = asyncio.run(server.build_mcp().list_tools())
@@ -5025,7 +5066,7 @@ class WhatTheServerSaysAboutItselfTest(_Base):
         new = self._modern("tools/list")
         self.assertEqual((old.status_code, new.status_code), (200, 200))
         tools = asyncio.run(server.build_mcp().list_tools())
-        self.assertEqual(len(tools), 8)
+        self.assertEqual(len(tools), 5)
         for answer in (old, new):
             self.assertEqual(answer.headers["content-type"], "application/json")
             got = answer.json()["result"]["tools"]
