@@ -127,7 +127,8 @@ class KeeperTest(unittest.TestCase):
         run.assert_called_once()
         cmd = run.call_args.args[0]
         cfg = self.config(port)
-        line = f"& 'PY' 'SERVER.py' '--config' '{cfg}'" if os.name == "nt" else f"PY SERVER.py --config {cfg}"
+        line = (f"& 'PY' 'SERVER.py' '--config' '{cfg}' '--expect-listen' '127.0.0.1:{port}'" if os.name == "nt"
+                else f"PY SERVER.py --config {cfg} --expect-listen 127.0.0.1:{port}")
         self.assertEqual(cmd, ["ORCA", "terminal", "create", "--worktree", "path:C:/src/app", "--title",
                                "orca-duet-mcp", "--command", line, "--json"])
         self.assertNotIn("shell", run.call_args.kwargs)             # a list, never a shell line of our own
@@ -183,7 +184,8 @@ class KeeperTest(unittest.TestCase):
         with mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen") as popen:
             self.assertEqual(self.run_keeper(self.ns(port, "--start-in", "plain")), 0)
         run.assert_not_called()
-        self.assertEqual(popen.call_args.args[0], ["PY", "SERVER.py", "--config", self.config(port)])
+        self.assertEqual(popen.call_args.args[0], ["PY", "SERVER.py", "--config", self.config(port),
+                                                   "--expect-listen", f"127.0.0.1:{port}"])
         self.assertNotIn("shell", popen.call_args.kwargs)
 
     def test_the_line_typed_into_the_terminal_keeps_every_path_one_word(self):
@@ -195,6 +197,87 @@ class KeeperTest(unittest.TestCase):
         self.assertEqual(shlex.split(keeper.shell_line(argv, windows=False)), argv)
         with self.assertRaises(ValueError):
             keeper.shell_line(["a\u2019b"], windows=True)
+
+    def test_a_config_named_by_a_relative_path_is_handed_over_as_a_full_path(self):
+        """The terminal tab the server is started in has another folder than the keeper: a relative path
+        would name another file there (or none)."""
+        port = _free_port()
+        folder = self.state / "here"
+        folder.mkdir()
+        (folder / "my.toml").write_text(f"port = {port}\n", encoding="utf-8", newline="\n")
+        back = os.getcwd()
+        os.chdir(folder)
+        self.addCleanup(os.chdir, back)
+        for how in ("--config", "ORCA_DUET_CONFIG"):
+            with self.subTest(how=how):
+                args = ["--state-dir", str(self.state / "st"), "--python", "PY", "--server", "SERVER.py",
+                        "--orca", "ORCA", "--dry-run"]
+                env = {}
+                if how == "--config":
+                    args += ["--config", "my.toml"]
+                else:
+                    env = {"ORCA_DUET_CONFIG": os.path.join(".", "my.toml")}
+                del self.said[:]
+                with mock.patch.dict(os.environ, env):
+                    self.assertEqual(self.run_keeper(keeper.parse(args)), 0)
+                cmd = json.loads(self.said[1])
+                line = cmd[cmd.index("--command") + 1]
+                full = str(folder / "my.toml")
+                self.assertTrue(os.path.isabs(full))
+                self.assertIn(f"'--config' '{full}'" if os.name == "nt" else f"--config {full}", line)
+                self.assertNotIn("'my.toml'", line)
+                self.assertIn(f"127.0.0.1:{port}", line)
+
+    def test_what_only_the_environment_of_the_keeper_says_is_handed_to_the_server(self):
+        port = _free_port()
+        folder = self.state / "state of the server"
+        env = {"ORCA_DUET_PORT": str(port), "ORCA_DUET_HOST": "127.0.0.1", "ORCA_DUET_STATE_DIR": str(folder),
+               "ORCA_DUET_ORCHESTRATOR": "not handed over"}
+        args = ["--python", "PY", "--server", "SERVER.py", "--orca", "ORCA", "--dry-run"]
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(self.run_keeper(keeper.parse(args)), 0)
+        cmd = json.loads(self.said[1])
+        line = cmd[cmd.index("--command") + 1]
+        self.assertEqual(line, keeper.shell_line(["PY", "SERVER.py", "--expect-listen", f"127.0.0.1:{port}"],
+                                                 os.name == "nt",
+                                                 {"ORCA_DUET_HOST": "127.0.0.1", "ORCA_DUET_PORT": str(port),
+                                                  "ORCA_DUET_STATE_DIR": str(folder)}))
+        self.assertNotIn("ORCHESTRATOR", line)
+        # the two forms of the line
+        env = {"ORCA_DUET_PORT": "8200", "ORCA_DUET_STATE_DIR": "C:/it's here/st $(x)"}
+        self.assertEqual(keeper.shell_line(["py", "s.py"], True, env),
+                         "$env:ORCA_DUET_PORT = '8200'; $env:ORCA_DUET_STATE_DIR = 'C:/it''s here/st $(x)'; "
+                         "& 'py' 's.py'")
+        import shlex
+        self.assertEqual(shlex.split(keeper.shell_line(["py", "s.py"], False, env)),
+                         ["env", "ORCA_DUET_PORT=8200", "ORCA_DUET_STATE_DIR=C:/it's here/st $(x)", "py", "s.py"])
+        for bad in ({"PATH": "x"}, {"ORCA_DUET_PORT": "1\n2"}, {"ORCA_DUET_X; rm": "1"}, {"ORCA_DUET_HOST": "a\u2019b"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                keeper.shell_line(["py"], True, bad)
+        # without Orca the server is a child of the keeper: the plain words, and its environment as it is
+        self.assertEqual(keeper.start_command("plain", ["py", "s.py"], "ORCA", "", True, env), ["py", "s.py"])
+
+    def test_a_server_that_would_listen_somewhere_else_than_its_keeper_watches_does_not_start(self):
+        """The started side checks it too: server.py with --expect-listen and settings that name another
+        address ends with an error before anything is opened."""
+        port, other = _free_port(), _free_port()
+        cfg = self.state / "srv.toml"
+        cfg.write_text(f"port = {port}\nstate_dir = \"{(self.state / 'srvstate').as_posix()}\"\n",
+                       encoding="utf-8", newline="\n")
+        env = child_env(self.state / "home2")
+        r = subprocess.run([sys.executable, str(AUTO.parent / "server.py"), "--config", str(cfg),
+                            "--expect-listen", f"127.0.0.1:{other}"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Not started: the keeper that started this server watches", r.stderr)
+        self.assertIn(f"name 127.0.0.1:{port}", r.stderr)
+        self.assertFalse(keeper.listening("127.0.0.1", port, 0.2))
+        self.assertFalse((self.state / "srvstate").exists())           # nothing was written either
+        # the same address: that check passes (--check reads only and ends; the server is not started here)
+        r = subprocess.run([sys.executable, str(AUTO.parent / "server.py"), "--config", str(cfg),
+                            "--expect-listen", f"127.0.0.1:{port}", "--show-config"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_a_path_with_a_control_character_starts_nothing(self):
         port = _free_port()
@@ -426,21 +509,40 @@ class WindowsTaskScriptTest(unittest.TestCase):
             self.skipTest("no PowerShell found")
         return shell
 
-    def _run(self, *more, port=None, config=True):
+    def _run(self, *more, port=None, config=True, python=sys.executable):
         """The script as a person would run it, in a process that has a home folder of the test. The port is
         named in a config file of the test (never the one of the person who runs the tests)."""
         tmp = Path(tempfile.mkdtemp(prefix="orca-duet-test-ps1-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         self.port = port or _free_port()
+        if not getattr(self, "_made", None):
+            self._made = []
+            self.addCleanup(self._leave_no_task)
+        self._made.append((self.port, str(tmp)))
         cfg = tmp / "config.toml"
         cfg.write_text(f"port = {self.port}\n", encoding="utf-8", newline="\n")
         self.cfg = str(cfg)
         args = [self._shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PS1), *more,
-                "-Python", sys.executable]
+                "-Python", python]
         if config:
             args += ["-Config", self.cfg]
         return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=120, env=child_env(tmp / "home"), cwd=str(tmp))
+
+    def _leave_no_task(self):
+        """No test registers a task. Should a changed script do it all the same, the task is taken out again
+        here (only one that names the folder of this very test) and the test fails: a task left behind would
+        run every minute on the computer of the person who runs the tests."""
+        if os.name != "nt":
+            return
+        checks = "; ".join(
+            f"$t = Get-ScheduledTask -TaskPath '\\orca-duet-mcp\\' -TaskName 'keep-running-{port}' "
+            f"-ErrorAction SilentlyContinue; if ($t -and ([string]$t.Actions[0].Arguments).Contains('{folder}')) "
+            f"{{ Unregister-ScheduledTask -TaskPath '\\orca-duet-mcp\\' -TaskName 'keep-running-{port}' "
+            f"-Confirm:$false; 'REMOVED keep-running-{port}' }}" for port, folder in self._made) + "; exit 0"
+        r = subprocess.run([self._shell(), "-NoProfile", "-Command", checks], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=120)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, ""), r.stdout + r.stderr)
 
     def _tasks(self):
         r = subprocess.run([self._shell(), "-NoProfile", "-Command",
@@ -453,11 +555,14 @@ class WindowsTaskScriptTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "the Task Scheduler is a part of Windows")
     def test_a_real_dry_run_registers_nothing_and_says_so(self):
         before = self._tasks()
-        for more in (["-DryRun"], [], ["-Install", "-DryRun"], ["-Uninstall", "-DryRun"]):
+        r = self._run("-Uninstall", "-DryRun")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("There is no such task. Nothing was changed.", r.stdout)
+        for more in (["-DryRun"], [], ["-Install", "-DryRun"]):
             with self.subTest(more):
                 r = self._run(*more, "-Worktree", "path:C:/src/my app")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertIn("Nothing was " + ("changed." if "-Uninstall" in more else "registered."), r.stdout)
+                self.assertIn("Nothing was registered.", r.stdout)
                 self.assertIn(f"Task      : \\orca-duet-mcp\\keep-running-{self.port}\n", r.stdout)
                 self.assertIn(f"Looks at  : 127.0.0.1:{self.port} (from the settings of the server)", r.stdout)
                 self.assertNotIn("--port", r.stdout)            # the keeper reads it; the task does not name it
@@ -471,7 +576,7 @@ class WindowsTaskScriptTest(unittest.TestCase):
     def test_a_port_that_is_not_the_port_of_the_server_registers_nothing(self):
         before = self._tasks()
         other = _free_port()
-        for more in (["-Install"], ["-Uninstall"], []):
+        for more in (["-Install"], []):
             with self.subTest(more):
                 r = self._run(*more, "-Port", str(other))
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -489,10 +594,42 @@ class WindowsTaskScriptTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "the Task Scheduler is a part of Windows")
     def test_removing_a_task_that_is_not_there_changes_nothing(self):
         before = self._tasks()
-        r = self._run("-Uninstall")
+        for more in ([], ["-Port", str(_free_port())], ["-DryRun"]):
+            with self.subTest(more):
+                r = self._run("-Uninstall", *more)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("There is no such task. Nothing was changed.", r.stdout)
+        self.assertEqual(self._tasks(), before)
+
+    @unittest.skipUnless(os.name == "nt", "the Task Scheduler is a part of Windows")
+    def test_uninstall_does_not_need_the_settings_of_the_server(self):
+        """The config file the task was made with may be gone or name another port by now. -Uninstall looks
+        at what is registered and never asks the keeper where the server listens."""
+        before = self._tasks()
+        r = self._run("-Uninstall", "-Config", str(Path(tempfile.gettempdir()) / "orca-duet-no-such-file.toml"),
+                      config=False)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("There is no such task. Nothing was changed.", r.stdout)
+        self.assertNotIn("could not be settled", r.stdout)
+        r = self._run("-Uninstall", python=str(Path(tempfile.gettempdir()) / "no-such-python.exe"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self._tasks(), before)
+        # in the script: the whole -Uninstall branch ends before the keeper is asked
+        branch = self.text.index("if ($Uninstall) {")
+        asks = self.text.index('$ask = @($keeper, "--where")')
+        self.assertLess(branch, self.text.index("Unregister-ScheduledTask "))
+        self.assertLess(self.text.index("Unregister-ScheduledTask "), asks)
+        self.assertEqual(self.text[branch:asks].count("& $Python"), 0)
+        self.assertEqual(self.text.count("if ($Uninstall) {"), 1)
+
+    @unittest.skipUnless(os.name == "nt", "a Windows command line")
+    def test_a_relative_config_becomes_a_full_path_in_the_task(self):
+        r = self._run("-Config", "config.toml", config=False)           # (the test runs the script in that folder)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f'--config "{self.cfg}"', r.stdout)
+        self.assertIn(f"keep-running-{self.port}\n", r.stdout)
+        r = self._run("-Config", ".\\config.toml", config=False)
+        self.assertIn(f'--config "{self.cfg}"', r.stdout)
 
     @unittest.skipUnless(os.name == "nt", "a Windows command line")
     def test_the_arguments_of_the_task_come_back_as_they_were_given(self):

@@ -104,7 +104,8 @@ def _spoken_question(d: dict, q_text: str, position: str, key, cut: set, more: s
     choices, missing, recommended = [], [], []
     for n, r in enumerate(replies, 1):
         name = _flat(r.get("label") or "")
-        if len(name) > NAME_MAX:
+        name_cut = len(name) > NAME_MAX
+        if name_cut:
             name = name[:NAME_MAX]
             cut.add("name")
         effect, e_cut, e_more = first_sentence(r.get("detail"), EFFECT_MAX)
@@ -118,7 +119,22 @@ def _spoken_question(d: dict, q_text: str, position: str, key, cut: set, more: s
         if is_rec:
             recommended.append(n)
         choices.append({"n": n, "name": name, "effect": effect or None, "recommended": is_rec})
+        if name_cut:
+            choices[-1]["nameCut"] = True       # this very name is shorter than the label
+    # Two labels that begin alike (or are alike) have the same spoken name: each says which others share it.
+    by_name: dict = {}
+    for c in choices:
+        by_name.setdefault(c["name"].casefold(), []).append(c["n"])
+    for c in choices:
+        same = [n for n in by_name[c["name"].casefold()] if n != c["n"]]
+        if same:
+            c["sameNameAs"] = same
     out = {"position": position, "ask": ask, "choices": choices}
+    if any("sameNameAs" in c for c in choices):
+        out["sameNames"] = True
+    if isinstance(d.get("notShown"), str):
+        out["notShown"] = d["notShown"]         # (more replies than this server passes on)
+        more.add("replies")
     if d.get("multi") is True:
         out["multi"] = True
     if not choices:

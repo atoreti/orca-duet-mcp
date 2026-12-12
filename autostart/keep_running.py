@@ -13,6 +13,12 @@ ORCA_DUET_* variables), so the keeper watches the port the server it starts will
 are not needed; when one is given and the settings of the server say something else, the keeper says so and
 does nothing. `--where` prints the address and ends.
 
+The server is started in another place than the keeper runs in (a terminal tab of Orca has its own folder
+and its own environment). So the keeper hands over what it read: the config file as a full path, the
+ORCA_DUET_HOST, ORCA_DUET_PORT and ORCA_DUET_STATE_DIR of its own environment, and the address it watches
+(`--expect-listen`): a server that would listen somewhere else says so and does not start. Other ORCA_DUET_*
+variables of the keeper's environment are not handed over: write those settings into the config file.
+
 Needs only what comes with Python. It never stops a server, never changes a setting and reads no key.
 `--dry-run` prints what a run would do and does nothing (no file is written either).
 
@@ -50,12 +56,17 @@ class SettingsError(Exception):
 def server_settings(config: str = "", env=None) -> dict:
     """host, port and state_dir as the server will read them: built-in defaults < config file < ORCA_DUET_*
     variables (server.py, load_config(); test_autostart.py holds the two against each other). `config` is
-    what the server gets as --config. Only these three keys are looked at; the key file is never opened."""
+    what the server gets as --config. Only these three keys are looked at; the key file is never opened.
+
+    Also "config": the full path of the config file that was named (by --config or ORCA_DUET_CONFIG; "" when
+    none was named), and "env": the ORCA_DUET_HOST, _PORT and _STATE_DIR of this environment, as they are.
+    Both are handed to the server that is started, which runs in another folder and another environment."""
     env = os.environ if env is None else env
     home = Path.home() / ".config" / "orca-duet-mcp"
     explicit = config or env.get(ENV_PREFIX + "CONFIG")
-    path = Path(explicit).expanduser() if explicit else home / "config.toml"
+    path = Path(os.path.abspath(Path(explicit).expanduser())) if explicit else home / "config.toml"
     values = {"host": "127.0.0.1", "port": 8791, "state_dir": ""}
+    handed = {}
     try:
         text = path.read_text(encoding="utf-8")
     except (FileNotFoundError, NotADirectoryError):
@@ -75,6 +86,7 @@ def server_settings(config: str = "", env=None) -> dict:
     for key in values:
         raw = env.get(ENV_PREFIX + key.upper())
         if raw is not None:
+            handed[ENV_PREFIX + key.upper()] = raw
             try:
                 values[key] = int(raw) if key == "port" else raw
             except ValueError:
@@ -84,6 +96,8 @@ def server_settings(config: str = "", env=None) -> dict:
             or not isinstance(values["host"], str) or not values["host"] or not isinstance(values["state_dir"], str):
         raise SettingsError("host, port or state_dir of the server's settings has a value the server does not take")
     values["state_dir"] = str(Path(values["state_dir"]).expanduser()) if values["state_dir"] else str(home)
+    values["config"] = str(path) if explicit else ""
+    values["env"] = handed
     return values
 
 
@@ -101,6 +115,8 @@ def resolve(ns, env=None) -> None:
         setattr(ns, key, s[key])
     if not ns.state_dir:
         ns.state_dir = s["state_dir"]
+    ns.config = s["config"]             # a full path from here on: the server is started in another folder
+    ns.hand_env = s["env"]
 
 
 def default_orca_exe() -> str:
@@ -128,36 +144,48 @@ def _plain(text: str, what: str) -> str:
     return text
 
 
-def server_argv(python: str, server: str, config: str = "") -> list:
-    """Program and arguments that start the server."""
+def server_argv(python: str, server: str, config: str = "", listen: str = "") -> list:
+    """Program and arguments that start the server. `listen` ("host:port") is the address the keeper watches:
+    the server gets it as --expect-listen and does not start when its own settings name another one."""
     argv = [_plain(python, "the path of python"), _plain(server, "the path of server.py")]
     if config:
         argv += ["--config", _plain(config, "the path of the config file")]
+    if listen:
+        argv += ["--expect-listen", _plain(listen, "the address")]
     return argv
 
 
-def shell_line(argv: list, windows: bool) -> str:
+def shell_line(argv: list, windows: bool, env=None) -> str:
     """The line that is typed into the new terminal. On Windows the terminal is PowerShell: every word in
-    single quotes (a quote inside is doubled), run with the call operator. Elsewhere: a POSIX shell line."""
+    single quotes (a quote inside is doubled), run with the call operator. Elsewhere: a POSIX shell line.
+    `env` (name -> value) is set for that line first: the terminal does not have the keeper's environment."""
+    env = env or {}
+    for name, value in env.items():
+        if not name.startswith(ENV_PREFIX) or not name.replace("_", "").isalnum() or not name.isascii():
+            raise ValueError("a variable that is not one of the server's")
+        if any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise ValueError(f"{name} holds a control character")
     if windows:
-        for a in argv:
+        for a in [*argv, *env.values()]:
             # A typographic quote ends a PowerShell string like the plain one does.
             if any(c in a for c in "\u2018\u2019\u201a\u201b"):
                 raise ValueError("a path holds a typographic quote, which PowerShell reads as a quote")
-        return "& " + " ".join("'" + a.replace("'", "''") + "'" for a in argv)
-    return shlex.join(argv)
+        sets = "".join(f"$env:{name} = '" + value.replace("'", "''") + "'; " for name, value in env.items())
+        return sets + "& " + " ".join("'" + a.replace("'", "''") + "'" for a in argv)
+    return shlex.join(["env", *(f"{name}={value}" for name, value in env.items()), *argv] if env else argv)
 
 
-def start_command(how: str, argv: list, orca: str, worktree: str, windows: bool) -> list:
+def start_command(how: str, argv: list, orca: str, worktree: str, windows: bool, env=None) -> list:
     """What is run to start the server: a list (program and arguments), never a shell line of our own.
     how = "orca": `orca terminal create`, so the server runs in a terminal tab inside Orca and can send.
-    how = "plain": the server itself, without Orca around it (reading works, sending is off)."""
+    how = "plain": the server itself, without Orca around it (reading works, sending is off); it is a child
+    of the keeper and has the keeper's environment, so `env` is not needed there."""
     if how == "plain":
         return list(argv)
     cmd = [_plain(orca, "the path of orca"), "terminal", "create"]
     if worktree:
         cmd += ["--worktree", _plain(worktree, "the worktree")]
-    return cmd + ["--title", TITLE, "--command", shell_line(argv, windows), "--json"]
+    return cmd + ["--title", TITLE, "--command", shell_line(argv, windows, env), "--json"]
 
 
 def _log(state: Path, text: str) -> None:
@@ -204,8 +232,8 @@ def run(ns, out=print, now=time.time) -> int:
         out(f"up: something listens on {ns.host}:{ns.port}. Nothing was done.")
         return 0
     try:
-        argv = server_argv(ns.python, ns.server, ns.config)
-        cmd = start_command(ns.start_in, argv, ns.orca, ns.worktree, os.name == "nt")
+        argv = server_argv(ns.python, ns.server, ns.config, f"{ns.host}:{ns.port}")
+        cmd = start_command(ns.start_in, argv, ns.orca, ns.worktree, os.name == "nt", ns.hand_env)
     except ValueError as e:
         out(f"cannot start: {e}. Nothing was done.")
         return 1
@@ -260,7 +288,8 @@ def build_parser():
     ap.add_argument("--python", default=sys.executable,
                     help="the Python that has the pinned packages (default: the one that runs this script)")
     ap.add_argument("--server", default=str(HERE.parent / "server.py"), help="path of server.py")
-    ap.add_argument("--config", default="", help="passed on to the server as --config")
+    ap.add_argument("--config", default="",
+                    help="the config file of the server; passed on to it as --config, as a full path")
     ap.add_argument("--start-in", choices=("orca", "plain"), default="orca",
                     help="orca (default): in a new terminal tab inside Orca, so the server can send. "
                          "plain: without Orca; the read tools work, sending is off")

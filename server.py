@@ -92,12 +92,16 @@ class OrcaError(RuntimeError):
     kind "unreadable": orca ran, but its answer could not be read, so what it did is not known.
     kind "shape": orca said it succeeded, but a field this server relies on is missing or has another type."""
 
-    def __init__(self, public: str, detail: str = "", kind: str = "error", code: str = ""):
+    def __init__(self, public: str, detail: str = "", kind: str = "error", code: str = "", facts: str = ""):
         super().__init__(public)
         self.public = public
         self.detail = detail or public
         self.kind = kind
         self.code = code if isinstance(code, str) else ""
+        # What errors.log gets instead of `detail` when the call carried a text of the caller (a body, the
+        # owner's words, the values of a gated command): numbers and fixed words, never a text orca printed
+        # (it may repeat what it was given).
+        self.facts = facts or f"kind {kind}"
 
     @property
     def not_done(self) -> bool:
@@ -873,6 +877,10 @@ class Dedup:
     lock: there is no moment in which a call that just ended is neither "running" nor "done", so the same
     call arriving right then finds the result and is not run.
 
+    The lock of a call stays on the list for as long as one call holds it or waits for it. So when the first
+    call raises and a second one that waited runs in its place, a third one that arrives meanwhile waits for
+    the second on the same lock: the same call never runs twice at one time.
+
     This memory, like the counts of SendLimiter, lives in the process: a restart of the server empties it.
     (What must hold across a restart is kept in files: answered.jsonl for answer_item.)"""
 
@@ -880,7 +888,7 @@ class Dedup:
         self.window, self.keep = window, keep
         self._clock = clock
         self._done: dict[str, tuple[float, object]] = {}
-        self._running: dict[str, threading.Lock] = {}
+        self._running: dict[str, list] = {}         # key -> [the lock of the call, how many hold or wait]
         self._lock = threading.Lock()
 
     @staticmethod
@@ -890,31 +898,37 @@ class Dedup:
     def run(self, tool: str, args, fn):
         key = self.key(tool, args)
         with self._lock:
-            mine = self._running.setdefault(key, threading.Lock())
-        with mine:
-            with self._lock:
-                now = self._clock()
-                for k in [k for k, (at, _) in self._done.items() if now - at >= self.window]:
-                    del self._done[k]
-                seen = self._done.get(key)
-            if seen is not None:
-                again = _Out(str(seen[1]))
-                again.ok, again.note = getattr(seen[1], "ok", True), "repeat_not_run"
-                return again
-            try:
-                result = fn()
-            except BaseException:
+            mine = self._running.setdefault(key, [threading.Lock(), 0])
+            mine[1] += 1
+        try:
+            with mine[0]:
                 with self._lock:
-                    if self._running.get(key) is mine:
-                        del self._running[key]
-                raise
-            with self._lock:            # the result and the end of "running", in one step
-                while len(self._done) >= self.keep:
-                    del self._done[next(iter(self._done))]
-                self._done[key] = (self._clock(), result)
-                if self._running.get(key) is mine:
-                    del self._running[key]
-            return result
+                    now = self._clock()
+                    for k in [k for k, (at, _) in self._done.items() if now - at >= self.window]:
+                        del self._done[k]
+                    seen = self._done.get(key)
+                if seen is not None:
+                    again = _Out(str(seen[1]))
+                    again.ok, again.note = getattr(seen[1], "ok", True), "repeat_not_run"
+                    return again
+                result = fn()
+                with self._lock:            # the result and the end of "running", in one step
+                    while len(self._done) >= self.keep:
+                        del self._done[next(iter(self._done))]
+                    self._done[key] = (self._clock(), result)
+                    self._leave(key, mine)
+                    mine = None
+                return result
+        finally:
+            if mine is not None:
+                with self._lock:
+                    self._leave(key, mine)
+
+    def _leave(self, key: str, mine: list) -> None:
+        """(under self._lock) One call less holds or waits for the lock; the last one takes it off the list."""
+        mine[1] -= 1
+        if mine[1] <= 0 and self._running.get(key) is mine:
+            del self._running[key]
 
 
 DEDUP = Dedup()
@@ -1209,15 +1223,21 @@ ORCA_ERROR_TEXT = {
 UNKNOWN_ORCA_ERROR = "orca returned an error (the code is not one this server passes on)"
 
 
+_PLAIN_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,60}")
+
+
 def _orca_said_no(err) -> "OrcaError":
     """orca answered {"ok": false}. Only a code from ORCA_ERROR_TEXT is shown; the rest stays local."""
     if not isinstance(err, dict):
-        return OrcaError("orca returned an error (without an error object)", f"error is {type(err).__name__}")
+        return OrcaError("orca returned an error (without an error object)", f"error is {type(err).__name__}",
+                         facts="orca said it failed, without an error object")
     code = err.get("code")
     public = ORCA_ERROR_TEXT.get(code) if isinstance(code, str) else None
+    plain = code if isinstance(code, str) and _PLAIN_CODE_RE.fullmatch(code) else "(not a plain word)"
     return OrcaError(public or UNKNOWN_ORCA_ERROR,
                      f"code: {str(code)[:200]!r}; message: {str(err.get('message'))[:800]!r}",
-                     code=code if isinstance(code, str) else "")
+                     code=code if isinstance(code, str) else "",
+                     facts=f"orca said it failed; code: {plain}; message: {len(str(err.get('message')))} characters")
 
 
 def _redact(s: str) -> str:
@@ -1244,12 +1264,39 @@ def _log_error(tool: str, eid: str, detail: str) -> None:
         pass
 
 
+# The tools whose call carries a text of the caller to a command: a body, the owner's words, the values of
+# a line for the gate. When one of them fails, errors.log gets the kind of the failure, a code that is a
+# plain word, an exit code and lengths; never a text of the exception or of what the command printed.
+TEXT_TOOLS = frozenset({"ask_orchestrator", "answer_item", "answer_ticket", "orca_help", "orca_read",
+                        "orca_write", "orca_write_confirm"})
+
+
+def _error_detail(tool: str, e: BaseException) -> str:
+    """What errors.log keeps of a failure. Python writes the whole argument list into the text of a
+    TimeoutExpired, so that text is never used, for any tool."""
+    if isinstance(e, subprocess.TimeoutExpired):
+        return f"TimeoutExpired: the command did not end within {e.timeout} seconds"
+    if tool in TEXT_TOOLS:
+        if isinstance(e, (OrcaError, TicketError)):
+            return f"{type(e).__name__}: {e.facts}"
+        if isinstance(e, OSError):
+            return f"{type(e).__name__}: errno {e.errno}"
+        return type(e).__name__
+    return getattr(e, "detail", None) or f"{type(e).__name__}: {e}"
+
+
+def _no_arguments(e: subprocess.TimeoutExpired, what: str) -> subprocess.TimeoutExpired:
+    """The same time-out without the argument list and without what the command had printed (Python keeps
+    both in the exception). `what` is a fixed phrase. The callers raise it after their handler has ended:
+    raised inside the handler, it would carry the first exception along as its __context__."""
+    return subprocess.TimeoutExpired(what, e.timeout)
+
+
 def public_error(tool: str, e: BaseException) -> str:
     """A short message for Claude that never carries exception text (paths, user names, command lines).
     The full text is written to errors.log under the same error id."""
     eid = secrets.token_hex(4)
-    detail = getattr(e, "detail", None) or f"{type(e).__name__}: {e}"
-    _log_error(tool, eid, detail)
+    _log_error(tool, eid, _error_detail(tool, e))
     if isinstance(e, (OrcaError, TicketError)):
         public = e.public
     elif isinstance(e, subprocess.TimeoutExpired):
@@ -1541,12 +1588,19 @@ def _clean_env() -> dict:
 def run_orca(args: list[str]) -> dict:
     check_allowed(args)
     # Call with an argument list (shell=False). No command string is ever built.
-    p = subprocess.run(
-        [str(CFG.orca_path), *args],
-        capture_output=True, encoding="utf-8", errors="replace",
-        timeout=TIMEOUT_SEC, shell=False, env=_clean_env(),
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    late = None
+    try:
+        p = subprocess.run(
+            [str(CFG.orca_path), *args],
+            capture_output=True, encoding="utf-8", errors="replace",
+            timeout=TIMEOUT_SEC, shell=False, env=_clean_env(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired as e:
+        # (the first two arguments of every allowed shape are fixed command words)
+        late = _no_arguments(e, "orca " + " ".join(args[:2]))
+    if late is not None:
+        raise late
     try:
         data = json.loads(p.stdout)
     except (ValueError, RecursionError):
@@ -1556,14 +1610,18 @@ def run_orca(args: list[str]) -> dict:
     if not isinstance(data, dict):
         raise OrcaError(f"could not read orca's output (exit code {p.returncode})",
                         f"exit {p.returncode}; stdout: {p.stdout[:500]!r}; stderr: {p.stderr[:500]!r}",
-                        kind="unreadable")
+                        kind="unreadable",
+                        facts=f"unreadable output; exit {p.returncode}; stdout: {len(p.stdout)} characters; "
+                              f"stderr: {len(p.stderr)} characters")
     ok = data.get("ok")
     if ok is not True and ok is not False:
         # Only a plain true or false counts. Anything else (no "ok" at all, a word, a number) does not say
         # whether orca did what it was asked, so it is neither treated as a success nor as a failure.
         raise OrcaError("orca's answer did not say whether it worked",
                         f"exit {p.returncode}; ok is {type(ok).__name__}; keys of the answer: {sorted(data)}",
-                        kind="unreadable")
+                        kind="unreadable",
+                        facts=f"the answer did not say whether it worked; exit {p.returncode}; ok is "
+                              f"{type(ok).__name__}; {len(data)} keys")
     if ok is False:
         raise _orca_said_no(data.get("error"))
     result = data.get("result")
@@ -1787,9 +1845,52 @@ def _summ_item(i: dict) -> dict:
     return out
 
 
+def _as_text(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False, indent=1)
+
+
+def _fits(obj) -> bool:
+    return len(_as_text(obj)) <= OUTPUT_MAX
+
+
+TOO_LONG = "the result would be too long"
+
+
 def _fit(obj) -> str:
-    s = json.dumps(obj, ensure_ascii=False, indent=1)
-    return s if len(s) <= OUTPUT_MAX else s[:OUTPUT_MAX] + "\n...(too long, cut here)"
+    """The result as JSON, at most OUTPUT_MAX characters. The tools whose results can grow leave out whole
+    entries before they come here (_shrink, _take_replies) and say how many. What is still too long is
+    returned as an object that says so and holds the start as one text: never as JSON cut in the middle."""
+    s = _as_text(obj)
+    if len(s) <= OUTPUT_MAX:
+        return s
+    room = OUTPUT_MAX - 1000
+    while True:
+        cut = _as_text({"tooLong": True,
+                        "note": (f"The result was longer than {OUTPUT_MAX} characters. \"start\" is its "
+                                 f"beginning as text and is not complete: counts and entries may be missing. "
+                                 f"Say so to the user."),
+                        "start": s[:room]})
+        if len(cut) <= OUTPUT_MAX or room <= 0:
+            return cut
+        room -= 1000
+
+
+def _shrink(out: dict, lists: dict) -> None:
+    """Make `out` fit by leaving out entries from the end of its lists (`lists`: a name -> a list inside
+    `out`), the longest list first. What was computed before (counts, errors, next steps) stays, and
+    out["truncated"]["tooLong"] says how many entries of which list are not shown."""
+    if _fits(out):
+        return
+    dropped: dict = {}
+    note = out.get("truncated") if isinstance(out.get("truncated"), dict) else {}
+    note["tooLong"] = {"why": TOO_LONG, "notShown": dropped}
+    out["truncated"] = note
+    while not _fits(out):
+        name = max((n for n in lists if lists[n]), key=lambda n: len(_as_text(lists[n])), default=None)
+        if name is None:
+            return
+        lists[name].pop()
+        dropped[name] = dropped.get(name, 0) + 1
 
 
 class _Out(str):
@@ -2040,6 +2141,12 @@ def do_list_needs_you(bot: str = "", only_new: bool = False, limit: int = 0, ord
             "couldNotRead": failed}}
     out["truncated"] = cut or False
     out["errors"] = errors
+    # Too long for one result: whole entries are left out from the end of the lists, the counts stay, and
+    # "truncated" says how many of which list are not shown (narrow the call with bot, limit or only_new).
+    parts = {f"items of {b}": found for b, found in items.items() if isinstance(found, list)}
+    parts.update({f"snoozed of {b}": found for b, found in snoozed.items()})
+    parts.update({name: out[name] for name in ("cards", "waitingOther", "tickets") if isinstance(out.get(name), list)})
+    _shrink(out, parts)
     return _out(out, ok=not failed, note="list_failed" if failed else "")
 
 
@@ -2091,12 +2198,15 @@ def do_show_item(bot: str, number, compare_a: int = 0, compare_b: int = 0, decis
     return _fit(shown)
 
 
-def _load_sent() -> list[dict]:
+def _load_sent(keep: "int | None" = SENT_KEEP) -> list[dict]:
+    """What was sent, oldest first: the last `keep` of them, or all with keep=None. A line of the file ends
+    with "\n" and with nothing else: a subject may hold a character that str.splitlines() takes for the end
+    of a line (U+2028, U+2029, U+0085), and json.dumps(ensure_ascii=False) writes those as they are."""
     sf = CFG.sent_file
     if not sf.exists():
         return []
     out = []
-    for line in sf.read_text(encoding="utf-8").splitlines():
+    for line in sf.read_text(encoding="utf-8").split("\n"):
         try:
             d = json.loads(line)
         except json.JSONDecodeError:
@@ -2104,7 +2214,17 @@ def _load_sent() -> list[dict]:
         if (isinstance(d, dict) and _MSG_ID_RE.fullmatch(str(d.get("id", "")))
                 and _is_inbox(str(d.get("handle", "")))):
             out.append(d)
-    return out[-SENT_KEEP:]
+    return out if keep is None else out[-keep:]
+
+
+NOT_FOLLOWED = ("cannot be followed: right after this was sent, the terminal of this server was not bound to "
+                "its Run, so a reply may have arrived somewhere else (this does not mean there is no reply)")
+
+
+def _not_followed(d: dict) -> bool:
+    """True for a letter that orca accepted while the binding to the Run could not be seen right after
+    ("accepted_untracked"): finding no reply to it says nothing."""
+    return d.get("untracked") == "binding"
 
 
 def _is_inbox(name: str) -> bool:
@@ -2220,9 +2340,70 @@ def _mark_heard(replies) -> None:
         pass
 
 
+MORE_REPLIES = ("Not every reply fitted into this result. The replies that are not here were not marked as "
+                "returned: call read_replies(only_unheard=true) again to get them, until \"more\" is gone.")
+
+
+def _take_replies(res: dict, rows: list, key: str = "questions") -> list:
+    """Fill res[key] with as many of `rows` as fit, in their order, and return the replies that were put in:
+    only those are marked as returned. A row is (the head of a question, its replies or a text that says
+    why there are none). What did not fit is counted under res["more"]; nothing is cut in the middle,
+    except a single reply that is too long for a result by itself (its body is shortened, "bodyCut")."""
+    out: list = []
+    res[key] = out
+    more = {"questions": 10 ** 6, "replies": 10 ** 6, "nextSteps": MORE_REPLIES}
+    res["more"] = more                          # (room for it is kept while filling)
+    taken: list = []
+    left_q = left_r = 0
+    full = False
+    for head, found in rows:
+        if full:
+            left_q += 1
+            left_r += len(found) if isinstance(found, list) else 0
+            continue
+        if not isinstance(found, list):
+            out.append({**head, "replies": found})
+            if not _fits(res):
+                out.pop()
+                full, left_q = True, left_q + 1
+            continue
+        entry = {**head, "replies": [], "moreReplies": 10 ** 6}
+        out.append(entry)
+        for n, r in enumerate(found):
+            entry["replies"].append(r)
+            if _fits(res):
+                taken.append(r)
+                continue
+            entry["replies"].pop()
+            if not taken and isinstance(r.get("body"), str):
+                # the first reply of all is too long by itself: it would never be returned
+                short = dict(r, bodyCut=True)
+                entry["replies"].append(short)
+                while not _fits(res) and short["body"]:
+                    short["body"] = short["body"][:len(short["body"]) // 2]
+                taken.append(r)
+                n += 1
+            full, left_r = True, left_r + len(found) - n
+            break
+        rest = len(found) - len(entry["replies"])
+        if not entry["replies"]:
+            out.pop()
+            left_q += 1
+        elif rest:
+            entry["moreReplies"] = rest
+        else:
+            del entry["moreReplies"]
+    if left_q or left_r:
+        more["questions"], more["replies"] = left_q, left_r
+    else:
+        del res["more"]
+    return taken
+
+
 def do_read_replies(only_unheard: bool = False) -> str:
     """The replies to what was sent. With only_unheard, only the replies no earlier read_replies or
-    wait_reply returned (and the questions that have such a reply)."""
+    wait_reply returned (and the questions that have such a reply). A result holds what fits; only the
+    replies that are in it are marked as returned."""
     if not isinstance(only_unheard, bool):
         raise Refused("only_unheard must be true or false")
     sent = _load_sent()
@@ -2231,22 +2412,26 @@ def do_read_replies(only_unheard: bool = False) -> str:
     replies, errors, unread = _collect_replies(sent)
     if only_unheard:
         heard = set(extras.heard_load(CFG.heard_file))
-        out = []
+        rows = []
         for d in reversed(sent):
             fresh = [r for r in replies[d["id"]] if r.get("replyId") not in heard]
             if fresh:
-                out.append({"questionId": d["id"], "sentAt": d.get("at"), "replies": fresh})
-        res = {"questions": out, "onlyUnheard": True,
-               "withoutReply": sum(1 for d in sent if not replies[d["id"]] and d["handle"] not in unread),
-               "couldNotCheck": sum(1 for d in sent if d["handle"] in unread)}
+                rows.append(({"questionId": d["id"], "sentAt": d.get("at")}, fresh))
+        res = {"questions": [], "onlyUnheard": True,
+               "withoutReply": sum(1 for d in sent if not replies[d["id"]] and d["handle"] not in unread
+                                   and not _not_followed(d)),
+               "couldNotCheck": sum(1 for d in sent if d["handle"] in unread),
+               "cannotFollow": sum(1 for d in sent if not replies[d["id"]] and d["handle"] not in unread
+                                   and _not_followed(d))}
     else:
-        out = [{"questionId": d["id"], "sentAt": d.get("at"),
-                "replies": replies[d["id"]] or (INBOX_UNREAD if d["handle"] in unread else "no reply yet")}
-               for d in reversed(sent)]
-        res = {"questions": out}
+        rows = [({"questionId": d["id"], "sentAt": d.get("at")},
+                 replies[d["id"]] or (INBOX_UNREAD if d["handle"] in unread else
+                                      NOT_FOLLOWED if _not_followed(d) else "no reply yet"))
+                for d in reversed(sent)]
+        res = {"questions": []}
     if errors:
         res["errors"] = errors
-    _mark_heard([r for q in out if isinstance(q["replies"], list) for r in q["replies"]])
+    _mark_heard(_take_replies(res, rows))
     return _out(res, ok=not unread, note="inbox_failed" if unread else "")
 
 
@@ -2435,19 +2620,23 @@ def _send(tool: str, to: str, args: list, inbox: str, more: dict | None = None) 
     if not isinstance(qid, str) or not _MSG_ID_RE.fullmatch(qid):
         log_write(tool, command, flags, "done")
         _log_error(tool, "no-id", "orca accepted the message but returned no usable message id; "
-                   f"result keys: {sorted(r)}")
+                   f"the result has {len(r)} keys")
         return _send_untracked(to, "", "orca returned no question id", "untracked_no_id")
     log_write(tool, command, flags, "done", [qid])
+    # The binding was looked at before the send; the send itself is another call of orca, and Orca decides
+    # at that moment where the reply will go. When the terminal is not bound to the Run right after the
+    # send (another terminal took the Run, or it cannot be seen), this server does not say that it can
+    # follow the reply, and writes that into the sent list with the letter: read_replies still looks in
+    # that inbox, and every tool that finds no reply there says "cannot be followed", never "no reply".
+    # (A binding that changed during the send and was back right after it is not seen by this.)
+    lost = inbox.startswith("run:") and not _still_bound(inbox)
     try:
-        _remember_sent(qid, inbox, {"tool": tool, "to": to, **(more or {})})
+        _remember_sent(qid, inbox, {"tool": tool, "to": to, **(more or {}),
+                                    **({"untracked": "binding"} if lost else {})})
     except (OSError, ValueError) as e:
         why = "the sent list could not be written; " + public_error(tool, e)
         return _send_untracked(to, qid, why, "untracked_not_saved")
-    if inbox.startswith("run:") and not _still_bound(inbox):
-        # The binding was looked at before the send; the send itself is another call of orca, and Orca
-        # decides at that moment where the reply will go. When the terminal is not bound to the Run right
-        # after the send (another terminal took the Run, or it cannot be seen), this server does not say
-        # that it can follow the reply. The question stays in the sent list: read_replies still looks.
+    if lost:
         return _send_untracked(to, qid, "the terminal of this server was not bound to its Run right after "
                                "the send, so the reply may arrive somewhere else", "untracked_binding")
     return _fit({
@@ -2466,37 +2655,71 @@ def _pending_ask(to: str):
     sent to the same bot in the last PENDING_HOURS hours has no reply yet (or its inbox could not be read).
     None when there is no such request. Reads the inbox only; sends, withdraws and merges nothing."""
     now = _local_now()
-    sent = _load_sent()
+    everything = _load_sent(None)       # the whole list: the last SENT_KEEP lines may all be for other bots
     mine = []
-    for d in sent:
+    for d in everything:
         at = extras.parse_time(d.get("at"))
         if (d.get("tool") == "ask_orchestrator" and d.get("to") == to and at is not None
                 and now - at <= _dt.timedelta(hours=PENDING_HOURS)):
             mine.append(d)
     if not mine:
         return None
+    ids = {d["id"] for d in mine}
+    sent = [d for n, d in enumerate(everything) if n >= len(everything) - SENT_KEEP or d["id"] in ids]
     replies, _errors, unread = _collect_replies(sent, {d["handle"] for d in mine})
     open_ones = [d for d in mine if d["handle"] in unread or not replies[d["id"]]]
     if not open_ones:
         return None
     newest = open_ones[-1]
     unknown = newest["handle"] in unread
+    lost = not unknown and _not_followed(newest)
     subject = newest.get("subject")
     others = [name for name in ("read_replies", "progress") if name in tools_on()]
     return _out({
         "sent": False, "status": "held", "to": f"bot:{to}",
         "reason": ("an earlier request to this bot could not be checked for a reply (reading the Orca inbox "
-                   "failed)" if unknown else "an earlier request to this bot has no reply yet"),
+                   "failed)" if unknown else
+                   "the reply to an earlier request to this bot cannot be followed from here" if lost else
+                   "an earlier request to this bot has no reply yet"),
         "pending": {"questionId": newest["id"], "sentAt": newest.get("at"),
                     "subject": one_line(subject, SUBJECT_MAX) if isinstance(subject, str) else None,
-                    "reply": INBOX_UNREAD if unknown else "no reply yet"},
+                    "reply": INBOX_UNREAD if unknown else NOT_FOLLOWED if lost else "no reply yet"},
         "pendingCount": len(open_ones),
         "nextSteps": (f"Nothing was sent. Tell the user that an earlier request to {to} is still open: its "
                       f"subject and when it was sent (see \"pending\"). Ask which they want: hear how the "
                       f"earlier one stands ({' or '.join(others)}), or send this one as a new request. Only "
                       f"when the user says to send it as new: call ask_orchestrator again with the same "
-                      f"arguments and confirm_new=true. Do not withdraw, merge or send anything by yourself."),
+                      f"arguments and confirm_new=true (confirm_new passes only the very request that was "
+                      f"held: other words or another bot are held again). Do not withdraw, merge or send "
+                      f"anything by yourself."),
     }, ok=True, note="held")
+
+
+# The requests that were held back (a digest of the arguments -> when), so that confirm_new=true lets through
+# only a request the user was asked about. In memory: after a restart a request is held once more.
+_HELD: dict = {}
+_HELD_LOCK = threading.Lock()
+HELD_KEEP = 200
+
+
+def _was_held(digest: str, forget: bool = False) -> bool:
+    limit = _dt.timedelta(hours=PENDING_HOURS)
+    with _HELD_LOCK:
+        now = _local_now()
+        for k in [k for k, at in _HELD.items() if now - at > limit]:
+            del _HELD[k]
+        found = digest in _HELD
+        if forget:
+            _HELD.pop(digest, None)
+        return found
+
+
+def _note_held(digest: str) -> None:
+    with _HELD_LOCK:
+        _HELD.pop(digest, None)
+        while len(_HELD) >= HELD_KEEP:
+            del _HELD[next(iter(_HELD))]
+        _HELD[digest] = _local_now()
 
 
 def do_ask_orchestrator(subject: str = "", body: str = "", bot: str = "", chat: str = "", kind: str = "",
@@ -2506,7 +2729,8 @@ def do_ask_orchestrator(subject: str = "", body: str = "", bot: str = "", chat: 
 
     `preset` names a request of the settings (the owner wrote it there); it is sent like any other request,
     with the first line that says an AI sent it. With check_pending_before_ask, a request to a bot that
-    still owes a reply to an earlier one is held back once (see _pending_ask) unless `confirm_new` is true."""
+    still owes a reply to an earlier one is held back (see _pending_ask). `confirm_new` lets through the
+    request that was held, with the same bot and the same words, and no other."""
     if not isinstance(preset, str) or not isinstance(confirm_new, bool):
         raise Refused("preset must be a string and confirm_new must be true or false. Nothing was sent")
     if preset:
@@ -2524,13 +2748,18 @@ def do_ask_orchestrator(subject: str = "", body: str = "", bot: str = "", chat: 
     more = {}
     if CFG.check_pending_before_ask:
         more["subject"] = args[args.index("--subject") + 1]
-        if not confirm_new:
+        digest = Dedup.key("held", args)
+        if not (confirm_new and _was_held(digest)):
             held = _pending_ask(to)
             if held is not None:
+                _note_held(digest)
                 return held
 
     def go():
-        return _send("ask_orchestrator", to, args, reply_inbox(), more)
+        out = _send("ask_orchestrator", to, args, reply_inbox(), more)
+        if CFG.check_pending_before_ask:
+            _was_held(digest, forget=True)      # it went out (or may have): the next one is looked at afresh
+        return out
     return DEDUP.run("ask_orchestrator", args, go)
 
 
@@ -2587,6 +2816,11 @@ class Answered:
     sends are counted. A question whose last line is "carried" gets no second answer from here. When the
     record cannot be read or written, nothing is sent.
 
+    "carried" is a reservation: it is written before the send, so that a question is never answered twice,
+    and it stays also when it is not known whether the message arrived. What became of the send is a line
+    of its own ("outcome": accepted, accepted_untracked or unknown), written after it. It changes nothing
+    about the reservation; my_answers reads it, and says "not recorded" for a reservation without one.
+
     A record that does not look like one this server wrote is never read as "nothing was answered yet": an
     empty file, a blank line, a key of another form, a step that cannot follow the one before. The first
     line of the file says that the record was made ("made"), and a second file, answered.made, is written
@@ -2623,8 +2857,14 @@ class Answered:
             step, key = rec.get("step"), rec.get("key")
             if step == "made" and n == 1 and key is None:
                 continue
-            if step not in ("carried", "not_sent") or not isinstance(key, str) or not _QUESTION_KEY_RE.fullmatch(key):
+            if step not in ("carried", "not_sent", "outcome") or not isinstance(key, str) \
+                    or not _QUESTION_KEY_RE.fullmatch(key):
                 raise ValueError(f"line {n} of answered.jsonl is not a record of this server")
+            if step == "outcome":
+                if key not in taken or rec.get("delivery") not in DELIVERIES:
+                    raise ValueError(f"line {n} of answered.jsonl cannot follow the lines before it")
+                taken[key] = {**taken[key], "delivery": rec["delivery"]}
+                continue
             if (step == "carried") == (key in taken):
                 # "carried" for a question that is taken, or "not_sent" for one that is not
                 raise ValueError(f"line {n} of answered.jsonl cannot follow the lines before it")
@@ -2636,10 +2876,21 @@ class Answered:
             self.made_file().write_text(_now() + "\n", encoding="utf-8", newline="\n")
         return taken
 
-    def _write(self, step: str, key: str, bot: str, number) -> None:
+    def _write(self, step: str, key: str, bot: str, number, **more) -> None:
         CFG.state_path.mkdir(parents=True, exist_ok=True)
         _append_line(CFG.answered_file, {"at": _now(), "step": step, "key": key,
-                                         "bot": bot, "item": number})
+                                         "bot": bot, "item": number, **more})
+
+    def outcome(self, key: str, bot: str, number, delivery: str) -> None:
+        """What became of the send of a reserved question. A line that cannot be written stops nothing: the
+        reservation stands, and my_answers says that the delivery is not recorded."""
+        if delivery not in DELIVERIES:
+            return
+        with self._lock:
+            try:
+                self._write("outcome", key, bot, number, delivery=delivery)
+            except OSError as e:
+                _log_error("answer_item", "answered-outcome-not-written", _error_detail("answer_item", e))
 
     def take(self, key: str, bot: str, number) -> None:
         with self._lock:
@@ -2675,8 +2926,18 @@ class Answered:
             try:
                 self._write("not_sent", key, bot, number)
             except OSError as e:
-                _log_error("answer_item", "answered-not-given-back", f"{type(e).__name__}: {e}")
+                _log_error("answer_item", "answered-not-given-back", _error_detail("answer_item", e))
 
+
+# What became of the send of a carried answer, as _send says it ("status").
+DELIVERIES = ("accepted", "accepted_untracked", "unknown")
+DELIVERY_SAYS = {
+    "accepted": "accepted by orca",
+    "accepted_untracked": "accepted by orca, but the reply cannot be followed from here",
+    "unknown": "not known: orca gave no clear answer when this was sent, so it may or may not have arrived",
+    None: ("not recorded: this line only says that the question was reserved for one answer, so that it is "
+           "not sent twice; whether the message arrived was not written down"),
+}
 
 ANSWERED = Answered()
 
@@ -2730,11 +2991,17 @@ def do_answer_item(bot: str, number, words: str, question_key: str = "", choice:
     def go():
         ANSWERED.take(question_key, bot, item["number"])
         try:
-            return _send("answer_item", bot, args, reply_inbox(), more)
+            out = _send("answer_item", bot, args, reply_inbox(), more)
         except (Refused, OrcaError) + NOT_STARTED:
             # (_send raises only when the message certainly was not sent)
             ANSWERED.give_back(question_key, bot, item["number"])
             raise
+        try:
+            status = json.loads(str(out)).get("status")
+        except (ValueError, AttributeError):
+            status = None
+        ANSWERED.outcome(question_key, bot, item["number"], status)
+        return out
     return DEDUP.run("answer_item", args, go)
 
 
@@ -2746,6 +3013,8 @@ PROGRESS_NOTE = ("\"replies\" says whether the bot wrote back. The events after 
                  "say that something moved; they do not say that the answer or the request was used. Tell "
                  "the user what is seen here and do not conclude more.")
 CATCH_LIST_MAX = 10
+CATCH_CHECK_MAX = 20        # how many items that left a full page catch_up reads one by one, per call
+CATCH_TRIES = 3             # how often catch_up makes its result again when another call moved the mark
 MY_ANSWERS_MAX = 50
 
 
@@ -2834,7 +3103,8 @@ def do_progress(question_id: str = "", bot: str = "", number=0) -> str:
         to = d.get("to") if isinstance(d.get("to"), str) else None
         tool = d.get("tool") if d.get("tool") in ("ask_orchestrator", "answer_item") else None
         out["question"] = {"questionId": d["id"], "sentAt": d.get("at"), "sentWith": tool, "to": to,
-                           "replies": INBOX_UNREAD if unread else len(found)}
+                           "replies": (INBOX_UNREAD if unread else
+                                       NOT_FOLLOWED if not found and _not_followed(d) else len(found))}
         if found:
             out["question"]["lastReplyAt"] = found[-1].get("at")
         failed = bool(unread)
@@ -2874,10 +3144,10 @@ def do_catch_up(peek: bool = False, stopped_at_bot: str = "", stopped_at_number=
         if peek:
             raise Refused("peek moves nothing, so it cannot remember a place: call without peek")
         place = extras.item_id(stopped_at_bot, int(build_show(stopped_at_number)[3]))
-    now_dt, now = _local_now(), _now()
-    before = extras.caught_load(CFG.caught_file)
-    current, summaries, failed_bots, errors = {}, {}, [], []
-    cut = {}
+    now_dt = _local_now()
+    now = now_dt.isoformat(timespec="seconds")
+    current, summaries, failed_bots, base_errors = {}, {}, [], []
+    base_cut: dict = {}
     for bot in CFG.bot_list:
         try:
             found = _list_items(run_orca(build_list(bot)), bot)
@@ -2886,110 +3156,215 @@ def do_catch_up(peek: bool = False, stopped_at_bot: str = "", stopped_at_number=
                 current[key] = {"event": _item_event(i), "status": i["status"]}
                 summaries[key] = _summ_item(i)
             if len(found) >= LIST_PAGE:
-                cut.setdefault("items", []).append(bot)
+                base_cut.setdefault("items", []).append(bot)
         except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
             failed_bots.append(bot)
-            errors.append(f"{bot}: {public_error('catch_up', e)}")
+            base_errors.append(f"{bot}: {public_error('catch_up', e)}")
+    # A bot whose list came back full: orca returns one page, so an item that is not in it may still wait
+    # (newer items pushed it out). Such an item is read by itself before anything is said about it.
+    full = set(base_cut.get("items", []))
+    reply_part = None
 
     def bot_of(key: str) -> str:
         return key.rsplit("#", 1)[0]
 
-    out: dict = {"asOf": now, "since": before["at"] if before else None}
-    if before is None:
-        out["firstTime"] = ("there is no earlier call to compare with" + (
-            "" if peek else ": this call set the mark, and the next one reports what changed after it"))
-        new, changed, gone = [], [], []
-    else:
-        old = before["items"]
-        new = [k for k in current if k not in old]
-        changed = [k for k in current if k in old and current[k]["event"] and current[k]["event"] != old[k]["event"]]
-        gone = [k for k in old if k not in current and bot_of(k) in CFG.bot_list and bot_of(k) not in failed_bots]
-
-    def listed(name: str, keys: list) -> None:
-        out[name] = [summaries[k] for k in keys[:CATCH_LIST_MAX]]
-        if len(keys) > CATCH_LIST_MAX:
-            cut[name] = f"{len(keys) - CATCH_LIST_MAX} more not shown"
-
-    listed("new", new)
-    listed("questionChanged", changed)
-    out["gone"] = []
-    for k in gone[:CATCH_LIST_MAX]:
-        bot, _, num = k.rpartition("#")
-        one = {"bot": bot, "number": int(num) if num.isdigit() else num}
+    def beyond(bot: str, number, errors: list):
+        """An item that is not in the page of its bot: (True, its event, its status, its title) when it
+        still waits, (False, ...) when it does not, (None, ...) when that could not be seen."""
         try:
-            item, _events = _read_item(bot, num)
-            one["title"] = _text(item.get("title"), 500, "an item's title")
-            one["now"] = item["status"]
+            item, _events = _read_item(bot, number)
         except Refused:
-            one["now"] = "not readable from here any more"
+            return False, "", "not readable from here any more", None
         except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
-            one["now"] = "could not be read"
             errors.append(f"{bot}: {public_error('catch_up', e)}")
-        out["gone"].append(one)
-    if len(gone) > CATCH_LIST_MAX:
-        cut["gone"] = f"{len(gone) - CATCH_LIST_MAX} more not shown"
-    unheard = {"count": 0, "list": []}
-    sent = _load_sent()
-    if sent:
-        replies, reply_errors, unread = _collect_replies(sent)
-        heard = set(extras.heard_load(CFG.heard_file))
-        fresh = [(d["id"], r) for d in sent for r in replies[d["id"]] if r.get("replyId") not in heard]
-        unheard = {"count": len(fresh),
-                   "list": [{"questionId": qid, "from": r.get("from"), "subject": r.get("subject"), "at": r.get("at")}
-                            for qid, r in fresh[:CATCH_LIST_MAX]]}
-        if unread:
-            unheard["couldNotCheck"] = INBOX_UNREAD
-            errors += reply_errors
-    out["unheardReplies"] = unheard
-    longest = sorted(summaries.values(), key=lambda x: x["lastActivityAt"] or 0)[:3]
-    out["longestWaiting"] = [{k: one[k] for k in ("bot", "number", "title", "status", "lastActivityAt")}
-                             for one in longest]
-    out["counts"] = {"new": len(new), "questionChanged": len(changed), "gone": len(gone),
-                     "unheardReplies": unheard["count"], "waitingNow": len(current),
-                     "couldNotRead": len(failed_bots) + (1 if "couldNotCheck" in unheard else 0)}
-    if CFG.enable_snooze:
-        marks = extras.snooze_load(CFG.snoozed_file, now_dt)
-        out["counts"]["snoozed"] = sum(1 for k, v in current.items()
-                                       if k in marks and extras.is_snoozed(marks[k], v["event"]))
-    mark = before.get("bookmark") if before else None
-    if place is not None:
-        if place in current:
-            mark = {"bot": stopped_at_bot, "number": int(place.rsplit("#", 1)[1]),
-                    "event": current[place]["event"], "at": now}
-            out["stoppedAt"] = {"bot": mark["bot"], "number": mark["number"], "remembered": True}
+            return None, "", "could not be read", None
+        title = _text(item.get("title"), 500, "an item's title")
+        waits = item["status"].replace("-", "_") in OPEN_STATUSES
+        return waits, _item_event(item) if waits else "", item["status"], title
+
+    def build(before):
+        """The result against `before` (what the mark holds), and the record that moves the mark."""
+        nonlocal reply_part
+        errors = list(base_errors)
+        cut = {k: list(v) for k, v in base_cut.items()}
+        out: dict = {"asOf": now, "since": before["at"] if before else None}
+        still: dict = {}                # not in the page, read by itself: still waits
+        untold: dict = {}               # not in the page, and not read: nothing is said, the record keeps it
+        gone, gone_rows, beyond_rows = [], [], []
+        if before is None:
+            out["firstTime"] = ("there is no earlier call to compare with" + (
+                "" if peek else ": this call set the mark, and the next one reports what changed after it"))
+            new, changed = [], []
         else:
-            out["stoppedAt"] = {"remembered": False,
-                                "why": "that item is not in the list of what waits right now"}
-    elif mark is not None and extras.bookmark_alive(mark, now_dt):
-        key = extras.item_id(mark["bot"], mark["number"])
-        if mark["bot"] in failed_bots or mark["bot"] not in CFG.bot_list:
-            state = "could not be read"
-        elif key not in current:
-            state = "gone from the list"
-        elif current[key]["event"] == mark["event"]:
-            state = "same question"
-        else:
-            state = "the question changed: read it again from the start"
-        out["resume"] = {"bot": mark["bot"], "number": mark["number"], "question": state, "stoppedAt": mark["at"]}
-    out["truncated"] = cut or False
-    out["errors"] = errors
-    moved = False
-    if not peek:
+            old = before["items"]
+            new = [k for k in current if k not in old]
+            changed = [k for k in current
+                       if k in old and current[k]["event"] and current[k]["event"] != old[k]["event"]]
+            checked = 0
+            for k in old:
+                if k in current or bot_of(k) not in CFG.bot_list or bot_of(k) in failed_bots:
+                    continue
+                bot, _, num = k.rpartition("#")
+                row = {"bot": bot, "number": int(num) if num.isdigit() else num}
+                if bot not in full:
+                    gone.append(k)                      # the whole list was read, and it is not in it
+                    if len(gone_rows) < CATCH_LIST_MAX:
+                        waits, _event, state, title = beyond(bot, num, errors)
+                        if title is not None:
+                            row["title"] = title
+                        row["now"] = state
+                        gone_rows.append(row)
+                    continue
+                if checked >= CATCH_CHECK_MAX:
+                    untold[k] = old[k]
+                    continue
+                checked += 1
+                waits, event, state, title = beyond(bot, num, errors)
+                if waits is None:
+                    untold[k] = old[k]
+                    continue
+                if title is not None:
+                    row["title"] = title
+                row["now"] = state
+                if waits:
+                    still[k] = {"event": event, "status": state}
+                    row["question"] = ("same question" if event == old[k]["event"] else
+                                       "the question changed: read it again from the start")
+                    beyond_rows.append(row)
+                else:
+                    gone.append(k)
+                    if len(gone_rows) < CATCH_LIST_MAX:
+                        gone_rows.append(row)
+
+        def listed(name: str, keys: list) -> None:
+            out[name] = [summaries[k] for k in keys[:CATCH_LIST_MAX]]
+            if len(keys) > CATCH_LIST_MAX:
+                cut[name] = f"{len(keys) - CATCH_LIST_MAX} more not shown"
+
+        listed("new", new)
+        listed("questionChanged", changed)
+        out["gone"] = gone_rows
+        if len(gone) > len(gone_rows):
+            cut["gone"] = f"{len(gone) - len(gone_rows)} more not shown"
+        if full:
+            # (only when a list came back full) the items of before that are not in that page
+            out["beyondList"] = beyond_rows[:CATCH_LIST_MAX]
+            if len(beyond_rows) > CATCH_LIST_MAX:
+                cut["beyondList"] = f"{len(beyond_rows) - CATCH_LIST_MAX} more not shown"
+        if reply_part is None:
+            unheard = {"count": 0, "list": []}
+            reply_errors: list = []
+            sent = _load_sent()
+            if sent:
+                replies, reply_errors, unread = _collect_replies(sent)
+                heard = set(extras.heard_load(CFG.heard_file))
+                fresh = [(d["id"], r) for d in sent for r in replies[d["id"]] if r.get("replyId") not in heard]
+                unheard = {"count": len(fresh),
+                           "list": [{"questionId": qid, "from": r.get("from"), "subject": r.get("subject"),
+                                     "at": r.get("at")} for qid, r in fresh[:CATCH_LIST_MAX]]}
+                if unread:
+                    unheard["couldNotCheck"] = INBOX_UNREAD
+                else:
+                    reply_errors = []
+            reply_part = (unheard, reply_errors)
+        unheard = {**reply_part[0], "list": list(reply_part[0]["list"])}
+        errors += reply_part[1]
+        out["unheardReplies"] = unheard
+        longest = sorted(summaries.values(), key=lambda x: x["lastActivityAt"] or 0)[:3]
+        out["longestWaiting"] = [{k: one[k] for k in ("bot", "number", "title", "status", "lastActivityAt")}
+                                 for one in longest]
+        out["counts"] = {"new": len(new), "questionChanged": len(changed), "gone": len(gone),
+                         "unheardReplies": unheard["count"], "waitingNow": len(current),
+                         "couldNotRead": len(failed_bots) + (1 if "couldNotCheck" in unheard else 0)}
+        if full:
+            out["counts"]["stillWaitingBeyondList"] = len(still)
+            out["counts"]["couldNotTell"] = len(untold)
+        if CFG.enable_snooze:
+            marks = extras.snooze_load(CFG.snoozed_file, now_dt)
+            out["counts"]["snoozed"] = sum(1 for k, v in current.items()
+                                           if k in marks and extras.is_snoozed(marks[k], v["event"]))
+        mark = before.get("bookmark") if before else None
+        if place is not None:
+            number = int(place.rsplit("#", 1)[1])
+            event = current[place]["event"] if place in current else None
+            if event is None and stopped_at_bot in full:
+                waits, seen, _state, _title = (True, still[place]["event"], "", "") if place in still else \
+                    beyond(stopped_at_bot, number, errors)
+                event = seen if waits else None
+            if event is not None:
+                mark = {"bot": stopped_at_bot, "number": number, "event": event, "at": now}
+                out["stoppedAt"] = {"bot": mark["bot"], "number": mark["number"], "remembered": True}
+            else:
+                out["stoppedAt"] = {"remembered": False,
+                                    "why": "that item is not in the list of what waits right now"}
+        elif mark is not None and extras.bookmark_alive(mark, now_dt):
+            key = extras.item_id(mark["bot"], mark["number"])
+            if mark["bot"] in failed_bots or mark["bot"] not in CFG.bot_list:
+                state = "could not be read"
+            elif key in current or key in still:
+                event = (current.get(key) or still[key])["event"]
+                state = ("same question" if event == mark["event"] else
+                         "the question changed: read it again from the start")
+            elif mark["bot"] in full:
+                waits, event, _state, _title = beyond(mark["bot"], mark["number"], errors)
+                state = ("could not be read" if waits is None else "gone from the list" if not waits else
+                         "same question" if event == mark["event"] else
+                         "the question changed: read it again from the start")
+            else:
+                state = "gone from the list"
+            out["resume"] = {"bot": mark["bot"], "number": mark["number"], "question": state,
+                             "stoppedAt": mark["at"]}
+        out["truncated"] = cut or False
+        out["errors"] = errors
         keep = dict(current)
         if before:
             keep.update({k: v for k, v in before["items"].items() if bot_of(k) in failed_bots})
-        record = {"at": now, "items": keep}
+        keep.update(untold)
+        keep.update(still)
+        # "readAt": when the lists of this record were read, to the microsecond ("at" has seconds only)
+        record = {"at": now, "readAt": now_dt.isoformat(timespec="microseconds"), "items": keep}
         if mark is not None and extras.bookmark_alive(mark, now_dt):
             record["bookmark"] = mark
-        try:
-            with _STATE_FILES_LOCK:
-                extras.write_json(CFG.caught_file, record)
-            moved = True
-        except OSError as e:
-            errors.append("the mark could not be written, so the next call compares with the same point "
-                          "again: " + public_error("catch_up", e))
+        return out, record
+
+    # The mark is compared and moved in one step. When another call moved it while this one worked, the
+    # result is made again against the newer mark; a mark that is newer than what this call read is left
+    # alone, so a slow call never puts an older state over a newer one.
+    before = extras.caught_load(CFG.caught_file)
+    out, record = build(before)
+    moved = False
+    if not peek:
+        for _ in range(CATCH_TRIES):
+            try:
+                with _STATE_FILES_LOCK:
+                    latest = extras.caught_load(CFG.caught_file)
+                    if latest == before:
+                        extras.write_json(CFG.caught_file, record)
+                        moved = True
+            except OSError as e:
+                out["errors"].append("the mark could not be written, so the next call compares with the same "
+                                     "point again: " + public_error("catch_up", e))
+                break
+            if moved:
+                break
+            raw = extras.read_json(CFG.caught_file) or {}
+            at = extras.parse_time(raw.get("readAt")) or (extras.parse_time(latest["at"]) if latest else None)
+            if at is not None and at > now_dt:
+                out["markNote"] = ("another call moved the mark after this one had read the lists: the mark "
+                                   "stays where that call put it, and this result compares with the point "
+                                   "under \"since\"")
+                break
+            before = latest
+            out, record = build(before)
+        else:
+            out["markNote"] = ("other calls kept moving the mark while this one worked: the mark was not "
+                               "moved by this call")
     out["markMoved"] = moved
-    bad = bool(errors)
+    lists = {name: out[name] for name in ("new", "questionChanged", "gone", "beyondList", "longestWaiting")
+             if isinstance(out.get(name), list)}
+    lists["unheardReplies"] = out["unheardReplies"]["list"]
+    _shrink(out, lists)
+    bad = bool(out["errors"])
     return _out(out, ok=not bad, note="catch_up_failed" if bad else "")
 
 
@@ -3020,11 +3395,16 @@ def do_health() -> str:
     version = orca_version()
     on = tools_on()
     why = cannot_send_reason()
+    left = SEND_LIMITER.left()
+    # "configured": the settings and the terminal allow sending at all. "possible": a send would be tried
+    # right now (also the limit of this hour has room, and Orca answers).
+    now_why = why or ("the send limit of this hour is used up" if left <= 0 else
+                      "Orca does not answer right now" if not version else "")
     out: dict = {
         "asOf": _now(), "server": __version__,
         "orca": {"answers": bool(version), "version": version or None},
-        "sending": {"possible": not why, "why": why or None, "limitPerHour": CFG.send_limit_per_hour,
-                    "leftThisHour": SEND_LIMITER.left()},
+        "sending": {"configured": not why, "possible": not now_why, "why": now_why or None,
+                    "limitPerHour": CFG.send_limit_per_hour, "leftThisHour": left},
         "tools": on,
     }
     inbox: dict = {"kind": CFG.reply_inbox}
@@ -3043,10 +3423,22 @@ def do_health() -> str:
         if GATE is None:
             out["gate"] = {"ready": False, "why": "see the screen of the server on the owner's computer"}
         else:
+            if version and version != GATE.installed and GATE.writes_checked:
+                with _GATE_CLOSE_LOCK:
+                    GATE.close_writes(version)      # another Orca than at the start: seen here, closed here
+            write_tools = [t for t in GATE_TOOLS[2:] if t in on]
+            writes_left = WRITE_LIMITER.left()
+            # "tableMatchesOrca": the gate would judge a write as one to run. "writesOpen": a write would be
+            # run right now (also a tool that writes is on, the limit has room, and Orca answers).
+            closed = ("no tool that writes is turned on" if not write_tools else
+                      "the table was not checked for the Orca that runs" if not GATE.writes_checked else
+                      "the write limit of this hour is used up" if writes_left <= 0 else
+                      "Orca does not answer right now" if not version else "")
             out["gate"] = {"ready": True, "tableCheckedForOrca": GATE.policy.orca_version,
-                           "orcaAtStart": GATE.installed or None, "writesOpen": GATE.writes_checked,
-                           "orcaChangedSinceStart": bool(version) and version != GATE.installed,
-                           "writesLeftThisHour": WRITE_LIMITER.left(),
+                           "orcaSeenByGate": GATE.installed or None, "tableMatchesOrca": GATE.writes_checked,
+                           "writeToolsOn": write_tools, "writesOpen": not closed, "whyWritesClosed": closed or None,
+                           "orcaChangedSinceStart": GATE.closed_after_start,
+                           "writesLeftThisHour": writes_left,
                            "writeLimitPerHour": CFG.write_limit_per_hour}
     out["lastErrorAt"] = _last_error_at()
     ok = bool(version)
@@ -3054,8 +3446,8 @@ def do_health() -> str:
 
 
 def do_my_answers() -> str:
-    """When which question got a carried answer from here, and whether a reply to it came. The words are
-    not kept anywhere by this server, so they are not here either."""
+    """Which questions were reserved for a carried answer from here, what became of the send ("delivery"),
+    and whether a reply came. The words are not kept anywhere by this server, so they are not here either."""
     if not CFG.enable_my_answers:
         raise Refused("my_answers is turned off on this server (enable_my_answers)")
     try:
@@ -3065,9 +3457,11 @@ def do_my_answers() -> str:
                      "error": "the record of carried answers (answered.jsonl) could not be read; "
                               + public_error("my_answers", e)}, ok=False, note="record_failed")
     carried = carried[-MY_ANSWERS_MAX:]
-    sent = _load_sent()
-    by_key = {(d.get("key"), d.get("item")): d for d in sent if d.get("tool") == "answer_item"}
+    everything = _load_sent(None)       # (an answer may be older than the last SENT_KEEP letters)
+    by_key = {(d.get("key"), d.get("item")): d for d in everything if d.get("tool") == "answer_item"}
     linked = [by_key[(c.get("key"), c.get("item"))] for c in carried if (c.get("key"), c.get("item")) in by_key]
+    ids = {d["id"] for d in linked}
+    sent = [d for n, d in enumerate(everything) if n >= len(everything) - SENT_KEEP or d["id"] in ids]
     replies, errors, unread = _collect_replies(sent, {d["handle"] for d in linked}) if linked else ({}, [], set())
     answers = []
     for c in reversed(carried):
@@ -3076,16 +3470,25 @@ def do_my_answers() -> str:
                "bot": c.get("bot") if isinstance(c.get("bot"), str) else None,
                "item": c.get("item") if isinstance(c.get("item"), int) and not isinstance(c.get("item"), bool) else None,
                "questionKey": c.get("key"), "questionId": d["id"] if d else None}
+        delivery = c.get("delivery")
+        if delivery is None and d is not None:
+            delivery = "accepted_untracked" if _not_followed(d) else "accepted"    # (the sent list holds its id)
+        one["delivery"] = DELIVERY_SAYS[delivery]
         if d is None:
             one["replies"] = "not known: the sent list does not say which message carried this answer"
         elif d["handle"] in unread:
             one["replies"] = INBOX_UNREAD
+        elif not replies.get(d["id"]) and _not_followed(d):
+            one["replies"] = NOT_FOLLOWED
         else:
             one["replies"] = len(replies.get(d["id"]) or [])
         answers.append(one)
     res = {"answers": answers,
-           "note": ("One line per question that got a carried answer from this server. The words are not "
-                    "kept, so they cannot be shown; read_replies shows what the bot wrote back.")}
+           "note": ("One line per question this server reserved for a carried answer (a question gets one). "
+                    "\"delivery\" says what became of the send: only \"accepted by orca\" means that the "
+                    "message arrived. For the others say what is written there, and do not say that the "
+                    "answer was carried. The words are not kept, so they cannot be shown; read_replies "
+                    "shows what the bot wrote back.")}
     if errors:
         res["errors"] = errors
     return _out(res, ok=not unread, note="inbox_failed" if unread else "")
@@ -3143,18 +3546,23 @@ class TicketError(RuntimeError):
     """The ticket command of the settings did not do what was expected. `public` is a fixed sentence;
     `detail` (what the command printed) goes to errors.log only."""
 
-    def __init__(self, public: str, detail: str = ""):
+    def __init__(self, public: str, detail: str = "", facts: str = ""):
         super().__init__(public)
         self.public, self.detail = public, detail or public
+        self.facts = facts or "the ticket command"      # see OrcaError.facts
 
 
 def _run_ticket(argv: list, text: str | None = None) -> subprocess.CompletedProcess:
     """Start a ticket command of the settings: an argument list, never a command line, never a shell. It
     gets the environment orca gets (no agent identity), and `text` on its standard input as UTF-8."""
-    return subprocess.run(
-        argv, input=(text or "").encode("utf-8"), capture_output=True, timeout=TIMEOUT_SEC, shell=False,
-        env=_clean_env(), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    try:
+        return subprocess.run(
+            argv, input=(text or "").encode("utf-8"), capture_output=True, timeout=TIMEOUT_SEC, shell=False,
+            env=_clean_env(), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired as e:
+        late = _no_arguments(e, "the ticket command")
+    raise late
 
 
 def _said(p: subprocess.CompletedProcess) -> str:
@@ -3203,8 +3611,9 @@ def _ticket_out(status: str, ticket_id: str, steps: str, ok: bool, reason: str =
 
 
 def do_answer_ticket(ticket_id: str, words: str) -> str:
-    """Carry the owner's words to the ticket tool of the settings. What the tool prints is never passed on:
-    it is text from outside this server (it goes to errors.log when the tool did not take the answer)."""
+    """Carry the owner's words to the ticket tool of the settings. What the tool prints is never passed on
+    and never kept: it is text from outside this server, and it may repeat the words. When the tool did
+    not take the answer, errors.log gets its exit code and how much it printed."""
     if not CFG.enable_answer_ticket:
         raise Refused("answer_ticket is turned off on this server (enable_answer_ticket). Nothing was sent")
     refuse_marks(ticket_id, words)
@@ -3246,10 +3655,13 @@ def do_answer_ticket(ticket_id: str, words: str) -> str:
             log_write("answer_ticket", command, [], "refused_by_tool", [ticket_id])
             return _ticket_out("refused", ticket_id,
                                "The ticket tool did not take the answer. Do not send it again by yourself. "
-                               "Tell the user that the ticket tool refused it and that the reason is in "
-                               "errors.log on their computer.",
-                               ok=False, reason=public_error(
-                                   "answer_ticket", TicketError("the ticket tool ended with an error", _said(p))))
+                               "Tell the user that the ticket tool refused it. Its exit code is in "
+                               "errors.log on their computer; what the tool printed is not kept, because "
+                               "it may repeat the answer.",
+                               ok=False, reason=public_error("answer_ticket", TicketError(
+                                   "the ticket tool ended with an error", _said(p),
+                                   facts=f"exit {p.returncode}; stdout: {len(p.stdout)} bytes; "
+                                         f"stderr: {len(p.stderr)} bytes")))
         log_write("answer_ticket", command, [], "done", [ticket_id])
         return _ticket_out("done", ticket_id,
                            f"Tell the user in one sentence: \"Your answer was handed to ticket {ticket_id}.\" "
@@ -3290,9 +3702,18 @@ async def do_wait_reply(question_id: str) -> str:
     while True:
         replies, errors, unread = await asyncio.to_thread(_collect_replies, sent, {d["handle"]})
         if replies.get(qid):
-            _mark_heard(replies[qid])
-            return _fit({"questionId": qid, "status": "replied", "replies": replies[qid],
-                         "nextSteps": "Tell the user what the reply says."})
+            res = {"questionId": qid, "status": "replied", "replies": [],
+                   "nextSteps": "Tell the user what the reply says."}
+            box: dict = {"nextSteps": res["nextSteps"]}
+            taken = _take_replies(box, [({}, replies[qid])], "q")
+            got = box["q"][0] if box["q"] else {"replies": []}
+            res["replies"] = got["replies"]
+            if "more" in box:
+                res["moreReplies"] = box["more"]["replies"]
+                res["nextSteps"] += (" Not every reply fitted: call read_replies(only_unheard=true) for the "
+                                     "rest, which was not marked as returned.")
+            _mark_heard(taken)
+            return _fit(res)
         if unread:
             # The inbox could not be read. That is not "no reply yet": stop and say so, instead of
             # letting Claude wait and call again against something that is broken.
@@ -3304,6 +3725,15 @@ async def do_wait_reply(question_id: str) -> str:
                                        "now (reading the Orca inbox failed). Ask me to check again later.\" "
                                        "When they ask, call read_replies.")},
                         ok=False, note="inbox_failed")
+        if _not_followed(d):
+            return _out({"questionId": qid, "status": "cannot follow",
+                         "nextSteps": ("No reply was found, and for this question that says nothing: right "
+                                       "after it was sent, the terminal of this server was not bound to its "
+                                       "Run, so the reply may have arrived somewhere else. Do not send it "
+                                       "again. Do not call wait_reply again. Tell the user: \"The question "
+                                       "was delivered, but I cannot follow the reply from here. Please look "
+                                       "in Orca on your computer.\"")},
+                        ok=True, note="untracked_binding")
         if loop.time() + POLL_SEC > deadline:
             break
         await asyncio.sleep(POLL_SEC)
@@ -3332,12 +3762,16 @@ GATE_WHY = ""
 def _orca_plain(argv: list) -> subprocess.CompletedProcess:
     """Run orca with an argument list (never a shell) and return what it printed, as text. For the gate: the
     list is one the gate has judged, or one of the fixed lists above."""
-    return subprocess.run(
-        [str(CFG.orca_path), *argv],
-        capture_output=True, encoding="utf-8", errors="replace",
-        timeout=TIMEOUT_SEC, shell=False, env=_clean_env(),
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    try:
+        return subprocess.run(
+            [str(CFG.orca_path), *argv],
+            capture_output=True, encoding="utf-8", errors="replace",
+            timeout=TIMEOUT_SEC, shell=False, env=_clean_env(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired as e:
+        late = _no_arguments(e, "orca (a command of the gate)")
+    raise late
 
 
 def _saved_schema():
@@ -3457,6 +3891,24 @@ def the_gate() -> "gate.Gate":
     return GATE
 
 
+def _writes_still_checked() -> bool:
+    """Read the version of the Orca that runs, just before a write. When it is not the one this gate was
+    made with, or it cannot be read, the writes of the gate are closed and stay closed (gate.close_writes):
+    an Orca that was updated while this server kept running has commands nobody looked at."""
+    g = the_gate()
+    if not g.writes_checked:
+        return False
+    now = orca_version()
+    if now != g.installed:
+        with _GATE_CLOSE_LOCK:
+            g.close_writes(now)
+        return False
+    return True
+
+
+_GATE_CLOSE_LOCK = threading.Lock()
+
+
 GATE_KIND = {"orca_read": "read", "orca_write": "write", "orca_write_confirm": "confirm"}
 
 
@@ -3553,8 +4005,16 @@ def _gated_write(tool: str, args) -> str:
 
     def go():
         place = WRITE_LIMITER.reserve()
-        if the_gate().judge(argv).kind != GATE_KIND[tool]:     # the very list that is handed over, once more
+        try:
+            checked = _writes_still_checked()
+            same = checked and the_gate().judge(argv).kind == GATE_KIND[tool]   # the very list that is handed
+        except BaseException:                                                   # over, once more
             WRITE_LIMITER.release(place)
+            raise
+        if not same:
+            WRITE_LIMITER.release(place)
+            if not checked:
+                raise Refused(_gate_refusal(tool, the_gate().judge(argv)))
             raise Refused("that line is not one this tool runs")
         try:
             p = _orca_plain(argv)
@@ -3912,8 +4372,14 @@ def build_mcp():
         carried += (" Before answer_item, say back to the user which item and which question it is, the "
                     "choice with its number and name when they picked one, and their words; ask whether to "
                     "send it; call answer_item only after a clear yes. Anything but a clear yes means not "
-                    "confirmed: ask what to change. When they picked a choice by its number, pass that "
-                    "number as \"choice\".")
+                    "confirmed: ask what to change. When they picked one of the choices, by its number or "
+                    "by its name, pass the number of that choice as \"choice\". An answer that lets something be sent, published, deleted or "
+                    "paid takes two questions: after the first carried answer the bot asks once more with a "
+                    "new question, and the user answers that one as well, with its own questionKey. These "
+                    "are not that second answer: a yes to your saying it back, an answer to another "
+                    "question the item asked at the same time, and the first answer sent again. One "
+                    "answer is never sent twice, and you never answer the bot's second question by "
+                    "yourself: read it to the user and wait for their words.")
     voice = ""
     if CFG.enable_spoken:
         voice = (f" When the user talks by voice, or says they cannot look at the screen, tell them what "
@@ -3929,15 +4395,18 @@ def build_mcp():
                  f"an answer: the first time ask again in a few words; the second time say how to answer (a "
                  f"number, or the name of a choice); the third time stop asking, say that the item stays "
                  f"open, and go on to the next. Never guess a choice, and when two choices fit what you "
-                 f"heard, name both and ask.")
+                 f"heard, name both and ask. A choice with \"nameCut\" or \"sameNameAs\" has a label "
+                 f"that is longer than its spoken name: before the user chooses, read its full label in "
+                 f"the item's \"question\" and say the part in which it differs from the other choices; "
+                 f"before answer_item, read the full label back. When two choices cannot be told apart by "
+                 f"what you can say, pick neither: the item stays open and the user answers in the Orca "
+                 f"window. \"notShown\" in a spoken question: there are more choices than are listed; say so.")
         if "answer_item" in on:
             voice += (" By voice the user may also answer a question whose answer lets something be sent, "
                       "published or deleted (\"careful\" in \"spoken\" hints at it; it can miss one). Then "
                       "say out loud what would be done and to what before you ask whether to send the "
-                      "answer, and carry it only after a clear yes. Such an approval still takes two "
-                      "questions: the bot asks once more with a new question, and the user answers that "
-                      "one as well, with its own questionKey. A yes to your saying it back is not that "
-                      "second answer, and one answer is never sent twice.")
+                      "answer, and carry it only after a clear yes. The two questions such an approval "
+                      "takes are the same by voice.")
     mcp = MCPServer(
         "orca-duet",
         # What a client is told about this server: its own version (without this the MCP package sends an
@@ -3949,7 +4418,10 @@ def build_mcp():
         subscriptions=False,
         instructions=(f"Reads what waits for the owner in Orca on the owner's computer and sends questions to "
                       f"Orca bots (by default \"{orch}\"). Every message this server sends starts with a line "
-                      f"that says an AI wrote it; that line cannot be removed. "
+                      f"the code writes, which cannot be removed: for a request of ask_orchestrator it says "
+                      f"that an AI wrote it"
+                      + (", and for an answer carried with answer_item or answer_ticket it says that an AI "
+                         "carried the owner's words. " if {"answer_item", "answer_ticket"} & set(on) else ". ") +
                       f"After ask_orchestrator, look at \"status\" in the result first. Only when it "
                       f"is \"accepted\": tell the user in one sentence that it was sent, then call wait_reply right "
                       f"away without waiting for the user, and pass on the reply when it arrives. When it is "
@@ -4185,9 +4657,12 @@ def register_added_tools(mcp, hints, on, bots: str, data_note: str) -> None:
 
     if "my_answers" in on:
         @mcp.tool(annotations=hints("my_answers"),
-                  description=f"The answers that were carried from this server with answer_item: when, to "
-                              f"which bot and item, for which question (its questionKey), and how many "
-                              f"replies came (at most the newest {MY_ANSWERS_MAX}). The words of an answer "
+                  description=f"The questions answer_item took an answer for on this server: when, to "
+                              f"which bot and item, for which question (its questionKey), what became of "
+                              f"the send (\"delivery\": accepted by orca; accepted, but the reply cannot be "
+                              f"followed; not known; not recorded) and how many replies came (at most the "
+                              f"newest {MY_ANSWERS_MAX}). Only \"accepted by orca\" means the answer "
+                              f"arrived: for the others tell the user what \"delivery\" says. The words of an answer "
                               f"are not kept by this server, so they are not returned; never fill them in "
                               f"from memory as if the server had returned them. Read only.")
         def my_answers() -> str:
@@ -4248,7 +4723,8 @@ def register_gate_tools(mcp, hints, on) -> None:
     if "orca_write_confirm" in on:
         @mcp.tool(annotations=hints("orca_write_confirm"),
                   description=f"Run one orca command that writes in a way that cannot be undone in Orca, "
-                              f"reaches outside it or runs later (remove, close, create an automation, ...). "
+                              f"reaches outside it or starts something (remove, close, make a terminal or a worktree, "
+                              f"...). Making, changing or starting an automation is not run from here. "
                               f"Ask the user before every call and say exactly what will be run. {form} "
                               f"{limit}The result says in \"status\": \"done\", \"refused_by_orca\" or "
                               f"\"unknown\"; follow nextSteps and never run a write again because a result was "
@@ -4687,6 +5163,10 @@ def main(argv=None) -> int:
     ap.add_argument("--version", action="version", version=f"orca-duet-mcp {__version__}")
     ap.add_argument("--config", help=f"path to config.toml (default: {default_config_path()}, "
                                      f"or ${ENV_PREFIX}CONFIG)")
+    ap.add_argument("--expect-listen", default="", metavar="HOST:PORT",
+                    help="for a keeper that starts the server (autostart/keep_running.py): the address the "
+                         "keeper watches. When the settings name another address, the server says so and "
+                         "does not start")
     # Each of the three does one thing and exits, so only one of them can be given. Two together are a usage
     # error (exit code 2) before the settings are read and before the key file is touched.
     one = ap.add_mutually_exclusive_group()
@@ -4727,6 +5207,12 @@ def main(argv=None) -> int:
         return 0
     if ns.check:
         return run_check(source)
+    if ns.expect_listen and ns.expect_listen != f"{CFG.host}:{CFG.port}":
+        # (no value of the settings is printed besides the address; the keeper's value is its own argument)
+        print(f"Not started: the keeper that started this server watches {one_line(ns.expect_listen, 80)!r}, and "
+              f"the settings read here ({source}) name {CFG.host}:{CFG.port}. A server on another address would "
+              f"be started again and again. Give the keeper and the server the same config file.", file=sys.stderr)
+        return 1
     problem = packages_problem()
     if problem:
         print("Could not start: " + problem, file=sys.stderr)

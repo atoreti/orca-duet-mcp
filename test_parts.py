@@ -46,11 +46,21 @@ def _lines(path: Path) -> list:
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
 
-def _answered() -> list:
-    """The steps of answered.jsonl, after the first line that says the record was made."""
+def _answered(outcomes: bool = False) -> list:
+    """The steps of answered.jsonl that reserve a question or give it back ("carried", "not_sent"), after
+    the first line that says the record was made. With `outcomes`: the lines that say what became of a
+    send instead (each must follow the "carried" of its question)."""
     lines = _lines(server.CFG.answered_file)
     assert not lines or (lines[0]["step"], sorted(lines[0])) == ("made", ["at", "step"]), lines[:1]
-    return lines[1:]
+    taken = set()
+    for x in lines[1:]:
+        if x["step"] == "carried":
+            taken.add(x["key"])
+        elif x["step"] == "not_sent":
+            taken.discard(x["key"])
+        else:
+            assert x["step"] == "outcome" and x["key"] in taken and x["delivery"] in server.DELIVERIES, x
+    return [x for x in lines[1:] if (x["step"] == "outcome") == outcomes]
 
 
 def _forget_answers() -> None:
@@ -545,6 +555,13 @@ class AnswerItemTest(_Parts):
                           ["Question-ID: e1#1", "Question: Which day?"]])
         self.assertEqual([x["key"] for x in _answered()], ["e1#2", "e1#1"])
 
+    def test_what_became_of_the_send_is_written_after_the_reservation(self):
+        self.by_command(_asked())
+        self.answer(ORCH, 7, "Yes")
+        self.assertEqual([(x["key"], x["delivery"], x["bot"], x["item"]) for x in _answered(outcomes=True)],
+                         [("e1#1", "accepted", ORCH, 7)])
+        self.assertEqual([x["step"] for x in _lines(server.CFG.answered_file)], ["made", "carried", "outcome"])
+
     def test_a_send_that_certainly_did_not_happen_gives_the_question_back(self):
         fails = {"orca said no": server.OrcaError("orca refused", "x", kind="error", code="invalid_argument"),
                  "orca was not started": FileNotFoundError("orca")}
@@ -841,6 +858,9 @@ class FailureReasonTest(_Parts):
 
     def test_a_write_of_the_gate_is_given_back_only_for_a_code_that_says_not_done(self):
         server.GATE = gate.Gate(gate.load_policy(server.CFG.policy_path), test_gate.orca_commands(), test_gate.CHECKED)
+        running = mock.patch.object(server, "orca_version", return_value=test_gate.CHECKED)
+        running.start()
+        self.addCleanup(running.stop)
         n = 0
         for code, status in [(c, "refused_by_orca") for c in sorted(server.NOT_DONE_CODES)] + \
                 [(c, "unknown") for c in OPEN_CODES]:
@@ -865,6 +885,195 @@ TICKET_TOOL = (
     "print('TOOL-SAYS-SECRET')\n"
     "sys.exit(3 if mode == 'no' else 0)\n"
 )
+
+
+def _all_records() -> str:
+    """Every file of the state folder, as one text."""
+    return "".join(p.read_text(encoding="utf-8", errors="replace")
+                   for p in sorted(server.CFG.state_path.rglob("*")) if p.is_file() and p.name != "key.txt")
+
+
+RAISES = ("python: ", "an exception ", "an OS error ", "could not be started", "a unicode error ")
+
+
+def _failures_with_the_arguments():
+    """Ways a command can fail while the whole argument list (and what was typed into it) is in the
+    exception or in what the command printed. Each takes the argument list and the keywords of
+    subprocess.run and returns a result or raises."""
+    def joined(argv, kw):
+        typed = kw.get("input") or b""
+        return " ".join(map(str, argv)) + " " + (typed.decode("utf-8") if isinstance(typed, bytes) else str(typed))
+
+    def raises(make):
+        def go(argv, kw):
+            raise make(argv, joined(argv, kw))
+        return go
+
+    def prints(make):
+        return lambda argv, kw: make(joined(argv, kw))
+
+    return [
+        ("python: time-out with the argument list", raises(lambda argv, text: subprocess.TimeoutExpired(
+            argv, 30, output=text, stderr=text))),
+        ("an exception with the arguments as its text", raises(lambda argv, text: RuntimeError(text))),
+        ("an OS error after the start with the arguments as its text", raises(lambda argv, text: OSError(5, text))),
+        ("could not be started, the arguments in the text", raises(
+            lambda argv, text: FileNotFoundError(2, text, text))),
+        ("a unicode error that holds the arguments", raises(
+            lambda argv, text: UnicodeDecodeError("utf-8", text.encode(), 0, 1, text))),
+        ("prints the arguments, no JSON", prints(lambda text: ("not json " + text, text, 1))),
+        ("says no, the arguments as code and message", prints(lambda text: (
+            json.dumps({"ok": False, "error": {"code": text, "message": text}}), text, 1))),
+        ("says no with a known code, the arguments as message", prints(lambda text: (
+            json.dumps({"ok": False, "error": {"code": "runtime_timeout", "message": text}}), text, 1))),
+        ("refuses outright, the arguments as message", prints(lambda text: (
+            json.dumps({"ok": False, "error": {"code": "invalid_argument", "message": text}}), text, 1))),
+        ("does not say whether it worked, the arguments as a key", prints(lambda text: (
+            json.dumps({"ok": "perhaps", text: text}), text, 0))),
+        ("says ok without an id, the arguments as a key", prints(lambda text: (
+            json.dumps({"ok": True, "result": {text: text}}), text, 0))),
+        ("says ok without a result, the arguments as a key", prints(lambda text: (
+            json.dumps({"ok": True, text: text}), text, 0))),
+    ]
+
+
+class NoCallerTextInRecordsTest(_Parts):
+    """What a call carries (a subject, a body, the owner's words, the title, question and choice of the
+    item, the values of a line for the gate, the text for a ticket) is in no record of the state folder and
+    in no result, whichever way the command fails. The stand-ins get the whole argument list and put it
+    into the exception or into what they print."""
+
+    SUBJECT, BODY, PRESET = "SUBJECT-KEPT-NOWHERE", "BODY-KEPT-NOWHERE", "PRESET-BODY-KEPT-NOWHERE"
+    WORDS, TITLE, QUESTION, LABEL = ("WORDS-KEPT-NOWHERE", "TITLE-KEPT-NOWHERE", "QUESTION-KEPT-NOWHERE",
+                                     "LABEL-KEPT-NOWHERE")
+    VALUE = "VALUE-KEPT-NOWHERE"
+    TEXTS = (SUBJECT, BODY, PRESET, WORDS, TITLE, QUESTION, LABEL, VALUE)
+
+    def fails_with(self, fail, shown=None, text_mode=True):
+        def run(argv, **kw):
+            args = list(argv[1:])
+            if args[:3] == ["bot", "item", "show"]:
+                return _printed({"ok": True, "result": shown}, 0)
+            got = fail(argv, kw)
+            if isinstance(got, tuple):
+                out, err, code = got
+                if not text_mode:
+                    out, err = out.encode("utf-8"), err.encode("utf-8")
+                return subprocess.CompletedProcess(argv, code, out, err)
+            return got
+        m = mock.patch("subprocess.run", side_effect=run)
+        self.runs = m.start()
+        self.addCleanup(m.stop)
+        return m
+
+    def nothing_kept(self, name, out):
+        records = _all_records()
+        for text in self.TEXTS:
+            self.assertNotIn(text, records, (name, text))
+            self.assertNotIn(text, str(out), (name, text))
+
+    def test_a_request_and_a_preset(self):
+        for n, (name, fail) in enumerate(_failures_with_the_arguments()):
+            with self.subTest(form=name):
+                server.configure(config(send_limit_per_hour=500, reply_inbox="terminal",
+                                        check_pending_before_ask=False,
+                                        presets={"p": {"subject": f"Preset {n}", "body": f"{self.PRESET} {n}"}}))
+                m = self.fails_with(fail)
+                out = server._wrap("ask_orchestrator", server.do_ask_orchestrator, f"{self.SUBJECT} {n}",
+                                   f"{self.BODY} {n}")
+                self.assertTrue(self.runs.called)
+                self.nothing_kept(name, out)
+                out = server._wrap("ask_orchestrator", server.do_ask_orchestrator, "", "", "", "", "", "p")
+                self.nothing_kept(name, out)
+                m.stop()
+        self.assertTrue(_lines(server.CFG.error_file))          # the failures were written down, without a text
+
+    def test_a_carried_answer_with_a_choice(self):
+        shown = _asked(text=self.QUESTION, title=self.TITLE, decisions=[
+            {"question": self.QUESTION, "replies": [{"label": self.LABEL, "detail": "d"}, {"label": "Other"}]}])
+        for name, fail in _failures_with_the_arguments():
+            with self.subTest(form=name):
+                server.configure(config(enable_answer_item=True, send_limit_per_hour=500, reply_inbox="terminal"))
+                _forget_answers()
+                m = self.fails_with(fail, shown)
+                out = server._wrap("answer_item", server.do_answer_item, ORCH, 7, self.WORDS, "e1#1", 1)
+                self.assertTrue(any(self.WORDS in " ".join(c.args[0]) for c in self.runs.call_args_list), name)
+                self.nothing_kept(name, out)
+                m.stop()
+
+    def test_a_line_for_the_gate(self):
+        for name, fail in _failures_with_the_arguments():
+            for tool, do, args in (
+                    ("orca_write", server.do_orca_write, ["chat", "rename", "--session=c", f"--name={self.VALUE}"]),
+                    ("orca_read", server.do_orca_read, ["agent", "list", f"--state={self.VALUE}", "--json"]),
+                    ("orca_help", server.do_orca_help, "chat rename")):
+                with self.subTest(form=name, tool=tool):
+                    server.configure(config(**GATE_TOOLS, write_limit_per_hour=500))
+                    server.GATE = gate.Gate(gate.load_policy(server.CFG.policy_path), GATE_COMMANDS, test_gate.CHECKED)
+                    server.DEDUP = type(server.DEDUP)()
+                    m = self.fails_with(fail)
+                    out = server._wrap(tool, do, args)
+                    self.assertTrue(self.runs.called, (name, tool))
+                    records = _all_records()
+                    self.assertNotIn(self.VALUE, records, (name, tool))
+                    if name.startswith(RAISES):
+                        # (what orca printed for a line of the gate goes back to the caller that typed the
+                        # line; an exception never does)
+                        self.assertNotIn(self.VALUE, out, (name, tool))
+                    m.stop()
+
+    def test_the_words_for_a_ticket_by_argument_and_by_standard_input(self):
+        for via in ("arg", "stdin"):
+            command = [sys.executable, "tool.py", "--ticket={id}"] + (["--text", "{text}"] if via == "arg" else [])
+            for name, fail in _failures_with_the_arguments():
+                with self.subTest(form=name, via=via):
+                    server.configure(config(enable_answer_ticket=True, ticket_answer_command=command,
+                                            ticket_text_via=via, send_limit_per_hour=500))
+                    server.DEDUP = type(server.DEDUP)()
+                    m = self.fails_with(fail, text_mode=False)
+                    out = server._wrap("answer_ticket", server.do_answer_ticket, "T-1", self.WORDS)
+                    self.assertTrue(self.runs.called)
+                    self.nothing_kept(name, out)
+                    m.stop()
+
+    def test_the_time_out_that_leaves_the_three_callers_of_a_command_holds_no_argument_and_no_output(self):
+        # (errors.log would not show it either way: _error_detail does not use the text of a time-out. This is
+        # about the exception itself, which travels on to whatever catches it.)
+        def late(argv, **kw):
+            raise subprocess.TimeoutExpired(list(argv), 30, output=self.BODY, stderr=self.WORDS)
+        server.configure(config(enable_answer_ticket=True, ticket_answer_command=[sys.executable, "x.py", "{ticket}"]))
+        with mock.patch("subprocess.run", side_effect=late):
+            for name, call in (("run_orca", lambda: server.run_orca(
+                                    ["orchestration", "send", "--to", "bot:" + ORCH, "--subject", self.SUBJECT,
+                                     "--body", server.AI_LINE + "\n" + self.BODY, "--json"])),
+                               ("_orca_plain", lambda: server._orca_plain(["chat", "rename", f"--name={self.VALUE}"])),
+                               ("_run_ticket", lambda: server._run_ticket([sys.executable, self.WORDS], self.BODY))):
+                with self.subTest(caller=name):
+                    with mock.patch.object(server, "check_allowed"), \
+                            self.assertRaises(subprocess.TimeoutExpired) as caught:
+                        call()
+                    e = caught.exception
+                    everything = repr((e.cmd, e.output, e.stderr, e.args, str(e), e.__cause__, e.__context__))
+                    for text in self.TEXTS:
+                        self.assertNotIn(text, everything, (name, text))
+                    self.assertEqual(e.timeout, 30)
+                    self.assertIsNone(e.__context__)
+
+    def test_a_time_out_of_a_read_keeps_no_argument_list_either(self):
+        self.fails_with(lambda argv, kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, 30)))
+        server.configure(config(bots=[ORCH]))
+        out = server._wrap("list_needs_you", server.do_list_needs_you)
+        self.assertIn("orca did not answer in time", out)
+        (line,) = _lines(server.CFG.error_file)
+        self.assertEqual(line["detail"], "TimeoutExpired: the command did not end within 30 seconds")
+
+    def test_what_the_stand_ins_do_would_be_kept_by_a_plain_str_of_the_exception(self):
+        # (the stand-ins are worth something only if the text is really in what they raise)
+        for name, fail in _failures_with_the_arguments()[:5]:
+            with self.assertRaises(Exception) as caught:
+                fail(["orca", "send", self.BODY], {})
+            self.assertIn(self.BODY, f"{type(caught.exception).__name__}: {caught.exception}"
+                          + str(getattr(caught.exception, "object", "")), name)
 
 
 class AnswerTicketTest(_Parts):
@@ -949,7 +1158,12 @@ class AnswerTicketTest(_Parts):
         self.assertEqual((d["sent"], d["status"]), (False, "refused"))
         self.assertIn("Do not send it again", d["nextSteps"])
         self.assertNotIn("TOOL-SAYS-SECRET", out)
-        self.assertIn("TOOL-SAYS-SECRET", server.CFG.error_file.read_text(encoding="utf-8"))
+        # what the tool printed is not kept either (it may repeat the answer): the exit code and lengths only
+        kept = server.CFG.error_file.read_text(encoding="utf-8")
+        self.assertNotIn("TOOL-SAYS-SECRET", kept)
+        self.assertRegex(_lines(server.CFG.error_file)[-1]["detail"],
+                         r"\ATicketError: exit \d+; stdout: \d+ bytes; stderr: \d+ bytes\Z")
+        self.assertIn("what the tool printed is not kept", d["nextSteps"])
         self.assertEqual(_lines(server.CFG.writes_file)[0]["outcome"], "refused_by_tool")
         self.assertEqual(base._last_log()["ok"], False)
 
@@ -1191,6 +1405,75 @@ class DedupTest(_Parts):
         d.run("t", ["a"], self.fn())
         self.assertEqual(len(self.ran), 1)
 
+    def test_when_the_first_call_raises_the_one_that_waited_and_a_new_one_do_not_both_run(self):
+        """A runs and raises. B waited for A and runs in its place. C, the same call, arrives before B has
+        ended: it must wait for B and get B's result. The order is fixed with events, in both ends of B."""
+        import threading
+        import time
+        for b_ends in ("result", "raises"):
+            with self.subTest(b=b_ends):
+                d = server.Dedup(10.0)
+                a_in, a_go, b_in, b_go = (threading.Event() for _ in range(4))
+                inside, most, ran, got = [0], [0], [], {}
+                count = threading.Lock()
+
+                def body(name, entered, leave, end):
+                    def go():
+                        with count:
+                            inside[0] += 1
+                            most[0] = max(most[0], inside[0])
+                            ran.append(name)
+                        entered.set()
+                        leave.wait(10)
+                        with count:
+                            inside[0] -= 1
+                        if end == "raises":
+                            raise server.OrcaError("no")
+                        return server._out({"by": name})
+                    return go
+
+                def call(name, fn):
+                    try:
+                        got[name] = d.run("t", ["a"], fn)
+                    except server.OrcaError:
+                        got[name] = "raised"
+                key = d.key("t", ["a"])
+                ta = threading.Thread(target=call, args=("A", body("A", a_in, a_go, "raises")))
+                ta.start()
+                self.assertTrue(a_in.wait(10))
+                tb = threading.Thread(target=call, args=("B", body("B", b_in, b_go, b_ends)))
+                tb.start()
+                for _ in range(1000):                           # B waits for A's lock
+                    if d._running[key][1] == 2:
+                        break
+                    time.sleep(0.005)
+                self.assertEqual(d._running[key][1], 2)
+                a_go.set()
+                ta.join(10)
+                self.assertTrue(b_in.wait(10))                  # B runs now
+                c_in, c_go = threading.Event(), threading.Event()
+                c_go.set()
+                tc = threading.Thread(target=call, args=("C", body("C", c_in, c_go, "result")))
+                tc.start()
+                for _ in range(1000):                           # C has arrived
+                    if d._running[key][1] == 2:
+                        break
+                    time.sleep(0.005)
+                self.assertEqual(d._running[key][1], 2)
+                self.assertFalse(c_in.wait(0.3), "C ran while B was running")
+                b_go.set()
+                tb.join(10)
+                tc.join(10)
+                self.assertEqual(most[0], 1)
+                self.assertEqual(got["A"], "raised")
+                if b_ends == "result":
+                    self.assertEqual(ran, ["A", "B"])
+                    self.assertEqual((str(got["C"]), got["C"].note), (str(got["B"]), "repeat_not_run"))
+                else:
+                    self.assertEqual((ran, got["B"]), (["A", "B", "C"], "raised"))
+                    self.assertEqual(json.loads(str(got["C"]))["by"], "C")
+                self.assertEqual(d._running, {})
+
     def test_another_tool_or_other_arguments_is_another_call(self):
         d = server.Dedup(10.0, clock=self.clock)
         for tool, args in (("t", ["a"]), ("u", ["a"]), ("t", ["a", ""]), ("t", ["A"]), ("t", [["a"]])):
@@ -1307,6 +1590,82 @@ class RecordsTest(_Parts):
         with mock.patch.object(server, "_append_line", side_effect=OSError("disk full")):
             server.log_access("POST", "/mcp", 200, "passed")
             server.log_write("t", ["a"], [], "done", ["x"])
+
+
+class StateFilesStayOutOfGitTest(_Parts):
+    """state_dir may point at the folder of the program. Every file the server and the keeper write there
+    is named in .gitignore, and no file that is given out with the program is."""
+    ROOT = Path(server.__file__).resolve().parent
+
+    def state_names(self):
+        names = {getattr(server.CFG, name).name for name in dir(type(server.CFG))
+                 if name.endswith("_file") and isinstance(getattr(type(server.CFG), name), property)}
+        self.assertGreaterEqual(len(names), 14, names)
+        names |= {"server.lock", "answered.made", "key", "config.toml",
+                  "autostart-8791.json", "autostart-49152.json", "autostart.log", "autostart.log.1"}
+        # a file that is being written: <name>.<random>.tmp, then a rename
+        names |= {f"{n}.0a1b2c3d.tmp" for n in ("seen.json", "schema.json", "heard.json", "caught.json",
+                                               "snoozed.json")} | {"key.0a1b2c3d4e5f6a7b.tmp"}
+        return sorted(names)
+
+    def patterns(self):
+        lines = (self.ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+        return [x.strip() for x in lines if x.strip() and not x.startswith("#")]
+
+    def ignored(self, name: str) -> bool:
+        import fnmatch
+        # (the patterns of this file are names and folders, without a slash inside: each part of a path is
+        # held against each of them)
+        parts = name.split("/")
+        for p in self.patterns():
+            self.assertNotIn("/", p.rstrip("/"), p)
+            self.assertFalse(p.startswith("!"), p)
+            if p.endswith("/"):
+                if any(fnmatch.fnmatchcase(part, p[:-1]) for part in parts[:-1]):
+                    return True
+            elif any(fnmatch.fnmatchcase(part, p) for part in parts):
+                return True
+        return False
+
+    def test_every_state_file_is_named_in_gitignore(self):
+        for name in self.state_names():
+            for where in ("", "state/", "a/b/"):
+                with self.subTest(name=where + name):
+                    self.assertTrue(self.ignored(where + name))
+
+    def test_no_file_of_the_program_is_ignored(self):
+        given = ["server.py", "gate.py", "extras.py", "policy.toml", "config.example.toml", "requirements.txt",
+                 "README.md", "README.ja.md", "SECURITY.md", "CHANGELOG.md", "LICENSE", ".gitignore",
+                 "testdata/orca-1.4.305-commands.json", "autostart/keep_running.py", "autostart/windows-task.ps1",
+                 "autostart/com.orca-duet-mcp.keep-running.plist", "docs/voice-trial.md",
+                 "test_server.py", "test_parts.py", "test_gate.py", "test_extras.py", "test_autostart.py",
+                 "test_e2e.py", "check_live.py"]
+        for name in given:
+            with self.subTest(name=name):
+                self.assertTrue((self.ROOT / name).exists(), name)
+                self.assertFalse(self.ignored(name))
+
+    def test_git_itself_agrees(self):
+        """The same two lists, asked of git (when git and a repository are here)."""
+        import shutil as _shutil
+        git = _shutil.which("git")
+        if not git:
+            self.skipTest("no git")
+        inside = subprocess.run([git, "-C", str(self.ROOT), "rev-parse", "--show-toplevel"], capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=60)
+        if inside.returncode != 0 or Path(inside.stdout.strip()).resolve() != self.ROOT:
+            self.skipTest("this folder is not the top of a git repository")
+        names = self.state_names()
+        def named(paths):       # (bytes: a text pipe on Windows would end each name with a carriage return)
+            r = subprocess.run([git, "-C", str(self.ROOT), "check-ignore", "--no-index", "--stdin"],
+                               input=("\n".join(paths) + "\n").encode("utf-8"), capture_output=True, timeout=60)
+            return r.stdout.decode("utf-8").split()
+        self.assertEqual(sorted(named(names)), names)
+        tracked = subprocess.run([git, "-C", str(self.ROOT), "ls-files"], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", timeout=60).stdout.split("\n")
+        tracked = [t for t in tracked if t]
+        self.assertGreater(len(tracked), 15)
+        self.assertEqual(named(tracked), [], "files of the program that .gitignore names")
 
 
 # ---------------------------------------------------------------- what the tools say about themselves
@@ -1561,7 +1920,63 @@ class RunTest(_Parts):
                 self.assertIn("Do not send it again", d["nextSteps"])
                 self.assertEqual(self.names(), ["run-current", "send", "run-current"])
                 self.assertEqual(server._load_sent()[-1]["handle"], "run:" + mine)   # read_replies still looks there
+                self.assertEqual(server._load_sent()[-1]["untracked"], "binding")    # and it is written with the letter
         self.assertEqual(len(server.SEND_LIMITER._sent), 5)             # each of them was a send
+
+    def test_a_letter_whose_binding_was_lost_is_never_said_to_have_no_reply(self):
+        """Later the Run's inbox reads fine and is empty. That says nothing about a letter that was sent while
+        the binding could not be seen: every tool says "cannot be followed", and a reply that is there is
+        returned all the same. A letter sent with the binding in place says "no reply yet"."""
+        server.configure(config(reply_inbox="run", enable_progress=True))
+        server.ensure_run()
+        mine, answer = self.made[0], self.answer
+        ids = iter(("msg_lost000001", "msg_kept000001"))
+        box = []
+
+        def orca(args):
+            if args[1] == "send":
+                qid = next(ids)
+                if qid.startswith("msg_lost"):
+                    self.bound = "run_ffffffffffff"
+                return {"messageId": qid}
+            if args[1] == "inbox":
+                return {"messages": list(box)}
+            if args[1] == "work":
+                return {"items": []}
+            return answer(args)
+        self.calls.side_effect = orca
+        lost = json.loads(server._wrap("ask_orchestrator", server.do_ask_orchestrator, "s", "one"))
+        self.assertEqual(lost["status"], "accepted_untracked")
+        self.bound = mine
+        kept = json.loads(server._wrap("ask_orchestrator", server.do_ask_orchestrator, "s", "two"))
+        self.assertEqual(kept["status"], "accepted")
+        self.assertEqual([d.get("untracked") for d in server._load_sent()], ["binding", None])
+        d = _loads(server._wrap("read_replies", server.do_read_replies))
+        self.assertEqual([(q["questionId"], q["replies"]) for q in d["questions"]],
+                         [("msg_kept000001", "no reply yet"), ("msg_lost000001", server.NOT_FOLLOWED)])
+        d = _loads(server._wrap("read_replies", server.do_read_replies, True))
+        self.assertEqual((d["withoutReply"], d["couldNotCheck"], d["cannotFollow"]), (1, 0, 1))
+        p = _loads(server._wrap("progress", server.do_progress, "msg_lost000001"))
+        self.assertEqual(p["question"]["replies"], server.NOT_FOLLOWED)
+        p = _loads(server._wrap("progress", server.do_progress, "msg_kept000001"))
+        self.assertEqual(p["question"]["replies"], 0)
+        with mock.patch.object(server, "POLL_SEC", 0.01), mock.patch.object(server, "WAIT_SEC", 0.05):
+            w = _loads(asyncio.run(server._await_wrap("wait_reply", server.do_wait_reply, "msg_lost000001")))
+            self.assertEqual(w["status"], "cannot follow")
+            self.assertIn("Do not send it again", w["nextSteps"])
+            self.assertIn("Do not call wait_reply again", w["nextSteps"])
+            w = _loads(asyncio.run(server._await_wrap("wait_reply", server.do_wait_reply, "msg_kept000001")))
+            self.assertEqual(w["status"], "not yet")
+        # a reply that did arrive in the Run's inbox is returned
+        box.append({"id": "msg_reply00009", "to_handle": "run:" + mine, "thread_id": "msg_lost000001",
+                    "type": "status", "from_handle": "bot:x", "subject": "Re", "body": "the reply", "payload": None,
+                    "created_at": "2026-01-01T00:00:00Z"})
+        d = _loads(server._wrap("read_replies", server.do_read_replies))
+        self.assertEqual(d["questions"][1]["replies"][0]["body"], "the reply")
+        p = _loads(server._wrap("progress", server.do_progress, "msg_lost000001"))
+        self.assertEqual(p["question"]["replies"], 1)
+        w = _loads(asyncio.run(server._await_wrap("wait_reply", server.do_wait_reply, "msg_lost000001")))
+        self.assertEqual(w["status"], "replied")
 
     def test_a_new_start_uses_the_run_of_the_start_before(self):
         first = server.ensure_run()
@@ -1666,6 +2081,18 @@ class GateToolsTest(_Parts):
     def open_gate(self, installed=test_gate.CHECKED, **kw):
         server.configure(config(**{**GATE_TOOLS, **kw}))
         server.GATE = gate.Gate(gate.load_policy(server.CFG.policy_path), GATE_COMMANDS, installed)
+        self.running(installed)
+
+    def running(self, version):
+        """The version the Orca that runs names from now on (an exception: reading it fails that way)."""
+        if getattr(self, "_running", None) is not None:
+            self._running.stop()
+        raises = isinstance(version, BaseException)
+        self._running = mock.patch.object(server, "orca_version", **({"side_effect": version} if raises else
+                                                                     {"return_value": version}))
+        seen = self._running.start()
+        self.addCleanup(self._running.stop)
+        return seen
 
     def plain(self, answer):
         raises = callable(answer) or isinstance(answer, BaseException)
@@ -1726,6 +2153,94 @@ class GateToolsTest(_Parts):
                 self.assertIn(word, out)
         plain.assert_not_called()
         self.assertEqual(_lines(server.CFG.writes_file), [])
+
+    def test_an_orca_that_changes_while_the_server_runs_closes_the_writes_for_good(self):
+        # The gate is made once. Then the Orca that runs names another version, or none.
+        rename = ["chat", "rename", "--session=c", "--name=t"]
+        close = ["worktree", "rm", "--worktree=id:1"]
+        for after_start in ("1.5.0", ""):
+            for tool, fn, args in (("orca_write", server.do_orca_write, rename),
+                                   ("orca_write_confirm", server.do_orca_write_confirm, close)):
+                with self.subTest(now=after_start, tool=tool):
+                    self.open_gate(enable_orca_write_confirm=True)
+                    made = server.GATE
+                    server.DEDUP = server.Dedup()
+                    plain = self.plain(_done('{"ok": true, "result": {}}'))
+                    self.assertEqual(server.the_gate().judge(args).kind, server.GATE_KIND[tool])
+                    self.assertEqual(json.loads(server._wrap(tool, fn, args))["status"], "done")
+                    self.assertEqual(plain.call_count, 1)
+                    seen = self.running(after_start)
+                    out = server._wrap(tool, fn, [*args[:-1], args[-1] + "2"])
+                    self.assertTrue(out.startswith("Refused: "), out)
+                    self.assertIn("Nothing was run", out)
+                    self.assertIn("stay closed until the server is started again", out)
+                    self.assertIn("1.5.0" if after_start else "of a version that could not be read", out)
+                    self.assertEqual(plain.call_count, 1)
+                    self.assertEqual(seen.call_count, 1)
+                    self.assertEqual(len(server.WRITE_LIMITER._sent), 1)       # the refused one took no place
+                    server.WRITE_LIMITER._sent.clear()
+                    # the old version comes back: the same gate stays closed, and the version is not asked for
+                    seen = self.running(test_gate.CHECKED)
+                    for again in (args, [*args[:-1], args[-1] + "3"]):
+                        out = server._wrap(tool, fn, again)
+                        self.assertTrue(out.startswith("Refused: "), out)
+                    self.assertIs(server.GATE, made)
+                    self.assertFalse(made.writes_checked)
+                    self.assertEqual(plain.call_count, 1)
+                    self.assertEqual(seen.call_count, 0)
+                    # reads go on
+                    self.assertTrue(server._wrap("orca_read", server.do_orca_read,
+                                                 ["worktree", "list", "--json"]).startswith(server.DATA_LINE))
+                    self.assertEqual(plain.call_count, 2)
+
+    def test_the_version_is_read_just_before_each_write_and_a_failure_to_read_it_closes(self):
+        rename = ["chat", "rename", "--session=c", "--name=t"]
+        order = []
+        self.running(None)
+        self._running.stop()
+        self.open_gate()
+        self._running.stop()
+
+        def answer(argv):
+            order.append(argv)
+            if argv == server.VERSION_ARGS:
+                return _done(json.dumps({"ok": True, "result": {"runtime": {"appVersion": test_gate.CHECKED}}}))
+            return _done('{"ok": true, "result": {}}')
+        self.plain(answer)
+        self.assertEqual(json.loads(server._wrap("orca_write", server.do_orca_write, rename))["status"], "done")
+        self.assertEqual(order, [server.VERSION_ARGS, [*rename, "--json"]])
+        del order[:]
+
+        def silent(argv):
+            order.append(argv)
+            if argv == server.VERSION_ARGS:
+                raise subprocess.TimeoutExpired(["orca", *argv], 30)
+            return _done('{"ok": true, "result": {}}')
+        self.plain(silent)
+        out = server._wrap("orca_write", server.do_orca_write, [*rename[:-1], "--name=u"])
+        self.assertTrue(out.startswith("Refused: "), out)
+        self.assertEqual(order, [server.VERSION_ARGS])
+        self.assertFalse(server.GATE.writes_checked)
+        self.assertTrue(server.GATE.closed_after_start)
+        self.assertEqual(len(server.WRITE_LIMITER._sent), 1)
+
+    def test_health_that_sees_another_orca_closes_the_writes(self):
+        self.open_gate(enable_health=True)
+        self.plain(_done('{"ok": true, "result": {}}'))
+        def gate_now():
+            g = json.loads(server._wrap("health", server.do_health).split("\n", 1)[1])["gate"]
+            return g["tableMatchesOrca"], g["writesOpen"], g["orcaChangedSinceStart"], g["orcaSeenByGate"]
+        self.assertEqual(gate_now(), (True, True, False, test_gate.CHECKED))
+        self.running("")                    # Orca does not answer health: no write would run now, but the
+        self.assertEqual(gate_now(), (True, False, False, test_gate.CHECKED))    # gate is not closed by that
+        self.running(test_gate.CHECKED)
+        self.assertEqual(gate_now(), (True, True, False, test_gate.CHECKED))
+        self.running("1.5.0")
+        self.assertEqual(gate_now(), (False, False, True, "1.5.0"))
+        self.running(test_gate.CHECKED)     # the old version is back: the gate stays closed
+        self.assertEqual(gate_now(), (False, False, True, "1.5.0"))
+        out = server._wrap("orca_write", server.do_orca_write, ["chat", "rename", "--session=c", "--name=t"])
+        self.assertTrue(out.startswith("Refused: "), out)
 
     def test_the_three_ends_of_a_write(self):
         for printed, code, status, counted in (('{"ok": false, "error": {"code": "not_found"}}', 1, "refused_by_orca", 0),
@@ -2135,8 +2650,8 @@ class DocsOf03Test(unittest.TestCase):
         says = {"README.md": ("**The mark is the claim of the AI that carried the words.** No machine checks that you said them.",
                               "**Do not choose \"Always allow\" for `answer_item`, `answer_ticket`, `ask_orchestrator` or the two write\n"
                               "  tools in claude.ai.**",
-                              "**The bots that receive the messages need a rule of their own**",
-                              "This server cannot make a bot follow that rule."),
+                              "**The bots that receive the messages need a rule of their own.**",
+                              "This server cannot make a bot follow\n  it, and without it the mark is only a line of text."),
                 "README.ja.md": ("**印は、言葉を運んだ AI の申告です。** 持ち主が本当にそう言ったかを、機械は確かめていません。",
                                  "に「常に許可」(Always allow)を選ばないでください。**",
                                  "**受け取る BOT の側に、決まりが要ります。**",
@@ -2154,15 +2669,46 @@ class DocsOf03Test(unittest.TestCase):
                 self.assertNotIn(-1, order, [ph for ph, at in zip(phrases, order) if at < 0])
                 self.assertEqual(order, sorted(order))
 
+    def test_the_rule_for_the_receiving_bot_is_written_once_and_says_what_two_answers_are(self):
+        says = {"README.md": ("1. **Whose words.**", "2. **An approval takes two answers.**",
+                              "when the first marked answer arrives, stop and do nothing yet",
+                              "Ask once more with a **new\n     question** on the item (a new event)",
+                              "whose `Question-ID:` is the key of that new question, so an event\n     number other "
+                              "than the first one's",
+                              "3. **What is not the second answer.**", "(`e12#1` and `e12#2` are one event)",
+                              "the same message delivered again", "another answer to the\n     first question",
+                              "an answer whose `Choice:` line and words say different things",
+                              "no machine checks that it was you who answered twice"),
+                "README.ja.md": ("1. **誰の言葉か。**", "2. **承認は、答えが2回そろってから。**",
+                                 "印の付いた1回目の答えが届いた所で止まり、まだ何もしない",
+                                 "項目に**新しい問い**(新しい出来事)を出して、もう一度確かめる",
+                                 "`Question-ID:` がその新しい問いの鍵(1回目とは別の出来事の番号)",
+                                 "3. **2回目に数えない物。**", "(`e12#1` と `e12#2` は1つの出来事)",
+                                 "同じ手紙がもう一度届いた物", "1回目の問いへの別の答え",
+                                 "`Choice:` の行と言葉が食い違う答え",
+                                 "2回とも本人が答えたかを、機械は確かめていません")}
+        for name, phrases in says.items():
+            text = self._read(name)
+            with self.subTest(doc=name):
+                self.assertEqual([text.count(ph) for ph in phrases], [1] * len(phrases),
+                                 [ph for ph in phrases if text.count(ph) != 1])
+                order = [text.index(ph) for ph in phrases]
+                self.assertEqual(order, sorted(order))
+                # it stands in the part that says what the mark does not do, before the tools are described
+                head = "**What the mark does not do." if name == "README.md" else "**印にできない事。"
+                tail = "### What `list_needs_you` returns" if name == "README.md" else "### `list_needs_you` が返す物"
+                self.assertLess(text.index(head), order[0])
+                self.assertLess(order[-1], text.index(tail))
+
     def test_every_document_says_that_0_3_0_was_not_run_on_a_mac(self):
         says = {"README.md": ("**Version 0.3.0 is not published. It was made and tried on one Windows computer. It was not run on a Mac\n"
                               "and not on Linux, and it was not connected to claude.ai.**",
                               "- **A Mac.** Nothing of 0.3.0 was run on macOS", "**It has not been run on a Mac.**",
-                              "**Registering the task was not\ntried**"),
+                              "**Whether the registered task starts a server was not seen**"),
                 "README.ja.md": ("**版 0.3.0 は公開していません。作ったのも試したのも、Windows の PC 1台です。Mac でも Linux でも動かしておらず、"
                                  "claude.ai にもつないでいません。**",
                                  "- **Mac。** 0.3.0 の物は、macOS では何も動かしていません", "**Mac では動かしていません。**",
-                                 "**タスクの登録は試していません。**"),
+                                 "**登録したタスクがサーバーを起こす所は見ていません。**"),
                 "CHANGELOG.md": ("**not run on a Mac or on Linux, and not connected to claude.ai**",
                                  "a launchd file for macOS that **has not been run on a Mac**"),
                 "autostart/com.orca-duet-mcp.keep-running.plist": ("THIS FILE HAS NOT BEEN RUN ON A MAC.",)}

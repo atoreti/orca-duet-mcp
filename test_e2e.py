@@ -1910,8 +1910,10 @@ class NewPartsTest(_Live):
         self.assertEqual(lines[1:], ["Item: #1 Choose the release date", "Question-ID: e2#1",
                                      "Question: Friday or Monday?", "Owner's words (as carried):",
                                      "  Friday, please.", ""])           # the words as they came, blanks and all
-        self.assertEqual([(x["step"], x.get("key"), x.get("item")) for x in self.srv.lines("answered.jsonl")],
-                         [("made", None, None), ("carried", "e2#1", 1)])
+        self.assertEqual([(x["step"], x.get("key"), x.get("item"), x.get("delivery"))
+                          for x in self.srv.lines("answered.jsonl")],
+                         [("made", None, None, None), ("carried", "e2#1", 1, None),
+                          ("outcome", "e2#1", 1, "accepted")])
         self.assertNotIn("Friday", json.dumps(self.srv.lines("answered.jsonl")))
         # the same question gets no second answer from here, whatever the words
         again = self.srv.call("answer_item", bot=LEAD, number=1, words="Monday after all.", question_key="e2#1")
@@ -2267,6 +2269,38 @@ class AddedPartsTest(_Live):
         self.assertNotIn("Something else.", self.srv.log_text())
 
 
+class OrcaUpdatedWhileRunningTest(unittest.TestCase):
+    """The writes of the gate close for good when the Orca that runs is no longer the one the server started
+    with. A server of its own: after this test its writes are closed."""
+
+    def test_an_orca_that_changed_while_the_server_ran_closes_the_writes_for_good(self):
+        srv = LiveServer(config=GATE_ON).start()
+        try:
+            sc = base_scenario()
+            sc["gate"] = {"mode": "ok"}
+            srv.set_scenario(sc)
+
+            def renames():
+                return [j["argv"] for j in srv.journal() if j["argv"][:1] == ["chat"]]
+
+            first = _loads(srv.call("orca_write", args=["chat", "rename", "--session=s1", "--name=one"]))
+            self.assertEqual(first["status"], "done")
+            sc["version"] = "1.4.999"                   # Orca was updated; the server kept running
+            srv.set_scenario(sc)
+            out = srv.call("orca_write", args=["chat", "rename", "--session=s1", "--name=two"])
+            self.assertTrue(out.startswith("Refused: "), out)
+            self.assertNotIn("two", out)
+            del sc["version"]                           # the old version again: the writes stay closed
+            srv.set_scenario(sc)
+            out = srv.call("orca_write", args=["chat", "rename", "--session=s1", "--name=three"])
+            self.assertTrue(out.startswith("Refused: "), out)
+            self.assertEqual(renames(), [["chat", "rename", "--session=s1", "--name=one", "--json"]])
+            read = srv.call("orca_read", args=["worktree", "list", "--json"])       # reads go on
+            self.assertEqual(read.split("\n")[0], DATA_LINE)
+        finally:
+            srv.stop()
+
+
 class RunAcrossRestartTest(unittest.TestCase):
     """A reply that arrives after the terminal of the server was closed is read by the server that is started
     next, in another terminal: it went to the mailbox of the Run, and the new server binds the same Run."""
@@ -2328,7 +2362,8 @@ class RunAcrossRestartTest(unittest.TestCase):
             self.assertEqual(second["status"], "accepted")
             self.assertEqual([x["body"].split("\n")[2] for x in srv.outbox()["sent"]],
                              ["Question-ID: e2#1", "Question-ID: e31#1"])
-            self.assertEqual([x["key"] for x in srv.lines("answered.jsonl")[1:]], ["e2#1", "e31#1"])
+            self.assertEqual([(x["step"], x["key"]) for x in srv.lines("answered.jsonl")[1:]],
+                             [("carried", "e2#1"), ("outcome", "e2#1"), ("carried", "e31#1"), ("outcome", "e31#1")])
         finally:
             srv.stop()
 

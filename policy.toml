@@ -8,7 +8,9 @@
 # Made from `orca --help`, `orca <command> --help` and `orca agent-context --json` of the Orca version named
 # below, on Windows. Writes ("write" and "confirm") are run only when the installed Orca is exactly this
 # version: after an update of Orca, look at schema-diff.log in the state folder and at the help of the
-# commands you use, then write the new version here.
+# commands you use, then write the new version here. The server reads the version of Orca when it starts
+# and again right before every write. When Orca was updated while the server kept running, or its version
+# cannot be read then, the writes close and stay closed until the server is started again.
 #
 # You can edit this file. A line you move to a more open kind is your decision: the server cannot tell
 # whether a command is safe, it only knows what this table says.

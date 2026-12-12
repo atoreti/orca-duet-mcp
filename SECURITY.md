@@ -34,8 +34,10 @@ This is a small project without a team behind it: there is no promised response 
 - Making the server run an orca command that is neither one of its fixed shapes nor let through by the
   command gate (`gate.py`, `policy.toml`), or run anything else. A command the table lets through although it
   should not counts too.
-- Making the server send to a bot other than the configured orchestrator and the bots of `send_bots`, or send
-  or write more than the hourly limits.
+- Making `ask_orchestrator` send to a bot other than the configured orchestrator and the bots of
+  `send_bots`, making `answer_item` send to a bot other than the one the item belongs to (a bot of `bots`,
+  or the orchestrator), or making the server send or write more than the hourly limits. The table below
+  says for each tool which bots it reaches.
 - Making the server send a message that starts with the mark of a carried answer
   (`[Carried answer via answer_item]` or `[Carried answer via answer_ticket]`) through any tool other than
   `answer_item` and `answer_ticket`, or without the first line the code writes.
@@ -45,19 +47,54 @@ This is a small project without a team behind it: there is no promised response 
   second answer to a question that already got one.
 - Making the keeper or the Windows task script start, register or remove anything other than what the
   README says (the server of the configured port; the task `\orca-duet-mcp\keep-running-<port>`).
-- Tool results that carry more than the README promises (items that are not open, unrelated inbox messages,
-  local paths, the account name, the key).
-- The key or message text ending up in the logs.
+- Tool results that carry more than the README and the table below say (items that are not open, unrelated
+  inbox messages, the key; the home folder or the account name in a sentence the server wrote itself).
+  A path or a link inside a text that a bot or a person wrote is passed on as it was written: that is in
+  the table, and not a finding.
+- The key or message text ending up in the logs. That includes `errors.log`: the arguments of a call
+  (a subject, a body, carried words, a command line) must not be written there on any failure, a time-out
+  included.
+- Making the command gate run a write after the Orca that runs was seen to be another version than the one
+  the server started with, or while its version cannot be read.
 
 Problems in Orca, Tailscale or claude.ai themselves belong to those projects; please report them there.
 
-- Getting more out of `progress`, `catch_up`, `health` or `my_answers` than the README says they return:
-  a description, the text of a question or of an event, a reply's body, a path, a key, or anything of a
-  bot that is not in `bots`.
+- Getting more out of `progress`, `catch_up`, `health` or `my_answers` than the table below says they
+  return: from `progress`, `health` or `my_answers` a description, the text of a question or of an event,
+  or a reply's body; from any of them a key, or an item of a bot that is not in `bots` now. (What they
+  return from the record about a bot that was taken out of the settings is in the table.)
 - Making `snooze` change anything outside `snoozed.json`, or making an item that was put aside vanish from
   the result of `list_needs_you` without being counted in `snoozedCount`.
-- Making `ask_orchestrator` send a preset without the AI line, or send a held request without
-  `confirm_new`.
+- Making `ask_orchestrator` send a preset without the AI line, send a held request without
+  `confirm_new`, or let `confirm_new` pass a request other than the one that was held.
+- Making `read_replies`, `wait_reply` or `catch_up` mark a reply as returned that was not in a result.
+
+### Which bots a tool reaches, what it returns and what it keeps
+
+The same table is in the README, in both languages. "Now" is what the settings allow at this
+moment. "From the record" is what a tool returns from files this server wrote earlier, also about a bot
+you have taken out of the settings since.
+
+| Tool | Bots it reaches now | What it returns from the record | Text it returns that a bot or a person wrote | What it keeps |
+|---|---|---|---|---|
+| `list_needs_you`, `show_item` | The bots of `bots` and the orchestrator; only items that need you or wait | Nothing | Titles, questions, choices, descriptions, what "done" means, events (`show_item`) | `seen.json`: the ids of the last list |
+| `ask_orchestrator` | Sends to the orchestrator and the bots of `send_bots`. A bot that is only in `bots` gets no request | Nothing | Nothing | `sent.jsonl`: id, inbox, time, tool, name of the bot. **The subject only with `check_pending_before_ask`.** Never the body |
+| `answer_item` | Sends to the bot an item belongs to: a bot of `bots`, or the orchestrator. A bot that is only in `send_bots` gets no carried answer | Nothing | Nothing | `answered.jsonl`: question key, name of the bot, item number, what became of the send. `sent.jsonl`: as above, with item number and question key. Never the words |
+| `read_replies`, `wait_reply` | Reads the inboxes this server sent from | Replies to the last 50 letters of `sent.jsonl`, **also to a bot that is no longer in the settings** | The subject and the body of a reply, and the name of its sender | `heard.json`: the ids of the replies that were returned |
+| `progress` | With a bot and a number: the bots of `bots` and the orchestrator, **items in every state** | With a question id: when it was sent, with which tool, the **name of the bot it went to (also one no longer in the settings)**, how many replies. The item and the work of that bot only while it is in `bots` | Titles of items and of the bot's work. Never a description, a question text or an event text | Nothing |
+| `catch_up` | The bots of `bots` and the orchestrator | The replies not yet returned, as for `read_replies` (sender, subject, time; no body). The place you stopped at: bot and number, **also when that bot is no longer in the settings** ("could not be read") | For new and changed items what `list_needs_you` returns: **titles, questions, choices, what "done" means**. For items that left: the title | `caught.json`: bot, number, event number, status of what waited, and the place you stopped at. No text |
+| `my_answers` | None (it reads the record, and the inbox for the count of replies) | Every question that was taken for a carried answer: time, **name of the bot (also one no longer in the settings)**, item number, question key, what became of the send | Nothing | Nothing |
+| `health` | None | The time of the newest line of `errors.log` | Nothing | Nothing |
+| `snooze` | The bots of `bots` and the orchestrator; only items that wait | Nothing | Nothing | `snoozed.json`: bot, number, event number, times |
+| `orca_help`, `orca_read`, `orca_write`, `orca_write_confirm` | **Not limited to the bots of the settings**: what the command gate lets through, on the whole Orca | Nothing | What the command prints (`orca_read` also the records of chats) | `writes.log`, `placed.jsonl`: command, names of flags, outcome, ids. No values |
+| `answer_ticket` | No bot: your ticket tool | Nothing | Nothing | `writes.log`: the outcome. Never the words |
+
+Text that a bot or a person wrote is passed on as it was written, cut to a length: **a path or a link
+inside a title, a question or a reply reaches claude.ai as it stands.** The home folder and the account
+name are replaced only in what the server writes itself (error sentences) and in what the commands of the
+gate print. Taking a bot out of `bots` or `send_bots` stops new reads and sends for it; what the record
+holds about it is still returned as the table says, until you delete the files (the README says how, under "Removing it").
+
 
 ## Known limits (not vulnerabilities of this server)
 
@@ -76,7 +113,11 @@ Problems in Orca, Tailscale or claude.ai themselves belong to those projects; pl
   read what the reading commands of orca return, also the chat records of every agent on that Orca. What
   those records hold was written by others and can try to instruct the AI that reads it.
 - The command gate knows the commands of one Orca version. With another version it runs no writes; the
-  reads of its table still run.
+  reads of its table still run. The version is read when the server starts and again right before every
+  write; an Orca that is updated between that look and the command itself is not seen.
+- A send whose binding to the Run changed while it ran and was back right after it is not noticed
+  (the reply then arrives somewhere else, and the tools say "no reply yet").
+- `check_pending_before_ask` only knows whether a reply came. It does not look at the state of the work.
 
 The README says the same under "Who wrote a message: the marks".
 

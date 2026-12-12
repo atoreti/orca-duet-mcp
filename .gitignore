@@ -5,12 +5,27 @@ __pycache__/
 *.pyc
 
 # Never commit keys, logs or local settings.
-# (By default they live outside this folder in ~/.config/orca-duet-mcp/, but people may point state_dir here.)
+# (By default they live outside this folder in ~/.config/orca-duet-mcp/. Keep it that way, or give the state
+# a folder of its own. Should state_dir point at this folder all the same, every file the server and the
+# keeper write is named here: test_parts.py holds this list against the names in server.py.)
 key
 *.key
 calls.log
 *.log
+*.log.*
 sent.jsonl
+answered.jsonl
+answered.made
+placed.jsonl
+server.lock
+run.json
+seen.json
+heard.json
+caught.json
+snoozed.json
+schema.json
+autostart-*.json
+*.tmp
 config.toml
 .env
 .state/

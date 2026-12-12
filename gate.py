@@ -231,14 +231,25 @@ class Gate:
     """A policy and the commands of the installed Orca. judge() is the only thing it does.
 
     `installed` is the version of the installed Orca ("" when it could not be read). Writes are judged
-    "unchecked" unless it is the version the table was checked for."""
+    "unchecked" unless it is the version the table was checked for.
+
+    close_writes() is for the server: when the Orca that runs is seen to be another one than at the start, or
+    its version cannot be read just before a write, the writes of this gate stay closed. Nothing opens them
+    again: a new gate has to be made (the server makes one when it starts)."""
 
     def __init__(self, policy: Policy, commands: dict, installed: str = ""):
         self.policy = policy
         self.commands = {**commands, **policy.extra}       # (the table's own entry wins for a command in both)
         self.installed = installed
         self.writes_checked = bool(policy.orca_version) and installed == policy.orca_version
+        self.closed_after_start = False
         self._longest = max((name.count(" ") + 1 for name in self.commands), default=1)
+
+    def close_writes(self, seen: str) -> None:
+        """`seen` is the version read now ("" when it could not be read)."""
+        self.writes_checked = False
+        self.installed = seen
+        self.closed_after_start = True
 
     def _blocked(self, name: str) -> bool:
         return name in self.policy.blocked_flags or any(name.endswith(s) for s in self.policy.blocked_suffixes)
@@ -353,8 +364,12 @@ class Gate:
             return Verdict("unchecked", command, shown,
                            f"the table of this server was checked for Orca {self.policy.orca_version}, and the "
                            f"Orca installed here is {self.installed or 'of a version that could not be read'}. "
-                           f"Until the owner has looked at what changed (schema-diff.log) and written the new "
-                           f"version into policy.toml, only reads are run")
+                           + ("That was seen after this server had started, so its writes stay closed until "
+                              "the server is started again; if the version is another one then, the owner "
+                              "looks at what changed (schema-diff.log) and writes it into policy.toml first. "
+                              "Until then only reads are run" if self.closed_after_start else
+                              "Until the owner has looked at what changed (schema-diff.log) and written the new "
+                              "version into policy.toml, only reads are run"))
         return Verdict(kind, command, shown, "")
 
     def counts(self) -> dict:

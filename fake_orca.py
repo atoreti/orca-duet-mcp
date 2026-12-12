@@ -312,7 +312,7 @@ def _run(argv: list, home: Path) -> int:
     if "--help" in argv:                        # the help of a command: text, no envelope
         sys.stdout.write("fake orca help for: " + " ".join(a for a in argv if a != "--help") + "\n")
         return 0
-    if argv == ["status", "--json"] and "gate" not in sc:
+    if argv == ["status", "--json"]:
         # what the server reads the version of the running Orca from ("version" in the scenario names another)
         return _answer({"app": {"running": True}, "runtime": {"state": "ready",
                                                               "appVersion": sc.get("version", "1.4.305")}})

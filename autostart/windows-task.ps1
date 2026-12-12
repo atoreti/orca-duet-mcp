@@ -16,9 +16,15 @@
   is registered. -Port is only a cross-check: when it is given and the settings of the server name another
   port, nothing is registered and the script says so.
 
-  -Uninstall removes that task and nothing else, and only when the task is one this script made: its
-  program and the script it runs must be the ones named in the plan. The server, its settings and its key
-  stay as they are.
+  -Uninstall removes that task and nothing else, and only when the task is one this script made: it is in
+  the task folder above, its program is a Python and the script it runs is the keep_running.py next to this
+  file. It does not read the settings of the server: it looks at what is registered, so it also works after
+  the config file was changed or deleted. With one such task, that one is removed; with more than one, give
+  -Port (the number at the end of the task name) or -Config (the file the task was registered with).
+  The server, its settings and its key stay as they are. Take the task out BEFORE you stop the server for
+  good or delete its files: otherwise the task starts it again within a minute.
+
+  -Config is made a full path before it is used: the task does not run in the folder you call this from.
 
   Do not install this when the computer already has something that starts the server again
   (two keepers for one port only get in each other's way).
@@ -68,6 +74,7 @@ $keeper = Join-Path $here "keep_running.py"
 if (-not $Python) { $Python = Join-Path $root ".venv\Scripts\python.exe" }
 
 foreach ($path in @($keeper, $Python)) {
+    if ($Uninstall -and $path -eq $Python) { continue }     # a Python that is gone does not keep the task in
     if (-not (Test-Path -LiteralPath $path)) {
         Write-Output "Not found: $path"
         Write-Output "Nothing was changed."
@@ -86,6 +93,72 @@ function Quote([string]$text) {
     if ($text -match '[\x00-\x1f"]') { throw "A path or value holds a quote or a control character: nothing was changed." }
     $tail = [regex]::Match($text, '\\+$').Value
     return '"' + $text + $tail + '"'
+}
+
+# The task runs in another folder than the one this script is called from: a full path, always.
+if ($Config) {
+    if (-not [System.IO.Path]::IsPathRooted($Config)) { $Config = Join-Path (Get-Location).Path $Config }
+    $Config = [System.IO.Path]::GetFullPath($Config)
+}
+
+function MadeHere($task) {
+    # A task this script made: one action, a Python as the program, the keeper next to this file first.
+    $actions = @($task.Actions)
+    if ($actions.Count -ne 1) { return $false }
+    $program = [string]$actions[0].Execute
+    $isPython = ($program -in @($runner, $Python)) -or ((Split-Path -Leaf $program) -match '^pythonw?\.exe$')
+    return $isPython -and ([string]$actions[0].Arguments).StartsWith((Quote $keeper) + " ")
+}
+
+if ($Uninstall) {
+    # What is registered is looked at, not the settings of the server: the config file may have changed or
+    # be gone since the task was made, and the task must still be found.
+    $all = @(Get-ScheduledTask -TaskPath $TaskPath -ErrorAction SilentlyContinue |
+        Where-Object { $_.TaskName -match '^keep-running-[0-9]{1,5}$' })
+    $made = @($all | Where-Object { MadeHere $_ })
+    if ($Port -ne 0) {
+        $made = @($made | Where-Object { $_.TaskName -eq "keep-running-$Port" })
+    } elseif ($Config) {
+        $made = @($made | Where-Object { (([string]$_.Actions[0].Arguments) + " ").Contains(" --config " + (Quote $Config) + " ") })
+    }
+    if ($made.Count -eq 0) {
+        # (a task of another copy of this keeper is none of this script's: it is named only when -Port asks for it)
+        $others = @()
+        if ($Port -ne 0) { $others = @($all | Where-Object { $_.TaskName -eq "keep-running-$Port" }) }
+        if ($others.Count -gt 0) {
+            Write-Output "A task with that name is there, but it does not run this keeper (another program or another script):"
+            foreach ($t in $others) { Write-Output "  $TaskPath$($t.TaskName)" }
+            Write-Output "It was not made by this script, so it is left alone. Nothing was changed."
+            exit 1
+        }
+        Write-Output "There is no such task. Nothing was changed."
+        exit 0
+    }
+    if ($made.Count -gt 1) {
+        Write-Output "More than one task of this keeper is registered:"
+        foreach ($t in $made) { Write-Output "  $TaskPath$($t.TaskName)   $([string]$t.Actions[0].Arguments)" }
+        Write-Output "Say which one: -Uninstall -Port <the number at the end of the name>. Nothing was changed."
+        exit 1
+    }
+    $found = $made[0]
+    $TaskName = $found.TaskName
+    Write-Output "Task      : $TaskPath$TaskName"
+    Write-Output "Program   : $([string]$found.Actions[0].Execute)"
+    Write-Output "Arguments : $([string]$found.Actions[0].Arguments)"
+    # Only a task this script made is removed (looked at once more, on the very task that is removed).
+    $mine = MadeHere $found
+    if (-not $mine) {
+        Write-Output "The task with that name does not run this keeper (another program or another script)."
+        Write-Output "It was not made by this script, so it is left alone. Nothing was changed."
+        exit 1
+    }
+    if ($DryRun) {
+        Write-Output "Dry run: -Uninstall would remove the task named above. Nothing was changed."
+        exit 0
+    }
+    Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Confirm:$false
+    Write-Output "Removed the task. The server, its settings and its key were not touched."
+    exit 0
 }
 
 # Ask the keeper which address it will look at. It reads the settings of the server and starts nothing.
@@ -115,30 +188,6 @@ Write-Output "When      : at logon, then every minute"
 Write-Output "Program   : $runner"
 Write-Output "Arguments : $arguments"
 
-if ($Uninstall) {
-    if ($DryRun) {
-        Write-Output "Dry run: -Uninstall would remove the task named above. Nothing was changed."
-        exit 0
-    }
-    $found = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
-    if (-not $found) {
-        Write-Output "There is no such task. Nothing was changed."
-        exit 0
-    }
-    # Only a task this script made is removed: one action, this program, this keeper script first.
-    $actions = @($found.Actions)
-    $mine = ($actions.Count -eq 1) -and ($actions[0].Execute -in @($runner, $Python)) `
-        -and ([string]$actions[0].Arguments).StartsWith((Quote $keeper) + " ")
-    if (-not $mine) {
-        Write-Output "The task with that name does not run this keeper (another program or another script)."
-        Write-Output "It was not made by this script, so it is left alone. Nothing was changed."
-        exit 1
-    }
-    Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Confirm:$false
-    Write-Output "Removed the task. The server, its settings and its key were not touched."
-    exit 0
-}
-
 # These only build objects in memory. Nothing is registered by them.
 $action = New-ScheduledTaskAction -Execute $runner -Argument $arguments -WorkingDirectory $root
 $atLogon = New-ScheduledTaskTrigger -AtLogOn -User $user
@@ -155,5 +204,5 @@ if ($DryRun -or -not $Install) {
 Register-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Action $action -Trigger @($atLogon, $everyMinute) `
     -Settings $settings -Principal $principal `
     -Description "Starts the orca-duet MCP server when nothing listens on $where." | Out-Null
-Write-Output "Registered. To remove it: run this script with -Uninstall."
+Write-Output "Registered. To remove it: run this script with -Uninstall (before you stop the server for good or delete its files)."
 exit 0

@@ -69,7 +69,29 @@ details under "Added to 0.3.0: by voice, progress, catching up".
 - **`catch_up`** (`enable_catch_up`): what changed since it was last called, counted by the server, and the
   item you stopped at.
 - **`health`** (`enable_health`), **`my_answers`** (`enable_my_answers`), **`snooze`** (`enable_snooze`).
-- New optional arguments, which change nothing when left out: `list_needs_you(bot, only_new, limit, order)`,
+- **`errors.log` never holds the arguments of a call.** For the tools that take text it holds the kind of
+  the error with numbers and fixed words; a time-out is written without the command for every tool.
+- **The command gate reads the version of Orca again right before every write.** An Orca that was updated
+  while the server kept running closes the writes until the server is started again.
+- **A send whose reply cannot be followed is remembered as such** (`"untracked": "binding"` in
+  `sent.jsonl`): `read_replies`, `wait_reply`, `progress`, `my_answers` and the check before a new request
+  say "cannot be followed" for it, never "no reply yet".
+- **`answered.jsonl` gets a second line per answer** that says what became of the send (`delivery`), and
+  `my_answers` returns it. A line that only takes the question does not mean that the message arrived.
+- **No result is JSON that was cut in the middle.** A result that would be too long leaves out whole
+  entries and says how many (`truncated.tooLong`); `read_replies` and `wait_reply` return the replies that
+  fit, say how many are left (`more`, `moreReplies`), and note only the returned ones in `heard.json`.
+- **`catch_up`** reads an item by itself before it calls it gone when the list of its bot came back full
+  (`beyondList`), and two calls at the same time no longer put an older mark over a newer one (`markNote`).
+- **`health`** tells apart "the settings allow it" and "it would go out right now", for sending
+  (`configured`, `possible`) and for the writes of the gate (`writeToolsOn`, `writesOpen`).
+- **`confirm_new=true`** lets through only the request that was held, and the check before a new request
+  looks at every request of the last 24 hours.
+- The README and SECURITY.md have one table that says, for each tool, which bots it reaches, what it
+  returns from the record, which text of bots it passes on and what it keeps. `.gitignore` names every
+  state file.
+- New optional arguments, which leave the result as it was when left out (`read_replies` and `wait_reply`
+  note in `heard.json` which replies they returned, whatever the arguments): `list_needs_you(bot, only_new, limit, order)`,
   `show_item(compare_a, compare_b, decision)`, `read_replies(only_unheard)`, `answer_item(choice)`,
   `ask_orchestrator(preset, confirm_new)`.
 - **`answer_item(choice)`** adds one line to the message, `Choice: #<n> <label>`, between `Question:` and
@@ -126,10 +148,14 @@ details under "Added to 0.3.0: by voice, progress, catching up".
 - `--check` has lines for the tools, the gate, where replies arrive and the entrance (new setting
   `entrance`: `none`, `tailscale-funnel` or `other`). The start screen has `Replies:`, `Tools:` and `Gate:`.
 - `autostart/`: a keeper that starts the server when its port is silent (`keep_running.py`; it reads the
-  port from the settings of the server, so the two cannot look at different ports), a script that puts it
-  into the Windows Task Scheduler and takes it out again (`windows-task.ps1`; without `-Install` it
+  port from the settings of the server, hands the config file on as a full path, hands on
+  `ORCA_DUET_HOST`, `ORCA_DUET_PORT` and `ORCA_DUET_STATE_DIR` of its own environment, and tells the server
+  which address it watches: a server whose settings name another address does not start), a script that
+  puts it into the Windows Task Scheduler and takes it out again (`windows-task.ps1`; without `-Install` it
   registers nothing, the task is `\orca-duet-mcp\keep-running-<port>`, and `-Uninstall` removes only a
-  task that runs this keeper), and a launchd file for macOS that **has not been run on a Mac**.
+  task that runs this keeper, which it finds from what is registered, also after the config file is gone),
+  and a launchd file for macOS that **has not been run on a Mac**. Take the task out before you stop the
+  server for good.
 - Tests: `test_parts.py`, `test_gate.py`, `test_autostart.py`, `test_extras.py`.
 
 ### Holes that remain (read before you turn `answer_item` on)
