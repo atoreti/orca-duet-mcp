@@ -2915,10 +2915,12 @@ class RemovalDocsTest(unittest.TestCase):
         c = server.Config(state_dir=str(Path(_TMP) / "listing"))
         written = sorted(p.name for p in (c.key_file, c.log_file, c.error_file, c.sent_file, c.access_file,
                                           c.writes_file, c.placed_file, c.seen_file, c.schema_file,
-                                          c.schema_diff_file, c.run_file, c.answered_file))
-        self.assertEqual(written, ["access.log", "answered.jsonl", "calls.log", "errors.log", "key", "placed.jsonl",
-                                   "run.json",
-                                   "schema-diff.log", "schema.json", "seen.json", "sent.jsonl", "writes.log"])
+                                          c.schema_diff_file, c.run_file, c.answered_file, c.snoozed_file,
+                                          c.heard_file, c.caught_file))
+        self.assertEqual(written, ["access.log", "answered.jsonl", "calls.log", "caught.json", "errors.log",
+                                   "heard.json", "key", "placed.jsonl", "run.json",
+                                   "schema-diff.log", "schema.json", "seen.json", "sent.jsonl", "snoozed.json",
+                                   "writes.log"])
         # Every path the code builds under the state folder is one of these.
         src = (self.HERE / "server.py").read_text(encoding="utf-8")
         import re
@@ -4401,7 +4403,8 @@ class CallerValuesInDiagnosticsTest(_Base):
         server.configure(test_config(enable_answer_item=True, enable_answer_ticket=True,
                                      ticket_answer_command=[sys.executable, "-c", "pass", "{id}"],
                                      enable_orca_help=True, enable_orca_read=True, enable_orca_write=True,
-                                     enable_orca_write_confirm=True))
+                                     enable_orca_write_confirm=True, enable_progress=True, enable_catch_up=True,
+                                     enable_health=True, enable_my_answers=True, enable_snooze=True))
         try:
             tools = asyncio.run(server.build_mcp().list_tools())
         finally:

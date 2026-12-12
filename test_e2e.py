@@ -2057,6 +2057,216 @@ class NewPartsTest(_Live):
         self.assertNotIn("NOT-THE-KEY", text)
 
 
+class AddedPartsTest(_Live):
+    """What was added to 0.3.0 before it was finished (spoken, progress, catch_up, health, my_answers,
+    snooze, a choice by its number, presets, the look at an earlier request), through a real MCP client and
+    a server process."""
+
+    ADDED = ["catch_up", "health", "my_answers", "progress", "snooze"]
+    WORKSPACE = "WORKSPACE-NAME-THAT-STAYS"
+    config = ('enable_answer_item = true\nreply_inbox = "run"\nenable_spoken = true\nenable_progress = true\n'
+              'enable_catch_up = true\nenable_health = true\nenable_my_answers = true\nenable_snooze = true\n'
+              'check_pending_before_ask = true\n'
+              '[presets.morning]\nsubject = "Plan for today"\nbody = "What is on for today?"\n')
+
+    def scenario(self) -> dict:
+        sc = base_scenario()
+        sc["bots"][LEAD][0]["question"] = {
+            "eventId": "e2", "text": "Which day? Reason for the recommendation: fewer people are away.",
+            "decisions": [{"question": "Which day?", "replies": [
+                {"label": "Friday", "detail": "It ships this week. And more.", "recommended": True},
+                {"label": "Monday", "detail": "It ships next week.", "recommended": False}]}]}
+        sc["events"]["1"] = [event("e1", "first note"), event("e2", "EVENT-TEXT-THAT-STAYS"),
+                             {"id": "e3", "kind": "status", "actor": {"kind": "bot"},
+                              "data": {"from": "needs_you", "to": "in_progress"}, "at": 1700000000003}]
+        sc["work"] = {LEAD: {"botName": LEAD, "workspaces": [], "items": [
+            {"id": "w1", "title": "Build the chart", "agent": "claude", "state": "working", "idle": True,
+             "dispatchId": "ctx_1", "workspace": self.WORKSPACE, "server": None, "pr": None,
+             "startedAt": 1700000002000, "source": {"source": "app", "title": self.WORKSPACE}},
+            {"id": "w2", "title": "Old job", "agent": "codex", "state": "completed", "dispatchId": "ctx_2",
+             "workspace": self.WORKSPACE, "server": None, "pr": None, "startedAt": 1700000001000,
+             "source": {"source": "app", "title": self.WORKSPACE}}]}}
+        return sc
+
+    def setUp(self):
+        super().setUp()
+        self.srv.set_scenario(self.scenario())
+
+    def sent(self) -> list:
+        return self.srv.outbox()["sent"]
+
+    def writes(self) -> list:
+        """The commands since the test began that are not one of the reads these tools may run."""
+        reads = (["bot", "item", "list"], ["bot", "item", "show"], ["bot", "work", "list"])
+        return [a for a in self.calls() if a[:3] not in reads and a[:2] not in (
+            ["orchestration", "inbox"], ["orchestration", "run-current"]) and a != ["status", "--json"]]
+
+    def test_the_added_tools_are_listed_with_their_hints_and_the_instructions_speak_of_voice(self):
+        status, _, body = self.srv.single("tools/list")
+        self.assertEqual(status, 200)
+        tools = {t["name"]: t for t in json.loads(body)["result"]["tools"]}
+        self.assertEqual(sorted(tools), sorted([*TOOLS, "answer_item", *self.ADDED]))
+        for name in self.ADDED:
+            a = tools[name]["annotations"]
+            self.assertEqual((a["readOnlyHint"], a["destructiveHint"], a["openWorldHint"]), (True, False, False), name)
+        self.assertEqual(tools["answer_item"]["inputSchema"]["required"], ["bot", "number", "words", "question_key"])
+        self.assertIn("choice", tools["answer_item"]["inputSchema"]["properties"])
+        self.assertEqual(tools["ask_orchestrator"]["inputSchema"]["required"], ["subject", "body"])
+        self.srv.call("health")
+        self.assertIn("When the user talks by voice, or says they cannot look at the screen", self.srv.instructions)
+        self.assertIn("call answer_item only after a clear yes", self.srv.instructions)
+
+    def test_an_item_comes_with_its_parts_for_voice_and_the_counts(self):
+        out = _loads(self.srv.call("list_needs_you"))
+        one = out["items"][LEAD][0]
+        self.assertEqual(one["question"]["questionKey"], "e2#1")          # nothing of the other fields is gone
+        s = one["spoken"]
+        self.assertEqual((s["topic"]["bot"], s["topic"]["number"], s["topic"]["about"]), (LEAD, 1, "Which day?"))
+        (q,) = s["questions"]
+        self.assertEqual([(c["n"], c["name"], c["effect"], c["recommended"]) for c in q["choices"]],
+                         [(1, "Friday", "It ships this week.", True), (2, "Monday", "It ships next week.", False)])
+        self.assertEqual((q["recommendation"]["n"], q["recommendation"]["by"], q["recommendation"]["reason"]),
+                         (1, "bot", "fewer people are away."))
+        self.assertEqual(s["answerWith"], "answer_item")
+        counts = out["spoken"]["counts"]
+        self.assertEqual((counts["waiting"], counts["needYourAnswer"], counts["snoozed"]), (2, 1, 0))
+        self.assertEqual(self.writes(), [])
+
+    def test_a_choice_by_its_number_is_written_in_the_bots_own_words_and_progress_follows_it(self):
+        sc = self.scenario()
+        sc["send"] = {"reply": "Noted."}
+        self.srv.set_scenario(sc)
+        before = len(self.sent())
+        out = self.srv.call("answer_item", bot=LEAD, number=1, words="that one", question_key="e2#1", choice=3)
+        self.assertTrue(out.startswith("Refused: "), out)                  # not a choice the question offers
+        self.assertEqual(len(self.sent()), before)
+        d = _loads(self.srv.call("answer_item", bot=LEAD, number=1, words="the second one", question_key="e2#1",
+                                 choice=2))
+        self.assertEqual(d["status"], "accepted")
+        (one,) = self.sent()[before:]
+        lines = one["body"].split("\n")
+        self.assertTrue(lines[0].startswith(CARRIED_ITEM), lines[0])
+        self.assertIn("Choice: #2 Monday", lines)
+        self.assertLess(lines.index("Choice: #2 Monday"), lines.index("Owner's words (as carried):"))
+        self.assertEqual(lines[lines.index("Owner's words (as carried):") + 1], "the second one")
+        # how it stands: states, times and titles, and nothing of the texts
+        raw = self.srv.call("progress", question_id=d["questionId"])
+        p = _loads(raw)
+        self.assertEqual((p["question"]["sentWith"], p["question"]["to"], p["question"]["replies"]),
+                         ("answer_item", LEAD, 1))
+        a = p["answered"]
+        self.assertEqual((a["questionKey"], a["item"]["status"], a["stillAsksThisQuestion"]),
+                         ("e2#1", "needs_you", True))
+        self.assertEqual([(e["id"], e["kind"]) for e in a["afterTheQuestion"]], [("e3", "status")])
+        self.assertEqual(p["work"]["counts"], {"working": 1, "completed": 1})
+        self.assertEqual([w["title"] for w in p["work"]["notFinished"]], ["Build the chart"])
+        for kept in (self.WORKSPACE, "EVENT-TEXT-THAT-STAYS", "description of item", "the second one", "Noted."):
+            self.assertNotIn(kept, raw)
+        # an item in any state, by bot and number
+        p = _loads(self.srv.call("progress", bot=LEAD, number=3))
+        self.assertEqual((p["item"]["title"], p["item"]["status"], p["item"]["asksYouNow"]),
+                         ("Finished long ago", "done", False))
+        out = self.srv.call("progress", bot=HELPER, number=3)
+        self.assertTrue(out.startswith("Refused: item 3 does not belong to"), out)
+        # what was carried from here, without the words
+        raw = self.srv.call("my_answers")
+        (mine,) = _loads(raw)["answers"]
+        self.assertEqual((mine["bot"], mine["item"], mine["questionKey"], mine["questionId"], mine["replies"]),
+                         (LEAD, 1, "e2#1", d["questionId"], 1))
+        self.assertNotIn("the second one", raw)
+        self.assertNotIn("the second one", self.srv.log_text())
+        self.assertEqual([a[:2] for a in self.writes()], [["orchestration", "send"]])
+
+    def test_catch_up_says_what_changed_since_it_was_called_and_keeps_a_place(self):
+        first = _loads(self.srv.call("catch_up"))
+        if first["since"] is None:
+            self.assertIn("this call set the mark", first["firstTime"])
+        sc = self.scenario()
+        sc["bots"][LEAD][1]["status"] = "done"                             # item 2 does not wait any more
+        sc["bots"][LEAD].append(item(8, LEAD, "needs_you", "A new one", question={"eventId": "e9", "text": "Now?"}))
+        self.srv.set_scenario(sc)
+        seen = _loads(self.srv.call("catch_up", peek=True))
+        self.assertEqual(seen["markMoved"], False)
+        out = _loads(self.srv.call("catch_up", stopped_at_bot=LEAD, stopped_at_number=8))
+        for d in (seen, out):
+            self.assertEqual([(i["bot"], i["number"]) for i in d["new"]], [(LEAD, 8)])
+            self.assertEqual([(g["number"], g["title"], g["now"]) for g in d["gone"]],
+                             [(2, "Waiting for the test run", "done")])
+            self.assertEqual((d["counts"]["new"], d["counts"]["gone"], d["counts"]["waitingNow"]), (1, 1, 2))
+            # the bot the fake Orca does not know is an error, never "nothing there"
+            self.assertEqual(d["counts"]["couldNotRead"], 1)
+            self.assertTrue(any(e.startswith(GHOST + ": ") for e in d["errors"]), d["errors"])
+        self.assertEqual(out["stoppedAt"], {"bot": LEAD, "number": 8, "remembered": True})
+        sc["bots"][LEAD][-1]["question"] = {"eventId": "e12", "text": "And now?"}
+        self.srv.set_scenario(sc)
+        again = _loads(self.srv.call("catch_up"))
+        self.assertEqual(again["since"], out["asOf"])
+        self.assertEqual((again["new"], [i["number"] for i in again["questionChanged"]]), ([], [8]))
+        self.assertEqual((again["resume"]["number"], again["resume"]["question"]),
+                         (8, "the question changed: read it again from the start"))
+        self.assertEqual(self.writes(), [])
+
+    def test_snooze_writes_one_file_and_changes_nothing_in_orca(self):
+        before = len(self.sent())
+        d = _loads(self.srv.call("snooze", bot=LEAD, number=1, hours=2))
+        self.assertEqual((d["snoozed"], d["number"]), (True, 1))
+        out = _loads(self.srv.call("list_needs_you"))
+        self.assertEqual([i["number"] for i in out["items"][LEAD]], [2])
+        self.assertEqual(([i["number"] for i in out["snoozed"][LEAD]], out["snoozedCount"]), ([1], 1))
+        # a new question brings it back by itself
+        sc = self.scenario()
+        sc["bots"][LEAD][0]["question"]["eventId"] = "e7"
+        self.srv.set_scenario(sc)
+        out = _loads(self.srv.call("list_needs_you"))
+        self.assertEqual(([i["number"] for i in out["items"][LEAD]], out["snoozedCount"]), ([1, 2], 0))
+        self.srv.set_scenario(self.scenario())
+        self.assertEqual(_loads(self.srv.call("list_needs_you"))["snoozedCount"], 1)
+        back = _loads(self.srv.call("snooze", bot=LEAD, number=1, hours=0))
+        self.assertEqual((back["snoozed"], back["wasSnoozed"]), (False, True))
+        self.assertEqual(_loads(self.srv.call("list_needs_you"))["snoozedCount"], 0)
+        out = self.srv.call("snooze", bot=LEAD, number=3)
+        self.assertTrue(out.startswith("Refused: item 3 of Lead is not in the list"), out)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(len(self.sent()), before)
+        self.assertTrue((self.srv.state / "snoozed.json").exists())
+
+    def test_health_says_what_works_and_none_of_the_texts(self):
+        raw = self.srv.call("health")
+        h = _loads(raw)
+        self.assertEqual((h["server"], h["orca"], h["sending"]["possible"], h["sending"]["why"]),
+                         (server_version(), {"answers": True, "version": "1.4.305"}, True, None))
+        self.assertEqual((h["replyInbox"]["kind"], h["replyInbox"]["hasRun"], h["replyInbox"]["boundNow"]),
+                         ("run", True, True))
+        self.assertLessEqual(h["sending"]["leftThisHour"], h["sending"]["limitPerHour"])
+        self.assertEqual(sorted(h["tools"]), sorted([*TOOLS, "answer_item", *self.ADDED]))
+        for kept in (str(self.srv.tmp), str(self.srv.tmp).replace("\\", "\\\\"), self.srv.key, HANDLE):
+            self.assertNotIn(kept, raw)
+        self.assertEqual(self.writes(), [])
+
+    def test_a_preset_goes_out_as_written_and_a_second_request_is_held_until_the_owner_says_so(self):
+        before = len(self.sent())
+        d = _loads(self.srv.call("ask_orchestrator", subject="", body="", preset="morning"))
+        self.assertEqual(d["status"], "accepted")
+        (one,) = self.sent()[before:]
+        self.assertEqual((one["to"], one["subject"]), (f"bot:{LEAD}", "Plan for today"))
+        lines = one["body"].split("\n")
+        self.assertEqual(lines[0], AI_LINE)                                # the same first line as every request
+        self.assertIn("What is on for today?", lines)
+        out = self.srv.call("ask_orchestrator", subject="", body="", preset="evening")
+        self.assertTrue(out.startswith("Refused: "), out)
+        # the first one has no reply yet: the next request to the same bot is held, and nothing is sent
+        held = _loads(self.srv.call("ask_orchestrator", subject="Another thing", body="Something else."))
+        self.assertEqual((held["status"], held["sent"]), ("held", False))
+        self.assertEqual((held["pending"]["questionId"], held["pending"]["subject"], held["pendingCount"]),
+                         (d["questionId"], "Plan for today", 1))
+        self.assertEqual(len(self.sent()), before + 1)
+        sent = _loads(self.srv.call("ask_orchestrator", subject="Another thing", body="Something else.",
+                                    confirm_new=True))
+        self.assertEqual(sent["status"], "accepted")
+        self.assertEqual([x["subject"] for x in self.sent()[before:]], ["Plan for today", "Another thing"])
+        self.assertNotIn("Something else.", self.srv.log_text())
+
+
 class RunAcrossRestartTest(unittest.TestCase):
     """A reply that arrives after the terminal of the server was closed is read by the server that is started
     next, in another terminal: it went to the mailbox of the Run, and the new server binds the same Run."""

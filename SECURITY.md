@@ -51,7 +51,23 @@ This is a small project without a team behind it: there is no promised response 
 
 Problems in Orca, Tailscale or claude.ai themselves belong to those projects; please report them there.
 
+- Getting more out of `progress`, `catch_up`, `health` or `my_answers` than the README says they return:
+  a description, the text of a question or of an event, a reply's body, a path, a key, or anything of a
+  bot that is not in `bots`.
+- Making `snooze` change anything outside `snoozed.json`, or making an item that was put aside vanish from
+  the result of `list_needs_you` without being counted in `snoozedCount`.
+- Making `ask_orchestrator` send a preset without the AI line, or send a held request without
+  `confirm_new`.
+
 ## Known limits (not vulnerabilities of this server)
+
+- **By voice, a misheard word can become a carried answer.** The server does not hear you and cannot check
+  that Claude said the answer back before it called `answer_item`; that is asked in the instructions only.
+  `careful` in `spoken` is a list of words and misses approvals worded differently. What limits the damage
+  is what limits it for typed answers: "ask every time" in claude.ai, one carried answer per question, and
+  the receiving bot asking once more before it acts.
+- **`progress` widens what can be read** (items in every state, titles of workers). It is off by default
+  for that reason, and turning it on is your decision.
 
 - The mark of a carried answer is the claim of the AI that carried the words; no machine verifies that the
   owner said them. With "Always allow" chosen in claude.ai, a tool is called without the owner seeing it.

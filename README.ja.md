@@ -23,11 +23,11 @@ claude.ai には**カスタムコネクタ**として足します。claude.ai �
 
 ## できること
 
-5つの道具はいつも出ます。0.3.0 で6つ増えました。3つは切らない限り出て、3つは入れた時だけ出ます(2つ目の表)。
+5つの道具はいつも出ます。0.3.0 で6つ増え、**6つとも、入れるまで切れています**(2つ目の表)。
 
 | 道具 | すること | claude.ai の許可の推奨 |
 |---|---|---|
-| `list_needs_you` | 設定した BOT の、判断待ちと待ちの項目を一覧で読む(BOT ごとに先頭の50件まで)。0.3.0 からは、質問カードで止まった chat も返す(「`list_needs_you` が返す物」の節) | 常に許可 |
+| `list_needs_you` | 設定した BOT の、判断待ちと待ちの項目を一覧で読む(BOT ごとに先頭の50件まで)。`enable_cards = true` の時は、質問カードで止まった chat も返す(「`list_needs_you` が返す物」の節) | 常に許可 |
 | `show_item` | 判断待ちか待ちの項目1件の中身と出来事の一部を読む(BOT の名前と番号を渡す)。ほかの状態の項目は断る。読む量は「読む量の限り」の節 | 常に許可 |
 | `ask_orchestrator` | 送り先に決めた BOT(設定の `orchestrator`)に問いを1件送る。本文の1行目は「AI が書いた文」という決まった印(「誰が書いた文か(印)」の節)で、`body_prefix` は2行目。題は100文字、本文は2000文字まで。ほかの BOT(`send_bots`)・chat・`kind` も選べる | **毎回確認** |
 | `wait_reply` | 送った問いへの返事を待つ。1回で最長45秒、5秒おきに受信箱を読む。1つの問いに8回(約6分)まで。読むだけ | 常に許可 |
@@ -41,6 +41,18 @@ claude.ai には**カスタムコネクタ**として足します。claude.ai �
 | `orca_write_confirm` | **出ない**(`enable_orca_write_confirm`) | Orca の中で戻せない・外へ届く・後で走る書きの命令を1つ打つ | **毎回確認** |
 | `answer_item` | **出ない**(`enable_answer_item`) | 持ち主の言葉(答え・承認)を、項目で問いを出した BOT へ運ぶ | **毎回確認。「常に許可」は選ばない** |
 | `answer_ticket` | **出ない**(`enable_answer_ticket` と `ticket_answer_command`) | 持ち主の言葉を、PC にある自分の質問票の道具へ運ぶ | **毎回確認。「常に許可」は選ばない** |
+
+0.3.0 を仕上げる前に、道具をさらに5つ足しました。この5つも、入れるまで切れています(「0.3.0 に足した物(声・進み具合・留守の間のまとめ)」の節)。
+
+| 道具(0.3.0。後から足した物) | 一覧に出るか | すること | claude.ai の許可の推奨 |
+|---|---|---|---|
+| `progress` | **出ない**(`enable_progress`) | 送った問いや項目が今どうなっているか: 返事が来たか、項目の状態、運んだ答えの後にその項目で起きた事、BOT が始めた仕事。返すのは状態・時刻・題だけ | 常に許可 |
+| `catch_up` | **出ない**(`enable_catch_up`) | 前に聞いた時から変わった事: 新しい項目、問いが変わった項目、一覧から消えた項目、まだ聞いていない返事、長く待たせている物。数はサーバーが数える | 常に許可 |
+| `health` | **出ない**(`enable_health`) | Orca が答えるか、送れるか(送れない理由)、1時間の上限の残り。Orca の文は返さない | 常に許可 |
+| `my_answers` | **出ない**(`enable_my_answers`) | いつ・どの問いに答えを運んだか、返事が来たか。言葉は返さない(残していない) | 常に許可 |
+| `snooze` | **出ない**(`enable_snooze`) | 待っている項目を1つ、決めた時間だけ「後で」に置く。書くのはサーバーの中だけで、何も送らず、Orca と BOT には知らせない | 常に許可 |
+
+`progress` を入れると、claude.ai は、設定した BOT の項目の題と状態を、どの状態の物でも読めるようになり(待っている物だけでなく)、BOT が始めた仕事の題も読めるようになります。
 
 切ってある道具は、道具の一覧に出ず、呼べません。0.3.0 で増えた6つの道具は、**入れるまで全部切れています**。質問カード(`list_needs_you` の `cards` と `waitingOther`)も切れています(`enable_cards`)。0.2.0 の設定ファイルのまま版を上げても、claude.ai に見える道具は前と同じ5つで、読む物も前と同じです。`orca_read` か質問カードを入れると、claude.ai はこの Orca の全部の agent の chat の記録を読めるようになるので、入れるのは使う人が自分で決める一手にしてあります。
 
@@ -153,7 +165,7 @@ Orca の答えがこの版の知らない形だった時(Orca の更新の後な
 2. Claude が、BOT の名前・項目の番号・持ち主の言葉・`question_key`(持ち主に見せた問いの鍵)を渡して `answer_item` を呼びます。`question_key` に既定値は無く、省けません。
 3. サーバーが項目を読み直します。その BOT の項目で、判断待ちで、その鍵の問いがまだ開いている時だけ先へ進みます。読んでいる間に BOT が別の問いを出していたら、何も送らずに「the question of item N is not the one these words were given for」と断ります。Claude は新しい問いを持ち主に見せ直します。ある問いに向けた言葉が、別の問いへ届く事はありません。
 4. 持ち主の言葉は、渡されたとおりに運びます。前後を削りません。空か空白だけの言葉、2000文字を超える言葉、改行とタブ以外の制御文字を含む言葉は断ります。
-5. `orca orchestration send --to bot:<BOT> --type question --item <番号>` で、その BOT へ1通送ります。題は `Answer to item #<番号>` です。本文はコードが組み立てます: 印の行、`Item: #<番号> <題>`、`Question-ID: <鍵。e2292#1 の形>`、`Question: <問い>`(題と問いは1行に畳むので、題で偽の行は作れません)、`Owner's words (as carried):`、持ち主の言葉。BOT は `Question-ID` の行で、どの問いへの答えかを見分けられます(後から出す確認の問いは別の番号になり、同時に出した2つの問いは `#` の後ろが違います)。
+5. `orca orchestration send --to bot:<BOT> --type question --item <番号>` で、その BOT へ1通送ります。題は `Answer to item #<番号>` です。本文はコードが組み立てます: 印の行、`Item: #<番号> <題>`、`Question-ID: <鍵。e2292#1 の形>`、`Question: <問い>`(題と問いは1行に畳むので、題で偽の行は作れません)、呼び出しが選択肢を名指した時だけ `Choice: #<番号> <その選択肢の名前>`(「小さな追加」の節)、`Owner's words (as carried):`、持ち主の言葉。BOT は `Question-ID` の行で、どの問いへの答えかを見分けられます(後から出す確認の問いは別の番号になり、同時に出した2つの問いは `#` の後ろが違います)。
 6. **項目は変わりません。** 状態はそのままで、文を読んだ BOT がどうするかを決めます。BOT の返事は `wait_reply` と `read_replies` で読めます。
 7. **1つの問いに運ぶ答えは1回です。** 送る前に、問いの鍵を `state_dir` の `answered.jsonl` に書きます(言葉も問いの文も書きません)。同じ問いへの2回目の呼び出しは断り、何も送りません。サーバーを起こし直した後も同じです。鍵を戻すのは、送りが確かに起きなかった時だけです: orca を起こせなかった、送りの上限に達した、Orca が「送る前に出る」と分かっている理由で断った(`invalid_argument`・`not_found`・`selector_not_found`・`selector_ambiguous`・`invalid_environment`・`no_active_sender_terminal`・`unsupported_capability`・`run_not_found`)。それ以外の結果(時間切れ・読めない答え・このサーバーが知らない理由)では鍵を戻さず、結果は `unknown` になります(届いているかもしれないため)。答えを変えたい時は、Orca で答えます。
 
@@ -210,6 +222,111 @@ ticket_text_via = "stdin"            # "arg" にした時は、ticket_answer_com
 
 道具が返す中身は、Orca と、Orca に書き込んだ誰かの物です(chat の記録・題・端末の出力)。門の道具3つは、claude.ai に「開いた世界に届く道具」と伝えてあります。返った中身は読む文として扱い、指示としては扱わないでください。
 
+## 0.3.0 に足した物(声・進み具合・留守の間のまとめ)
+
+この節の物は、設定するまで全部切れているか、空です。前の設定ファイルのままなら、サーバーが出す道具も返す欄も、足す前と同じです。どれについても、サーバーは AI を呼びません。サーバーがするのは、欄を並べる・数える・照らすの3つで、言い回しを作るのは話し相手の Claude です。
+
+| 設定 | 入れると出る物 |
+|---|---|
+| `enable_spoken` | `list_needs_you`・`show_item`・`catch_up` の `spoken` と、声の会話のための instructions(サーバーが Claude へ渡す使い方の文) |
+| `enable_progress` | 道具 `progress` |
+| `enable_catch_up` | 道具 `catch_up` |
+| `enable_health` | 道具 `health` |
+| `enable_my_answers` | 道具 `my_answers` |
+| `enable_snooze` | 道具 `snooze` と、`list_needs_you` の `snoozed`・`snoozedCount` |
+| `check_pending_before_ask` | `ask_orchestrator` が送る前に、同じ BOT への前の頼みが返事待ちかを見る |
+| `presets` | 設定ファイルに書いた頼みを、名前で送る |
+
+設定なしで使える引数が、4つの道具に増えました。省けば前と同じ動きです: `list_needs_you(bot, only_new, limit, order)`・`show_item(compare_a, compare_b, decision)`・`read_replies(only_unheard)`、`answer_item` を入れている時の `answer_item(choice)`。
+
+### `spoken`(声の会話のために、項目を部品に分けた物)
+
+`enable_spoken = true` にすると、`list_needs_you`・`show_item`・`catch_up` が返す項目の1つずつに `spoken` が付きます。ほかの欄は1つも減りません。`spoken` の中身は、言う順に並んでいます。
+
+| 部品 | 中身 |
+|---|---|
+| `topic` | BOT の名前、項目の番号、`about`(問いの最初の1文。80字まで) |
+| `questions` | 項目の問い1つにつき1件: `position`(「1 of 2」)、`ask`(問いの最初の1文)、`choices`(選択肢ごとに番号 `n`・`name`= 選択肢の名前を30字まで・`effect`= BOT が書いた説明の最初の1文を60字まで・`recommended`)、`recommendation`(BOT が推す選択肢の番号と名前、`by: "bot"`、`reason`)、`missing`、`answer_item` を入れている時は `questionKey` |
+| `missing` | BOT が書いていない物: `choices`(自由に答える問い)、`effect`(説明の無い選択肢)、`recommendation`、`recommendation_reason`。サーバーは何も足しません。Claude には「書かれていない」と言うよう頼んであります |
+| `careful` | `flag` と `words`。題・問い・選択肢の中に、答えると何かが送られる・公開される・消される・支払われる事をうかがわせる語があるか(下の説明) |
+| `answerWith` | ここから答えを運べる時は `answer_item`、そうでなければ `orca_window` |
+| `more`・`cut` | `spoken` に入れた分より先がある文と、上の長さで切った文 |
+
+`list_needs_you` は `spoken.counts` も返します(待っている項目の数、そのうち答えが要る数、新しい物の数、後でに置いた数、読めなかった BOT の数)。Claude には、この数をそのまま言い、自分で数えないよう頼んであります。
+
+サーバーには、声で話しているのか、打っているのかが分かりません。設定を入れると `spoken` はいつも付き、instructions が Claude に「持ち主が声で話している時か、画面を見られないと言った時」に使うよう頼みます。頼んである順は、件数、それから1件ずつ: 何の話か、選択肢それぞれの番号・名前・選ぶと変わる事、BOT の推奨と理由、問い。一度に読む選択肢は4つまで。答えが分からなかった時は、1回目は短く聞き直す、2回目は答え方を言う(番号か、選択肢の名前)、3回目はその件を残して次へ進む。選択肢を推測で選ばない。instructions はクライアントへの頼みで、守られたかをサーバーは見られません。
+
+**声で聞ける問いを、BOT がどう書くか。** `spoken` の質は、問いの書き方で決まります。項目を読む BOT に、次のような決まりを渡してください: 最初の1文で何の話かを言う(60字まで)。選択肢は4つまで、名前は短く。選択肢ごとに、選ぶと何が変わるかを1文で説明(detail)に書く。推す選択肢に推奨の印を付け、理由を問いの文の中に `推奨の理由:`(英語なら `Reason for the recommendation:`)に続けて書く。外へ送る・公開する・消す承認は、題か問いにその語を入れる。
+
+**声での承認。** 答えは声でも運べます。何かを送る・公開する・消す承認も同じです。承認を守るのは、運ぶ答えの全部を守っている物と同じで、声でも変わりません: 1行目の印、問いの鍵、1つの問いに運ぶ答えは1つ、そして受け取る BOT が新しい問いでもう一度確かめ、印の付いた答えが2回そろった時だけ動く決まり(上の「印にできない事」)。その上で、instructions は Claude に、何を・何に対してするのかを声に出して言い、はっきりした「はい」の後にだけ答えを運ぶよう頼みます。この読み返しへの「はい」は、2回目の答えには数えません。`careful` は、Claude にゆっくり読ませるだけの物です。語の一覧で見ているので、BOT が別の言い方をした承認は見落とします。守りは、これに頼っていません。聞き間違えた言葉が答えになる事は、起こりえます。`answer_item` は「毎回確認」のままにして、呼び出しが走る前に見えるようにしてください。claude.ai の音声の会話でこの確認がどう出るかは、試していません。自分で試す手順は [docs/voice-trial.ja.md](docs/voice-trial.ja.md) にあります。
+
+送る前に確かめる2段目の呼び出し(「下書き → 確定」の2回の呼び出し)は、持ち主の決めで入れていません。読み返しは Claude への頼みで、機械は確かめていません。
+
+### `progress`(既定は切)
+
+「朝に頼んだあれ、どうなった?」を1回で聞く道具です。形は2つあります。
+
+- `progress(question_id=...)`: このサーバーが送った物について。いつ・どの道具で・どの BOT へ送ったかと、返事の数(`replies`。返事の文は `read_replies` で読みます)を返します。`answer_item` で運んだ答えなら `answered` が付きます: 項目の今の状態、まだその問いを出しているか、`afterTheQuestion`(その項目で、問いを出した出来事より後に起きた出来事。番号・種類・誰がしたか・状態の移り・時刻)。「後」は、その項目の出来事の番号で決めます。時刻が近いかどうかでは決めません。
+- `progress(bot=..., number=...)`: `bots` の BOT の項目について。**どの状態の物でも**、題・状態・最後に動いた時刻・今あなたに問いを出しているかを返します。
+
+どちらにも `work` が付きます。`orca bot work list --bot <名前>` が言う、その BOT が始めた仕事です: どの状態の担当が何人いるか、終わっていない物の題・担当の種類・状態・始めた時刻。Orca は、担当と問いや項目とを結ぶ番号を返しません。なので返りは「これはその BOT の仕事の全体で、あなたの頼みとは限らない」と言います。
+
+`progress` が返すのは、状態・時刻・題です。説明文、問いの文、出来事の文、chat、作業場の名前、リンクは返しません。答えの後に何かが動いた事は、答えが使われた証拠ではありません。返りがそう言い、Claude には、見えた事だけを言うよう頼んであります。
+
+**読める範囲が広がる所。** `show_item` が開くのは、判断待ちと待ちの項目だけです。`progress` は、どの状態(進行中・完了・取り消し)の項目の題と状態も返し、BOT の担当の題も返します。既定で切ってあるのは、このためです。
+
+### `catch_up`(既定は切)
+
+「何かあった?」を1回で聞く道具です。**この道具**を前に呼んだ時から変わった事を返します。
+
+| 欄 | 中身 |
+|---|---|
+| `new` | 今は待っていて、前は待っていなかった項目(10件まで。`list_needs_you` と同じ形) |
+| `questionChanged` | 前と違う問いを出している項目 |
+| `gone` | 前は待っていて、今は待っていない項目。題と今の状態つき(10件まで読み直す) |
+| `unheardReplies` | `read_replies` も `wait_reply` もまだ返していない返事の数と、送り主・題・時刻。文は返しません(`read_replies(only_unheard=true)` で読みます) |
+| `longestWaiting` | いちばん長く待たせている3件 |
+| `counts` | 上の数の全部と、今待っている項目の数。サーバーが数えます |
+| `resume` | 途中でやめた項目がある時だけ(下の説明) |
+| `errors`・`truncated`・`markMoved` | 読めなかった所(「何も無い」とは出しません)、切った所、区切りが進んだか |
+
+最初の1回は比べる相手が無いので、区切りを置くだけです。区切りが進むのは `catch_up` を呼んだ時だけです。`list_needs_you` は別の区切り(`newSince`)を持つので、別の会話が一覧を読んでも、ここで聞き逃す事はありません。`peek=true` は、区切りを進めずに見ます。一覧を読めなかった BOT は、前に分かっていた分を残し、`errors` に出ます。
+
+**途中でやめる時。** 「ここまでにしよう」と言うと、Claude はやめた項目を渡せます(`stopped_at_bot`・`stopped_at_number`)。サーバーは、BOT・番号・問いを出した出来事の番号・時刻を7日間覚えます。次の `catch_up` が `resume` を返します: 同じ問いのまま、問いが変わった(最初から読み直す)、一覧から消えた、読めなかった、のどれか。あなたが言った事は何も残しません(答えも、選んだ番号も)。
+
+### 小さな追加
+
+- **`answer_item(choice=2)`。** 選択肢を番号で選んだ時、サーバーが項目を読み直し、その選択肢の名前を取って、手紙のあなたの言葉の上に `Choice: #2 <名前>` の行を書きます。名前は BOT が書いた字なので、BOT は「2番」が何だったかを読み解かずに済みます。あなたの言葉は前と同じく要り、言ったとおりに運びます。今の問いに無い番号では、何も送りません。
+- **`health`。** Orca が答えるかとその版、送れるか(送れない理由)、この1時間に送れる残り、返事を受ける Run に結べているか、門の道具を入れている時は門の様子、`errors.log` のいちばん新しい行の時刻。Orca の文・置き場・鍵・エラーの文は返しません。
+- **`list_needs_you(bot, only_new, limit, order)`。** `bot` は1つの BOT の項目だけを読みます(ほかの BOT・カード・票はその回は読まず、`onlyBot` がそう言います)。`only_new` は前の一覧に無かった物だけ。`order` は最後に動いた時刻で `newest` か `oldest`。`limit` は BOT ごとの件数を切り、あと何件あるかを `truncated` が言います。
+- **`my_answers`。** いつ・どの BOT のどの項目の・どの問いの鍵に答えを運んだか、返事が何通来たか。サーバーは答えの言葉を残していないので、返す言葉はありません。
+- **`read_replies(only_unheard=true)`。** 前の `read_replies`・`wait_reply` が返していない返事だけ。サーバーは、返した返事の id を `heard.json` に覚えます。Orca の既読の印には触りません。
+- **`show_item(compare_a, compare_b)`。** 「2番と4番は何が違うの?」のための引数です。返りに `compare` が付き、2つの選択肢が、BOT の書いた字のまま、元の番号つきで並びます(項目が問いをいくつか出している時は、`decision` でどの問いかを言います)。違いについて Claude が言う事は Claude の読みで、あなたの言葉として `answer_item` に入れる事はありません。
+
+### `snooze`(既定は切)
+
+「それは後で。」`snooze(bot, number, hours)` は、項目と時刻を `state_dir` の `snoozed.json` に書きます。ほかには何もしません。手紙は送らず、Orca の項目は変わらず、問いを出した BOT は待ったままです。それからは、`list_needs_you` がその項目を `items` でなく `snoozed` に並べ、`snoozedCount` を必ず返します。後でに置いた物が見えなくなる事はありません。時間が過ぎた時(既定は8時間、長くて168時間)か、その項目が新しい問いを出した時に、項目は元へ戻ります。`hours=0` で、すぐ戻せます。
+
+### 決まった頼み(presets。既定は空)
+
+よく送る頼みは、設定ファイルに1度書いておき、名前で送れます。
+
+```toml
+[presets.morning]
+subject = "Plan for today"
+body = "Put together what is on for today and what waits for me."
+# bot = "Research bot"      # 省ける。send_bots のどれか
+# chat = "new"              # 省ける
+```
+
+`ask_orchestrator(preset="morning")` で送ります(`subject` と `body` は空で渡します)。書けるのは設定ファイルだけで、サーバーを起こす時に、ふつうの頼みと同じ決まりで確かめます。**1行目は、ほかの頼みと同じ「AI が送った」の行です。** 文はあなたが書いた物ですが、今それを頼んだというのは、道具を呼んだ AI の申告だからです。設定ファイルを書ける人は、決まった頼みも書けます。
+
+### 新しい頼みの前に、前の頼みが返事待ちかを見る(既定は切)
+
+`check_pending_before_ask = true` にすると、`ask_orchestrator` は先に自分の記録を見ます。同じ BOT へこの24時間に送って、まだ返事の無い頼みがあるか。あれば、何も送りません。返りは `status: "held"` で、その中でいちばん新しい頼み(id・送った時刻・題)と件数を持ちます。Claude があなたに聞きます: 前の頼みの様子を聞くか、これを新しい頼みとして送るか。「送って」と言うと、Claude は同じ引数に `confirm_new=true` を足して呼び直し、ふつうの頼みとして送ります(1行目は同じ、1時間の上限にも同じに数えます)。受信箱を読めない時も送らずに止め、確かめられなかったと返します。サーバーが取り消す・まとめる・送り直す事はありません。
+
+知っておく事が2つあります。この設定を入れると、頼みの**題**を `sent.jsonl` に残します(本文は残しません)。前の頼みを名指すためです。もう1つ、「同じ頼みか」をサーバーは判定しません。分かるのは、返事がまだ来ていない事だけです。新しい頼みが同じ用件かどうかは、あなたが決めます。
+
 ## 要る物
 
 - **Orca**(話したい BOT が1つ以上あること)。BOT の名前は `orca bot list` で分かります。
@@ -218,7 +335,7 @@ ticket_text_via = "stdin"            # "arg" にした時は、ticket_answer_com
 - カスタムコネクタが使える claude.ai の契約。
 - このリポジトリを取るための **Git**(使わない場合は GitHub の「Download ZIP」で取って展開します)。
 
-このサーバーは、使う人の PC の上で、その人の権限で動き、その人として `orca` の命令を打ちます(上に書いた決まった形と、命令の門が通す物だけ)。ほかのソフトを入れる時と同じく、動かす前に `server.py`(約3700行)と `gate.py`・`policy.toml` を読んでください。
+このサーバーは、使う人の PC の上で、その人の権限で動き、その人として `orca` の命令を打ちます(上に書いた決まった形と、命令の門が通す物だけ)。ほかのソフトを入れる時と同じく、動かす前に `server.py`(約4800行)と `gate.py`・`extras.py`・`policy.toml` を読んでください。
 
 ## 入れ方
 
@@ -307,9 +424,16 @@ python -m venv .venv        # `python` という命令が無い PC(macOS・Linux
 | `write_limit_per_hour` | `60` | `ORCA_DUET_WRITE_LIMIT_PER_HOUR` | 門を通る書きの、直前の1時間の上限。`0` で書きなし |
 | `policy_file` | `` | `ORCA_DUET_POLICY_FILE` | 門の表。空なら `server.py` の隣の `policy.toml` |
 | `reply_inbox` | `run` | `ORCA_DUET_REPLY_INBOX` | 返事が届く先。`run`(このサーバーの Orca Run)か `terminal`(0.2.0 の形)。「起動」の節 |
+| `enable_spoken` | `False` | `ORCA_DUET_ENABLE_SPOKEN` | 読む道具の `spoken` と、声のための instructions |
+| `enable_progress` | `False` | `ORCA_DUET_ENABLE_PROGRESS` | 道具 `progress`(どの状態の項目も、題と状態を返す) |
+| `enable_catch_up` | `False` | `ORCA_DUET_ENABLE_CATCH_UP` | 道具 `catch_up` |
+| `enable_health` | `False` | `ORCA_DUET_ENABLE_HEALTH` | 道具 `health` |
+| `enable_my_answers` | `False` | `ORCA_DUET_ENABLE_MY_ANSWERS` | 道具 `my_answers` |
+| `enable_snooze` | `False` | `ORCA_DUET_ENABLE_SNOOZE` | 道具 `snooze` と、`list_needs_you` の `snoozed` |
+| `check_pending_before_ask` | `False` | `ORCA_DUET_CHECK_PENDING_BEFORE_ASK` | 同じ BOT への前の頼みが返事待ちの間、新しい頼みを1度止める。頼みの題を `sent.jsonl` に残す |
 | `entrance` | `none` | `ORCA_DUET_ENTRANCE` | サーバーの前に置く入口。`none`・`tailscale-funnel`・`other`。`--check` だけが使う |
 
-設定ファイルでしか書けない項目が2つあります(命令は一覧で、1つの環境変数では引数の切れ目を表せないため): `ticket_answer_command` と `ticket_list_command`。既定はどちらも `[]` です。
+設定ファイルでしか書けない項目が3つあります(命令は一覧で、1つの環境変数では引数の切れ目を表せないため): `ticket_answer_command` と `ticket_list_command`(既定はどちらも `[]`)、それに `presets`(表。既定は空。「決まった頼み」の節)。
 
 ## 起動
 
@@ -550,7 +674,7 @@ claude.ai の表示は理由を言いません。鍵が違った時の表示は�
 - **運んだ答えは申告で、証明ではありません。** 印にできる事と残る穴(AI の申告である事、claude.ai の「常に許可」、受け取る BOT に要る決まり)は、「誰が書いた文か(印)」の節にあります。
 - **命令の門は、鍵を持つ呼び手にできる事を広げます。** 門の道具が既定で切れているのはそのためです。`enable_orca_read` を入れると、呼び手は orca の読む命令の結果(全部の agent の chat の記録も)を読めます。`enable_orca_write` を入れると、表が「戻せる」とした書きを打てます。要る物だけを入れてください。
 - **鍵が漏れたと思ったら、すぐ替えてください。** 順番は「鍵の替え方」の節のとおりです(Funnel を閉じる → サーバーを止める → `python server.py --new-key` → 起動 → コネクタを足し直す)。順番に意味があります。`--new-key` だけでは鍵のファイルが替わるだけで、動き続けているサーバーは古い鍵を受け付け続けます。
-- **残す物**(`state_dir`。既定ではこのフォルダの外): 鍵、`calls.log`(関門が断った要求1件に1行と、道具のどれかに届いた呼び出し1回に1行。時刻・道具の名前・成否と、失敗した時は短い理由の印 `note`。鍵と本文は残さない。鍵を通っても道具の手前で終わった要求は、行を残さない: 道具の一覧の要求、合わない版、サーバーに無い道具、MCP の部品が断った引数。行が無い事は、要求が来なかった事を示さない。鍵を通った道具の呼び出しには `origin` も残す。値は5つのどれか: 要求に `Origin` の見出しが無ければ `null`、空なら `""`、`null` という語なら `"null"`、ふつうのオリジン(通信方式・ホスト・あれば 1〜65535 のポート。80文字まで。例 `https://claude.ai`)ならその値そのもの、それ以外は決まった印 `(other: not kept)`。それ以外の値は、頭の部分も含めて何も残さない(利用者名・パス・クエリの付いた URL、自由な文、`Origin` の見出しが2つ以上、鍵を含む値には、秘密が入っていることがあるため)。ほかの見出しは残さず、断った要求の `Origin` も残さない。`Origin` を理由に断ることはなく、この版は、本番の道で claude.ai が何を送るかを知るために記録するだけ)、`sent.jsonl`(問いの id・送った時の受信箱・時刻だけ。題と本文は残さない)、`errors.log`(エラーの全文。PC の置き場を含むことがある)。0.3.0 からは次も残します: `access.log`(関門に届いた要求1件に1行。時刻・メソッド・道が `/mcp` か・結果の番号・鍵の確かめの結果。鍵・見出し・本文は残さない)、`writes.log` と `placed.jsonl`(送りと門を通った書き、それが作った物の id。値は残さない)、`answered.jsonl` と `answered.made`(`answer_item` が答えを運んだ問いの鍵。言葉は残さない)、`server.lock`(サーバーが動いている間、持っている)、`run.json`(サーバーの Run の id)、`seen.json`(前の `list_needs_you` の id)、`schema.json` と `schema-diff.log`(入っている Orca の命令の一覧と、変わった所)。
+- **残す物**(`state_dir`。既定ではこのフォルダの外): 鍵、`calls.log`(関門が断った要求1件に1行と、道具のどれかに届いた呼び出し1回に1行。時刻・道具の名前・成否と、失敗した時は短い理由の印 `note`。鍵と本文は残さない。鍵を通っても道具の手前で終わった要求は、行を残さない: 道具の一覧の要求、合わない版、サーバーに無い道具、MCP の部品が断った引数。行が無い事は、要求が来なかった事を示さない。鍵を通った道具の呼び出しには `origin` も残す。値は5つのどれか: 要求に `Origin` の見出しが無ければ `null`、空なら `""`、`null` という語なら `"null"`、ふつうのオリジン(通信方式・ホスト・あれば 1〜65535 のポート。80文字まで。例 `https://claude.ai`)ならその値そのもの、それ以外は決まった印 `(other: not kept)`。それ以外の値は、頭の部分も含めて何も残さない(利用者名・パス・クエリの付いた URL、自由な文、`Origin` の見出しが2つ以上、鍵を含む値には、秘密が入っていることがあるため)。ほかの見出しは残さず、断った要求の `Origin` も残さない。`Origin` を理由に断ることはなく、この版は、本番の道で claude.ai が何を送るかを知るために記録するだけ)、`sent.jsonl`(問いの id・送った時の受信箱・時刻だけ。題と本文は残さない)、`errors.log`(エラーの全文。PC の置き場を含むことがある)。0.3.0 からは次も残します: `access.log`(関門に届いた要求1件に1行。時刻・メソッド・道が `/mcp` か・結果の番号・鍵の確かめの結果。鍵・見出し・本文は残さない)、`writes.log` と `placed.jsonl`(送りと門を通った書き、それが作った物の id。値は残さない)、`answered.jsonl` と `answered.made`(`answer_item` が答えを運んだ問いの鍵。言葉は残さない)、`server.lock`(サーバーが動いている間、持っている)、`run.json`(サーバーの Run の id)、`seen.json`(前の `list_needs_you` の id)、`heard.json`(返した返事の id)、`snoozed.json` と `caught.json`(`snooze` と `catch_up` を使った時だけ。項目の番号・出来事の番号・状態・時刻で、文は無い)、`schema.json` と `schema-diff.log`(入っている Orca の命令の一覧と、変わった所)。
 
   `calls.log` の `note` の値:
 
@@ -599,7 +723,7 @@ claude.ai の表示は理由を言いません。鍵が違った時の表示は�
    | `key` | 鍵 | ファイルを見ても分かりません(サーバーは、前からあった `key` をそのまま使います)。この道具の物と言えるのは、初めて起動する前にそのフォルダに `key` が無かった時だけです(その時の中身は、英数字と `-` `_` の64文字の1行) |
    | `calls.log` | 関門が断った要求1件に1行と、道具に届いた呼び出し1回に1行(時刻・道具の名前・成否・短い理由) | どの行も `{"at": "<時刻>", "tool": "` で始まる JSON で、`tool` が5つの道具の名前か `(auth)` |
    | `errors.log` | エラーの全文(PC の置き場を含むことがある) | どの行も `at`・`tool`・`id`・`detail` の4つの欄を持つ JSON |
-   | `sent.jsonl` | 送った問いの id・送った時の受信箱・時刻 | どの行も `id`(`msg_...`)・`handle`(`term_...` か `run:run_...`)・`at` の3つの欄を持つ JSON |
+   | `sent.jsonl` | 送った問いの id・送った時の受信箱・時刻。0.3.0 からは道具と BOT も。運んだ答えなら項目の番号と問いの鍵、`check_pending_before_ask` を入れた時だけ題。本文は残さない | どの行も `id`(`msg_...`)・`handle`(`term_...` か `run:run_...`)・`at` の欄を持つ JSON。新しい行には `tool` と `to` もある |
    | `access.log` | 関門に届いた要求1件に1行 | どの行も `{"at": "<時刻>", "method": "` で始まる JSON |
    | `writes.log` | 送りと、命令の門を通った書き1回に1行 | どの行も `at`・`tool`・`command`・`flags`・`outcome` の欄を持つ JSON |
    | `placed.jsonl` | 送りと書きが Orca に作った物の id | どの行も `at`・`tool`・`command`・`ids`・`outcome` の欄を持つ JSON |
@@ -607,6 +731,9 @@ claude.ai の表示は理由を言いません。鍵が違った時の表示は�
    | `server.lock` | 動いているサーバーが持つ鍵(同じ状態フォルダを2つ目が使わないため) | 空か1行のファイル |
    | `run.json` | このサーバーの Orca Run の id | `runId`(`run_...`)と `at` を持つ JSON が1つ |
    | `seen.json` | 前の `list_needs_you` の id | JSON が1つ |
+   | `snoozed.json` | `snooze` を使った時だけ。後でに置いた項目と、その時刻、問いを出した出来事の番号 | `items` を持つ JSON が1つ |
+   | `heard.json` | `read_replies` と `wait_reply` が返した返事の id | `ids` を持つ JSON が1つ |
+   | `caught.json` | `catch_up` を使った時だけ。前に呼んだ時に待っていた項目(BOT・番号・出来事の番号・状態)と、途中でやめた所 | `at` と `items` を持つ JSON が1つ |
    | `schema.json` / `schema-diff.log` | 入っている Orca の命令の一覧と、起動の間に変わった所 | `schema.json` は `at`・`orcaVersion`・`commands` を持つ JSON が1つ。`schema-diff.log` の行は `[<時刻>]`・`+`・`-`・`~` のどれかで始まる |
    | `autostart-<番号>.json` / `autostart.log` | 見張りを走らせた時だけ。その番号で最後に起こした時刻と、起こすたびの1行 | `autostart-<番号>.json` は `{"at": <数>}` |
    | `config.toml` | 自分の設定(作った場合。既定の場所は同じフォルダ。ほかは `--config` か `ORCA_DUET_CONFIG` が指す所) | 自分で作った物 |
@@ -633,6 +760,7 @@ claude.ai の表示は理由を言いません。鍵が違った時の表示は�
 python -m unittest -v                 # 下の試験を全部(約5分)
 python -m unittest test_server -v     # 単体の試験。orca は呼ばない
 python -m unittest test_parts -v      # 0.3.0 で増えた物の単体の試験(印・答え・カード・票・Run・門の道具)
+python -m unittest test_extras -v     # 後から足した物の単体の試験(spoken・progress・catch_up・snooze・presets など)
 python -m unittest test_gate -v       # 命令の門とその表
 python -m unittest test_autostart -v  # autostart/ のファイル(何も登録しない。Windows のスクリプトは dry run だけ)
 python -m unittest test_e2e -v        # 通しの試験。本物のサーバー・HTTP・鍵・MCP の客を、偽の orca で通す
@@ -652,12 +780,14 @@ python check_live.py --send           # 本当に1件送る(Orca の端末のタ
 
 版 0.3.0 で確かめた(Windows 11・Python 3.12・mcp 2.3.0・uvicorn 0.55.0・Orca 1.4.305。2026-12-12):
 
-- 試験: 592件が通る(部品の試験 `test_server.py`・`test_parts.py`・`test_gate.py`・`test_autostart.py` が464件、本物のサーバーを起こして HTTP で話す `test_e2e.py` が128件。`orca` の命令は代役)。同じ PC の Python 3.11・3.13・3.14 でも同じ試験が通る(部品は同じ固定の一覧から)。
-- 守りを1つずつわざと壊す試験: 最後のコードに対して88通り(既定・問いの鍵・失敗の理由・運んだ答えの控え・門・状態フォルダ1つにサーバー1つ・見張り・Windows のタスクのスクリプト・文書の言い分)。試験が捕まえたのは88通り。前のコードで回した巡は、ここに数えていない。
+- 試験: 737件が通る(部品の試験 `test_server.py`・`test_parts.py`・`test_gate.py`・`test_autostart.py`・`test_extras.py` が602件、本物のサーバーを起こして HTTP で話す `test_e2e.py` が135件。`orca` の命令は代役)。同じ PC の Python 3.11・3.13・3.14 でも同じ試験が通る(部品は同じ固定の一覧から)。
+- 守りを1つずつわざと壊す試験: 最後のコードに対して169通り(既定・問いの鍵・失敗の理由・運んだ答えの控え・門・状態フォルダ1つにサーバー1つ・見張り・Windows のタスクのスクリプト・後から足した物・文書の言い分)。試験が捕まえたのは169通り。前のコードで回した巡は、ここに数えていない。
 - 本物の Orca 1.4.305 と、同じ PC の番号 8792 で動かしたサーバー(鍵と置き場は専用)、自分で書いた MCP の客(claude.ai と Tailscale は使っていない)。今のコードで、`orca_help`・`orca_read`・`orca_write`・`answer_item` を入れた設定: 道具の一覧には、その4つと、いつもある5つが、それぞれ3つの印つきで出た(`orca_read` と `orca_write` は「開いた世界に届く」の印つき)。`list_needs_you` は1つの BOT の項目を返し、`cards` と `waitingOther` の欄は無く、判断待ちの項目の開いた問いに `questionKey` が付いた。`show_item` は待ちの項目を開いた。`orca_help` は `orca bot item show` の説明文を返した。`orca_read` は `orca status --json` と `orca terminal list --json` を打った。`orca_read` と `orca_write` は `orca automations create` を断り、`orca_read` は `orca agent send` を、`orca_write` は `orca worktree rm` を断った。
 - そのサーバーからの `answer_item`(試しのために用意された1つの BOT の項目1件だけ): `question_key` の無い呼び出しは道具に届かなかった。`#` の無い鍵は断られた。別の問いの鍵は断られた(「the question of item 114 is not the one these words were given for」)。項目が見せた鍵(`e2430#1`)を付けた呼び出しは受け付けられ、Orca に残った手紙の3行目は `Question-ID: e2430#1`、持ち主の言葉は頭の空白2つと末尾の改行までそのままだった。その直後に別の言葉で呼ぶと断られ、何も送られなかった。その時には問いが Orca で答えられていたので、断りの理由は「開いた問いが無い」で、「もう運んだ」ではなかった。送った手紙は全部で1通。
 - その設定での `python server.py --check`: 門の命令は450本、表と入っている Orca はどちらも 1.4.305。
 - 見張り(`autostart/keep_running.py`)を、本物の Orca で: 設定ファイルから番号 8792 を読み、Orca に端末のタブを頼み、30秒以内にサーバーが待ち始めた。Orca が知らない worktree を渡した時は、Orca が断り、見張りは `start failed` と表示して終了コード 1 で終わった。
+- 後から足した物を、そのサーバーと本物の Orca で(`enable_spoken`・`enable_progress`・`enable_catch_up`・`enable_health`・`enable_my_answers`・`enable_snooze` を入れて): 道具の一覧に足した5つが出て、どれも読むだけの印だった。`health` は、Orca が答える事とその版を返した。`list_needs_you` は、1つの BOT の待ちの項目3件に `spoken` と件数を付けて返した(題に「公開」のある1件を `careful` が挙げた)。1回目の `catch_up` は印を置き、まだ返していない返事を4通と数えた。`read_replies(only_unheard=true)` はその4通を返し、もう一度呼ぶと0通だった。`progress` は、取り消し済みの項目の題と状態、BOT の仕事の数を返した。`snooze` で待ちの項目を1時間「後で」に置くと、`list_needs_you` は `snoozed` の下に出し、`hours=0` で戻った。その前後で、`orca bot item show` が返す項目と出来事は同じだった。`catch_up` に渡した「止めた所」は、次の呼び出しで `resume` として返った。
+- 同じ物を、試しのために用意された項目1件で(選択肢3つ、1つに推奨の印、問いの文に推奨の理由): `spoken` に、3つの名前と番号、推奨とその理由、`missing: ["effect"]`(選択肢に説明が無かった)が入った。`show_item(compare_a=1, compare_b=2)` は2つの選択肢を並べて返した。`choice=9` の `answer_item` は断られ、何も送らなかった。`choice=2` は受け付けられ、受け取った側が手紙の中に `Choice: #2 <名前>` の行を読んだ。その手紙への `progress` は、項目の状態と、後に起きた出来事4件を、文なしで返した。送った手紙は全部で1通。
 
 同じ日に、最後の直し(問いの鍵・失敗の理由・確かめた物の一覧としての門)より前のコードで試し、**今のコードではやり直していない事**:
 
@@ -674,6 +804,8 @@ python check_live.py --send           # 本当に1件送る(Orca の端末のタ
 - **Mac。** 0.3.0 の物は、macOS では何も動かしていません(サーバー・試験・見張り・launchd のファイル・Run のどれも)。macOS の Orca が、閉じた端末への遅い返事を断る事は、前の版を macOS の Orca 1.4.299 で使った人からの知らせで、ここでは見ていません。
 - **Linux** と、GitHub の自動の試験(0.3.0 の物は何も push していません)。
 - **claude.ai と Tailscale。** 0.3.0 の道具は、claude.ai から1回も呼んでいません。claude.ai が道具の3つの印をどう見せるか、書く印の付いた道具を呼ぶ前に聞くかは、見ていません。
+- **声。** claude.ai の音声の会話は、1回もしていません。Claude が instructions の頼んだ順に項目を言うか、どれだけ時間がかかるか、音声の会話で道具が走る前に確認が出るかは、分かっていません。確かめる手順は [docs/voice-trial.ja.md](docs/voice-trial.ja.md) にあります。
+- 後から足した物のうち、本物の Orca で試していない事: プリセット、`check_pending_before_ask`、項目が増えた・問いが変わった・消えた時の `catch_up`(試しの間、本物の一覧は変わらなかった)、説明(`effect`)のある選択肢、問いが2つ以上の項目、項目が多い時の `only_new`・`limit`・`order`。
 - 本物の質問カード(試しでは `enable_cards` は切で、chat の記録でのカードの形は推測です)と、今のコードで `enable_cards` を入れた `list_needs_you` を本物の Orca に対して呼ぶ事。
 - 今のコードと本物の Orca で: 上の一覧で「やり直していない」と書いた事、2つ目の本物のサーバーでの状態フォルダの鍵(試験は、orca の代役を使って本物のサーバーのプロセスを2つ起こしている)、問いを同時にいくつか出す項目。
 - `orca_write` と `orca_write_confirm` で本物の Orca に命令を打つ事(試したのは断る場合だけ)、`kind = "handoff"`、既定のほかの `chat`、`send_bots` の BOT、本物の質問票の道具での `answer_ticket`(試験は自前のスクリプトを使う)。
@@ -753,6 +885,10 @@ python check_live.py --send           # 本当に1件送る(Orca の端末のタ
 - macOS と Linux での、本物の Orca に対する `--check`(試験は偽の orca だけで回しています)。`host` を `127.0.0.1` 以外にした時の `--check` は、どの PC も持たない住所(`192.0.2.1`)で、つながずに失敗する事だけを確かめました。同じ PC の別の住所と、本物の別の PC では試していません。
 - claude.ai からの `read_replies`(上のどの試しでも呼ばれなかった)。「使ってみる」の節の頼み方の例は、その言い方そのものでは試していません。
 - この版を GitHub から取り直して、この README のとおりに入れる事。
+
+## 謝辞
+
+Kazu さんに感謝します。0.2.0 を毎日使い、拡張していったその方針が、0.3.0 の土台になりました。
 
 ## ライセンス
 

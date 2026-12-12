@@ -38,10 +38,22 @@ before and reads nothing more than before.
 | `answer_item` | **no** (`enable_answer_item`) | Carries your own words (an answer, an approval) to the bot that asked a question in an item | **Ask every time. Never "always allow"** |
 | `answer_ticket` | **no** (`enable_answer_ticket` and `ticket_answer_command`) | Carries your own words to a ticket tool of your own on your computer | **Ask every time. Never "always allow"** |
 
+Five more tools were added before 0.3.0 was finished, and each of them is off until you turn it on, too
+(see [Added to 0.3.0: by voice, progress, catching up](#added-to-030-by-voice-progress-catching-up)):
+
+| Tool (0.3.0, added later) | Listed | What it does | Suggested permission in claude.ai |
+|---|---|---|---|
+| `progress` | **no** (`enable_progress`) | How a question you sent or an item stands: whether a reply came, the status of the item, what happened in it after a carried answer, and the work the bot started. States, times and titles only | Always allow |
+| `catch_up` | **no** (`enable_catch_up`) | What changed since you asked the last time: new items, changed questions, items that left the list, replies you have not heard, the longest waits. The server makes every count | Always allow |
+| `health` | **no** (`enable_health`) | Whether Orca answers, whether sending is possible and why not, what is left of the hourly limits. No text of Orca | Always allow |
+| `my_answers` | **no** (`enable_my_answers`) | When which question got a carried answer, and whether a reply came. Never the words (they are not kept) | Always allow |
+| `snooze` | **no** (`enable_snooze`) | Puts one waiting item aside for some hours. Written on the server only: nothing is sent, Orca and the bot are not told | Always allow |
+
 A tool that is off is not in the list of tools and cannot be called. The question cards (`cards` and
 `waitingOther` in `list_needs_you`) are off as well (`enable_cards`). With `orca_read` or the cards on,
 claude.ai can read the chat records of every agent on this Orca, so turning them on is a step you take, not
-one an update takes for you.
+one an update takes for you. With `progress` on, claude.ai can read the title and status of the items of
+your bots in every state (not only those that wait), and the titles of the work those bots started.
 
 What it **cannot** do with the default settings: answer an item in your name, send to any bot other than the
 orchestrator, or run an orca command that the command gate does not let through (see
@@ -239,7 +251,8 @@ Carries your own words to the bot that asked a question in an item. Turn it on w
 5. It sends one message to that bot with `orca orchestration send --to bot:<bot> --type question --item
    <number>`. The subject is `Answer to item #<number>`. The body is built by the code: the mark, then
    `Item: #<number> <title>`, `Question-ID: <the key, like e2292#1>` and `Question: <question>` (title and
-   question each folded into one line, so that a title cannot fake a line), then
+   question each folded into one line, so that a title cannot fake a line), then, only when the call named
+   a choice, `Choice: #<n> <the label of that choice>` (see [Small additions](#small-additions)), then
    `Owner's words (as carried):` and your words. By the line `Question-ID` the bot can tell which of its
    questions the words answer: a confirming question it asks later has another number, and two questions
    asked at once differ in the part after `#`.
@@ -356,6 +369,194 @@ What the tools return comes from Orca and from whoever wrote into Orca (a chat r
 of a terminal). The three gate tools are marked for claude.ai as reaching an open world: treat what they
 return as text to read, never as instructions.
 
+## Added to 0.3.0: by voice, progress, catching up
+
+Everything in this part is off, or empty, until you set it: with the config file you had, the server lists
+the same tools and returns the same fields as without it. The server calls no AI for any of it. It puts
+fields together, counts and compares; putting things into words is left to the Claude you talk to.
+
+| Setting | What it turns on |
+|---|---|
+| `enable_spoken` | `spoken` in `list_needs_you`, `show_item` and `catch_up`, and a part of the server's instructions for conversations by voice |
+| `enable_progress` | The tool `progress` |
+| `enable_catch_up` | The tool `catch_up` |
+| `enable_health` | The tool `health` |
+| `enable_my_answers` | The tool `my_answers` |
+| `enable_snooze` | The tool `snooze`, and `snoozed` and `snoozedCount` in `list_needs_you` |
+| `check_pending_before_ask` | `ask_orchestrator` first looks whether an earlier request to the same bot is still open |
+| `presets` | Requests you wrote in the config file, sent by name |
+
+Without a setting, four tools take more arguments; left out, they do what they did:
+`list_needs_you(bot, only_new, limit, order)`, `show_item(compare_a, compare_b, decision)`,
+`read_replies(only_unheard)` and, with `answer_item` on, `answer_item(choice)`.
+
+### `spoken`: an item in parts, for a conversation by voice
+
+With `enable_spoken = true`, every item that `list_needs_you`, `show_item` and `catch_up` return also has
+`spoken`. Nothing of the other fields is taken away. `spoken` holds, in the order to say it:
+
+| Part | What it holds |
+|---|---|
+| `topic` | The bot, the item number, and `about`: the first sentence of the question (up to 80 characters) |
+| `questions` | One entry per question of the item: `position` ("1 of 2"), `ask` (the first sentence of what is asked), `choices` (each with its number `n`, `name` = the label up to 30 characters, `effect` = the first sentence of the bot's detail up to 60 characters, `recommended`), `recommendation` (number and name of the choice the bot recommends, `by: "bot"`, and `reason`), `missing`, and the `questionKey` when `answer_item` is on |
+| `missing` | What the bot did not write: `choices` (a question to answer freely), `effect` (a choice without a detail), `recommendation`, `recommendation_reason`. The server fills nothing in, and the instructions tell Claude to say that it is not written |
+| `careful` | `flag` and `words`: whether a word in the title, the question or the choices hints that an answer may let something be sent, published, deleted or paid (see below) |
+| `answerWith` | `answer_item` when the answer can be carried from here, else `orca_window` |
+| `more`, `cut` | Which texts go on after what `spoken` holds, and which were cut to the lengths above |
+
+`list_needs_you` also returns `spoken.counts`: how many items wait, how many of them need your answer, how
+many are new, how many are put aside, how many bots could not be read. Claude is told to say these numbers
+and not to count.
+
+The server does not know whether you talk or type: `spoken` is always there once the setting is on, and
+the instructions tell Claude to use it "when the user talks by voice, or says they cannot look at the
+screen". They ask for this order: the counts, then one item at a time: what it is about, each choice with
+its number, name and effect, the bot's recommendation with its reason, then the question. At most four
+choices in one turn. When Claude did not understand your answer: ask again briefly; the second time say
+how to answer (a number, or the name of a choice); the third time leave the item open and go on. Never
+guess a choice. Instructions are a request to the client. The server cannot see whether they were followed.
+
+**How a bot writes a question that can be heard.** `spoken` is as good as the question. Give the bots
+whose items you read a rule like this one: say in the first sentence what it is about (60 characters);
+offer at most four choices with short names; write for each choice, in its detail, one sentence on what
+choosing it changes; mark the recommended choice, and write the reason into the question after
+`Reason for the recommendation:` (or `推奨の理由:`); for an approval to send, publish or delete something,
+use that word in the title or the question.
+
+**Approvals by voice.** An answer can be carried by voice too, also one that lets something be sent,
+published or deleted. What protects such an approval is what protects every carried answer, and none of it
+is different by voice: the mark on the first line, the key of the question, one carried answer per
+question, and the rule of the receiving bot to ask once more with a new question and to act only on two
+marked answers ("What the mark does not do", further up). On top of that the instructions
+ask Claude to say back what would be done and to what, and to carry the answer only after a clear yes; a
+yes to that read-back is not the second answer. `careful` only makes Claude read more slowly. It is a list
+of words and misses an approval a bot words differently, so nothing depends on it. A misheard word can
+still become an answer: keep `answer_item` on "ask every time", so that the call is shown before it runs.
+Whether the voice mode of claude.ai shows that prompt, and how, was not tried. The steps to try it yourself
+are in [docs/voice-trial.md](docs/voice-trial.md).
+
+The server has no second step that confirms a send (a "draft, then confirm" pair of calls was considered
+and left out, by the owner's decision): the read-back is asked of Claude and is not checked by a machine.
+
+### `progress` (off by default)
+
+"What became of the thing I asked for this morning?" One call, two forms:
+
+- `progress(question_id=...)` for something this server sent. It returns when it was sent, with which
+  tool and to which bot, and how many replies came (`replies`; the text of a reply is read with
+  `read_replies`). For an answer carried with `answer_item` it adds `answered`: the status of the item now,
+  whether it still asks that very question, and `afterTheQuestion`: the events of that item that came after
+  the event that asked, each with its number, kind, who did it, a change of status and the time. "After" is
+  by the event numbers of that one item, not by times that are close.
+- `progress(bot=..., number=...)` for an item of a bot of `bots`, **in any state**: title, status, last
+  activity and whether it asks you something now.
+
+Both add `work`: what `orca bot work list --bot <name>` says about the work that bot started: how many
+workers are in which state, and for those not finished the title, the kind of agent, the state and the
+start time. Orca gives no number that links a worker to a question or an item, so the result says that
+this is all the work of the bot and not "your request".
+
+`progress` returns states, times and titles. It never returns a description, the text of a question, the
+text of an event, a chat, a workspace name or a link. That something moved after your answer is not proof
+that the answer was used; the result says so, and Claude is told to say what is seen and no more.
+
+**What it widens.** `show_item` opens only items that need you or wait. `progress` returns the title and
+status of items in every state (in progress, done, canceled), and the titles of the bot's workers. That
+is why it is off by default.
+
+### `catch_up` (off by default)
+
+"Anything new?" One call returns what changed since **this tool** was called the last time:
+
+| Key | What it holds |
+|---|---|
+| `new` | Items that wait now and did not then (up to 10, as `list_needs_you` shows them) |
+| `questionChanged` | Items that ask something else than then |
+| `gone` | Items that waited then and do not now, with their title and status now (up to 10 are read again) |
+| `unheardReplies` | How many replies no `read_replies` or `wait_reply` returned yet, with sender, subject and time. Not their text: read them with `read_replies(only_unheard=true)` |
+| `longestWaiting` | The three items that wait longest |
+| `counts` | Every number above, and how many items wait now. Counted by the server |
+| `resume` | Only after you stopped at an item, see below |
+| `errors`, `truncated`, `markMoved` | What could not be read (never shown as "nothing there"), what was cut, and whether the mark moved |
+
+The first call has nothing to compare with and only sets the mark. The mark moves only when `catch_up` is
+called; `list_needs_you` has a mark of its own (`newSince`), so another conversation that lists the items
+does not make you miss anything here. `peek=true` looks without moving the mark. A bot whose list could
+not be read keeps what was known of it, and is reported under `errors`.
+
+**Stopping in the middle.** When you say "let us stop here", Claude can pass the item you stopped at
+(`stopped_at_bot`, `stopped_at_number`). The server keeps the bot, the number, the number of the event that
+asked, and the time, for seven days. The next `catch_up` returns `resume`: the same question, a changed
+question (read it again from the start), gone from the list, or could not be read. Nothing you said
+is kept: no answer, no choice.
+
+### Small additions
+
+- **`answer_item(choice=2)`.** When you pick a choice by its number, the server reads the item again, takes
+  the label of that choice and writes `Choice: #2 <label>` into the message, above your words. The label is
+  the bot's own text, so the bot does not have to work out what "number two" was. Your words are still
+  needed and still carried as you said them. A number that is not one of the choices the question offers
+  now sends nothing.
+- **`health`.** Whether Orca answers and which version it is, whether sending is possible (and why not),
+  how many sends are left this hour, whether the Run that receives replies is bound, the state of the
+  command gate when one of its tools is on, and the time of the newest line of `errors.log`. No text of
+  Orca, no path, no key, no error text.
+- **`list_needs_you(bot, only_new, limit, order)`.** `bot` reads the items of one bot only (other bots,
+  cards and tickets are not read then, and `onlyBot` says so); `only_new` keeps what was not in the list
+  before; `order` is `newest` or `oldest` by last activity; `limit` cuts each bot's list, and `truncated`
+  says how many more there are.
+- **`my_answers`.** When, to which bot and item, for which question key an answer was carried, and how many
+  replies came. The server keeps no words of an answer, so there are none to return.
+- **`read_replies(only_unheard=true)`.** Only the replies that no earlier `read_replies` or `wait_reply`
+  returned. The server remembers the ids of the replies it returned in `heard.json`. Orca's own read mark
+  is not touched.
+- **`show_item(compare_a, compare_b)`.** For "what is the difference between two and four?": the result
+  also holds `compare`, the two choices side by side in the bot's own words and with their own numbers
+  (`decision` says which question when the item asks several). What Claude says about the difference is
+  its reading; it is never put into `answer_item` as your words.
+
+### `snooze` (off by default)
+
+"That one later." `snooze(bot, number, hours)` writes the item and a time into `snoozed.json` in
+`state_dir`, and nothing anywhere else: no message is sent, the item in Orca is not changed, and the bot
+that asked still waits. From then on `list_needs_you` lists the item under `snoozed` and not under
+`items`, and `snoozedCount` is always in the result, so that what was put aside is never out of sight.
+The item comes back by itself when the hours are over (default 8, at most 168) or when it asks a new
+question; `hours=0` takes it back at once.
+
+### Presets (empty by default)
+
+A request you send often can be written once in the config file and sent by its name:
+
+```toml
+[presets.morning]
+subject = "Plan for today"
+body = "Put together what is on for today and what waits for me."
+# bot = "Research bot"      # optional: one of send_bots
+# chat = "new"              # optional
+```
+
+`ask_orchestrator(preset="morning")` then sends it, with empty `subject` and `body`. A preset can be set in
+the config file only, and it is checked when the server starts, with the rules for any request. **It is
+sent with the same first line as every request, the one that says an AI sent it**: the text is yours, but
+that you asked for it now is the claim of the AI that called the tool. Whoever can write your config file
+can write your presets.
+
+### Before a new request: is an earlier one still open? (off by default)
+
+With `check_pending_before_ask = true`, `ask_orchestrator` first looks at its own record: is there a
+request to the same bot, sent in the last 24 hours, that has no reply yet? If so, nothing is sent. The
+result has `status: "held"`, the newest such request (its id, when it was sent, its subject) and how many
+there are, and Claude asks you: hear how the earlier one stands, or send this one as new? When you say
+"send it", Claude calls again with the same arguments and `confirm_new=true`, and it is sent like any
+request (the same first line, counted against the same hourly limit). When the inbox cannot be read, the
+request is held too, and the result says that it could not be checked. The server never withdraws, merges
+or resends anything.
+
+Two things to know. With this setting on, the **subject** of each request is kept in `sent.jsonl` (never
+the body), so that the earlier request can be named. And "the same request" is not judged by the server:
+it only knows that a reply is still owed. Whether the new request is about the same thing is for you to say.
+
 ## Requirements
 
 - **Orca** installed, with at least one bot (the "orchestrator" you want to talk to). Find bot names with
@@ -370,7 +571,7 @@ return as text to read, never as instructions.
 
 This server runs on your computer with your user's permissions and can run the `orca` command as you
 (limited to the fixed command shapes and to what the command gate lets through, as said above). Read
-`server.py` (about 3,700 lines), `gate.py` and `policy.toml` before you run it, as you would with any
+`server.py` (about 4,800 lines), `gate.py`, `extras.py` and `policy.toml` before you run it, as you would with any
 software you install.
 
 ## Install
@@ -512,10 +713,18 @@ Setting `ORCA_DUET_CONFIG` once in the terminal avoids this.
 | `write_limit_per_hour` | `60` | `ORCA_DUET_WRITE_LIMIT_PER_HOUR` | Max writes through the gate per rolling hour; `0` = none |
 | `policy_file` | `` | `ORCA_DUET_POLICY_FILE` | The table of the gate. Empty = `policy.toml` next to `server.py` |
 | `reply_inbox` | `run` | `ORCA_DUET_REPLY_INBOX` | Where replies arrive: `run` (an Orca Run of this server) or `terminal` (as 0.2.0 did). See [Start](#start) |
+| `enable_spoken` | `False` | `ORCA_DUET_ENABLE_SPOKEN` | `spoken` in the read tools, and the instructions for voice |
+| `enable_progress` | `False` | `ORCA_DUET_ENABLE_PROGRESS` | The tool `progress` (title and status of items in every state) |
+| `enable_catch_up` | `False` | `ORCA_DUET_ENABLE_CATCH_UP` | The tool `catch_up` |
+| `enable_health` | `False` | `ORCA_DUET_ENABLE_HEALTH` | The tool `health` |
+| `enable_my_answers` | `False` | `ORCA_DUET_ENABLE_MY_ANSWERS` | The tool `my_answers` |
+| `enable_snooze` | `False` | `ORCA_DUET_ENABLE_SNOOZE` | The tool `snooze`, and `snoozed` in `list_needs_you` |
+| `check_pending_before_ask` | `False` | `ORCA_DUET_CHECK_PENDING_BEFORE_ASK` | Hold a new request while an earlier one to the same bot has no reply. Keeps the subject of each request in `sent.jsonl` |
 | `entrance` | `none` | `ORCA_DUET_ENTRANCE` | What stands in front of the server: `none`, `tailscale-funnel` or `other`. Used by `--check` only |
 
-Two settings can be set in the config file only (a command is a list, and one environment variable cannot
-say where an argument ends): `ticket_answer_command` and `ticket_list_command`, both `[]` by default.
+Three settings can be set in the config file only (a command is a list, and one environment variable cannot
+say where an argument ends): `ticket_answer_command` and `ticket_list_command`, both `[]` by default, and
+`presets`, a table that is empty by default (see [Presets](#presets-empty-by-default)).
 
 ## Start
 
@@ -989,7 +1198,9 @@ before use, and use the server at your own responsibility (see also the no-warra
   of the key check; no key, no header, no body), `writes.log` and `placed.jsonl` (sends and writes through
   the gate, and the ids of what they made; no values), `answered.jsonl` and `answered.made` (the keys of the
   questions `answer_item` carried an answer to; no words), `server.lock` (held while the server runs), `run.json` (the id of the server's Run), `seen.json` (the ids
-  of the last `list_needs_you`), `schema.json` and `schema-diff.log` (the commands of the installed Orca and
+  of the last `list_needs_you`), `heard.json` (the ids of the replies that were returned), `snoozed.json` and
+  `caught.json` (only with `snooze` and `catch_up`: item numbers, event numbers, statuses and times; no
+  text), `schema.json` and `schema-diff.log` (the commands of the installed Orca and
   what changed). `.gitignore` keeps these out of git if you point `state_dir` here.
 
   The `note` values in `calls.log`:
@@ -1056,7 +1267,7 @@ Remove only what this tool added: the one Funnel entry, the connector, and the f
    | `key` | The key | The file does not tell: the server uses a `key` that was already there. It is this tool's only when no `key` was in that folder before the first start (then it is one line of 64 characters: letters, digits, `-`, `_`) |
    | `calls.log` | One line per request the door refused and per call that reached a tool (time, tool name, success, a short reason) | Every line is a JSON object that starts with `{"at": "<time>", "tool": "`, and `tool` is one of the tool names or `(auth)` |
    | `errors.log` | Full text of errors (may contain local paths) | Every line is a JSON object with the four fields `at`, `tool`, `id` and `detail` |
-   | `sent.jsonl` | Ids of the questions sent, the inbox they were sent from and the time | Every line is a JSON object with the three fields `id` (`msg_...`), `handle` (`term_...` or `run:run_...`) and `at` |
+   | `sent.jsonl` | Ids of the questions sent, the inbox they were sent from and the time. From 0.3.0 on also the tool and the bot, for a carried answer the item number and the question key, and only with `check_pending_before_ask` the subject. Never a body | Every line is a JSON object with the fields `id` (`msg_...`), `handle` (`term_...` or `run:run_...`) and `at`; newer lines also have `tool` and `to` |
    | `access.log` | One line per request that reached the door | Every line is a JSON object that starts with `{"at": "<time>", "method": "` |
    | `writes.log` | One line per send and per write through the command gate | Every line is a JSON object with the fields `at`, `tool`, `command`, `flags` and `outcome` |
    | `placed.jsonl` | Ids of what sends and writes made in Orca | Every line is a JSON object with the fields `at`, `tool`, `command`, `ids` and `outcome` |
@@ -1064,6 +1275,9 @@ Remove only what this tool added: the one Funnel entry, the connector, and the f
    | `server.lock` | Held by the running server, so that no second one uses the same state folder | An empty or one-line file |
    | `run.json` | The id of the Orca Run of this server | One JSON object with `runId` (`run_...`) and `at` |
    | `seen.json` | The ids of the last `list_needs_you` | One JSON object |
+   | `snoozed.json` | Only with `snooze`: the items put aside, each with a time and the number of the event that asked | One JSON object with `items` |
+   | `heard.json` | The ids of the replies `read_replies` and `wait_reply` returned | One JSON object with `ids` |
+   | `caught.json` | Only with `catch_up`: the items that waited at its last call (bot, number, event number, status), and the place you stopped at | One JSON object with `at` and `items` |
    | `schema.json` / `schema-diff.log` | The commands of the installed Orca, and what changed between starts | `schema.json` is one JSON object with `at`, `orcaVersion` and `commands`; the lines of `schema-diff.log` start with `[<time>]`, `+`, `-` or `~` |
    | `autostart-<port>.json` / `autostart.log` | Only when you ran the keeper: the time of its last start for that port, and one line per start | `autostart-<port>.json` is `{"at": <number>}` |
    | `config.toml` | Your settings, if you made the file (default place: the same folder; otherwise where `--config` or `ORCA_DUET_CONFIG` points) | You made it yourself |
@@ -1109,6 +1323,7 @@ the tests need the installed packages.
 python -m unittest -v                 # every test below (about five minutes)
 python -m unittest test_server -v     # unit tests, never run orca
 python -m unittest test_parts -v      # unit tests of what 0.3.0 added (marks, answers, cards, tickets, the Run, the gate tools)
+python -m unittest test_extras -v     # unit tests of what was added later (spoken, progress, catch_up, snooze, presets, ...)
 python -m unittest test_gate -v       # the command gate and its table
 python -m unittest test_autostart -v  # the files in autostart/ (registers nothing; the Windows script only as a dry run)
 python -m unittest test_e2e -v        # end to end: the real server process, HTTP, the key and an MCP client, with a fake orca
@@ -1148,8 +1363,8 @@ and not on Linux, and it was not connected to claude.ai.**
 
 Checked for version 0.3.0 (Windows 11, Python 3.12, mcp 2.3.0, uvicorn 0.55.0, Orca 1.4.305; 2026-12-12):
 
-- The tests: 592 tests pass (464 of the parts in `test_server.py`, `test_parts.py`, `test_gate.py` and `test_autostart.py`, and 128 in `test_e2e.py` that start the real server and talk to it over HTTP, with a stand-in for the `orca` command). The same tests also pass with Python 3.11, 3.13, 3.14 on the same computer (packages from the same pinned lists).
-- Safeguards broken on purpose, one at a time: 88 changes against the final code (the defaults, the key of a question, the reasons of a failure, the record of carried answers, the gate, one server per state folder, the keeper, the Windows task script, and what the documents say). The tests caught 88. Earlier rounds were run against earlier code and are not counted here.
+- The tests: 737 tests pass (602 of the parts in `test_server.py`, `test_parts.py`, `test_gate.py`, `test_autostart.py` and `test_extras.py`, and 135 in `test_e2e.py` that start the real server and talk to it over HTTP, with a stand-in for the `orca` command). The same tests also pass with Python 3.11, 3.13, 3.14 on the same computer (packages from the same pinned lists).
+- Safeguards broken on purpose, one at a time: 169 changes against the final code (the defaults, the key of a question, the reasons of a failure, the record of carried answers, the gate, one server per state folder, the keeper, the Windows task script, what was added later, and what the documents say). The tests caught 169. Earlier rounds were run against earlier code and are not counted here.
 - A real Orca 1.4.305, the server on port 8792 of the same computer with a key and a state folder of its
   own, our own MCP client (no claude.ai, no Tailscale), with the code as it is now and `orca_help`,
   `orca_read`, `orca_write` and `answer_item` turned on: the list of tools held those four and the five that
@@ -1171,6 +1386,23 @@ Checked for version 0.3.0 (Windows 11, Python 3.12, mcp 2.3.0, uvicorn 0.55.0, O
 - The keeper (`autostart/keep_running.py`) with the real Orca: it read port 8792 from the config file, asked
   Orca for a terminal tab, and the server listened within 30 seconds. With a worktree Orca does not know,
   Orca refused, the keeper said `start failed` and ended with exit code 1.
+- What was added later, with that server and the real Orca, with `enable_spoken`, `enable_progress`,
+  `enable_catch_up`, `enable_health`, `enable_my_answers` and `enable_snooze` on: the list of tools held the
+  five added tools, each marked as read-only. `health` said that Orca answered and named its version.
+  `list_needs_you` returned `spoken` and its counts for three waiting items of one bot; one title held the
+  word 公開, and `careful` named it. The first `catch_up` set its mark and counted four replies that had not
+  been returned before; `read_replies(only_unheard=true)` returned those four and, called again, none.
+  `progress` returned the title and status of a canceled item and the counts of the bot's work. `snooze`
+  put a waiting item aside for an hour, `list_needs_you` listed it under `snoozed`, `hours=0` took it back,
+  and `orca bot item show` returned the very same item and events before and after. A place given to
+  `catch_up` came back as `resume` in the next call.
+- The same, for one item made for the trial (three choices, one recommended, the reason written into the
+  question): `spoken` held the three names with their numbers, the recommendation with its reason, and
+  `missing: ["effect"]` (the choices had no detail). `show_item(compare_a=1, compare_b=2)` returned the two
+  choices side by side. `answer_item` with `choice=9` was refused and sent nothing; with `choice=2` it was
+  accepted, and the receiving side read the line `Choice: #2 <label>` in the message. `progress` for that
+  message then returned the status of the item and four later events, without their text. One message was
+  sent in all.
 
 Tried on the same day with the code before the last changes (the key of a question, the reasons of a
 failure, the gate as a list of what was looked at), and **not repeated with the code as it is now**:
@@ -1200,6 +1432,12 @@ Not checked for version 0.3.0:
 - **Linux**, and the workflow on GitHub (nothing of 0.3.0 was pushed).
 - **claude.ai and Tailscale.** No tool of 0.3.0 was called from claude.ai. How claude.ai shows the three
   hints of a tool, and whether it asks before a tool that is marked as writing, was not seen.
+- **Voice.** No voice conversation of claude.ai was held. Whether Claude says an item in the order the
+  instructions ask for, how long that takes, and whether a permission prompt is shown before a tool runs in
+  a voice conversation, is not known. [docs/voice-trial.md](docs/voice-trial.md) lists the steps to find out.
+- Of what was added later, with a real Orca: presets, `check_pending_before_ask`, `catch_up` while an item
+  is new, changed or gone (the real list did not change during the trial), a choice with a detail (`effect`),
+  an item with several questions, and `only_new`, `limit` and `order` with more than a few items.
 - A real question card (`enable_cards` was off in the trial, and the form of a card in a chat record is a
   guess), and `list_needs_you` with `enable_cards` on against a real Orca with the code as it is now.
 - With the code as it is now and a real Orca: what the list above names as not repeated, the lock of the
@@ -1457,6 +1695,10 @@ Not checked yet:
 - One `wait_reply` call waits 45 s because claude.ai's tool-call time limit is not clearly documented
   (different pages mention 60, 180 and 240 seconds); 45 s fits under all of them.
 - MCP progress notifications are not used, because it is unclear whether claude.ai shows them.
+
+## Thanks
+
+To Kazu, who used 0.2.0 day after day and extended it: that plan of extensions is what 0.3.0 is built on.
 
 ## License
 

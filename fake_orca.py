@@ -378,6 +378,12 @@ def _run(argv: list, home: Path) -> int:
             counts[i["status"]] = counts.get(i["status"], 0) + 1
         return _answer({"botId": f"bot_{name}", "botName": name, "items": found, "counts": counts})
 
+    if argv[:3] == ["bot", "work", "list"]:   # what a bot started ("work" in the scenario: by bot name)
+        name = _opt(argv, "--bot")
+        if name not in bots:
+            return _fail("invalid_argument", f"No bot named {name}")
+        return _answer(sc.get("work", {}).get(name, {"botName": name, "workspaces": [], "items": []}))
+
     if argv[:3] == ["bot", "item", "show"]:
         if sc.get("show_result") is not None:
             return _answer(sc["show_result"])

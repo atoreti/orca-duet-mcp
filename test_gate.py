@@ -156,6 +156,17 @@ class FormTest(_Gate):
             with self.subTest(args=str(args)[:40]):
                 self.assertEqual(self.gate.judge(args).kind, "malformed")
 
+    def test_a_line_that_is_too_big_or_holds_a_nul_is_refused_for_that_reason(self):
+        for args in (["status"] * (gate.ARGS_MAX + 1), ["status", "--json=" + "x" * gate.ARG_MAX],
+                     ["bot", "item", "show", "1" * (gate.ARG_MAX + 1)]):
+            v = self.gate.judge(args)
+            self.assertEqual((v.kind, v.why), ("malformed", f"at most {gate.ARGS_MAX} arguments of at most "
+                                                            f"{gate.ARG_MAX} characters each"))
+        for args in (["status", "--json=a" + chr(0) + "b"], ["bot", "item", "show", "107" + chr(0)],
+                     ["sta" + chr(0) + "tus", "--json"]):
+            v = self.gate.judge(args)
+            self.assertEqual((v.kind, v.why), ("malformed", "an argument holds a NUL character"))
+
     def test_a_positional_argument_is_taken_when_it_cannot_be_a_command_word(self):
         self.assertEqual(self.kind("bot", "item", "show", "107"), "read")
         self.assertEqual(self.kind("agent", "read", "orca_session_id:0-1"), "read")

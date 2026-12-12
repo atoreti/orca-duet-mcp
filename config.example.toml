@@ -95,3 +95,32 @@ reply_inbox = "run"
 # What stands between the internet and this server: "none", "tailscale-funnel" or "other".
 # Only `python server.py --check` uses it; the server never opens or closes an entrance.
 entrance = "none"
+
+# ---- Added before 0.3.0 was finished. All off (or empty) by default; see "Added to 0.3.0" in the README.
+
+# The read tools add "spoken" to each item (its parts for a conversation by voice), and the server's
+# instructions tell Claude how to say them. Nothing is reworded by the server.
+enable_spoken = false
+# progress: how a sent question or an item stands. It returns the title and status of items of your bots in
+# EVERY state (also in progress, done), and the titles of the work those bots started.
+enable_progress = false
+# catch_up: what changed since the last time it was called (new, changed and gone items, unheard replies).
+enable_catch_up = false
+# health: whether Orca answers, whether sending is possible, what is left of the limits. No text of Orca.
+enable_health = false
+# my_answers: when which question got a carried answer. Never the words (they are not kept).
+enable_my_answers = false
+# snooze: put a waiting item aside for some hours. Written in state_dir only; Orca and the bot are not told.
+enable_snooze = false
+# ask_orchestrator holds a new request back once while an earlier request to the same bot (last 24 hours) has
+# no reply; Claude then asks you, and sends it with confirm_new=true when you say so. With this on, the
+# subject of each request is kept in sent.jsonl (never the body).
+check_pending_before_ask = false
+
+# Requests you send often, sent by name: ask_orchestrator(preset="morning"). Config file only. Each is sent
+# with the same first line as every request (the one that says an AI sent it).
+# This table must stay at the end of the file: in TOML everything after a [table] line belongs to it.
+[presets]
+# [presets.morning]
+# subject = "Plan for today"
+# body = "Put together what is on for today and what waits for me."

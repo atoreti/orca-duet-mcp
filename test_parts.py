@@ -1317,6 +1317,8 @@ class ToolListTest(_Parts):
 
     EVERYTHING = dict(enable_answer_item=True, enable_answer_ticket=True, enable_orca_write_confirm=True,
                       enable_orca_help=True, enable_orca_read=True, enable_orca_write=True,
+                      enable_progress=True, enable_catch_up=True, enable_health=True, enable_my_answers=True,
+                      enable_snooze=True,
                       ticket_answer_command=[sys.executable, "x.py", "{id}"])
     TOOLS_OF_020 = ["list_needs_you", "show_item", "read_replies", "wait_reply", "ask_orchestrator"]
 
@@ -1385,7 +1387,10 @@ class ToolListTest(_Parts):
             # of what it runs today reaches beyond this computer (a pull request, an issue), so none of them
             # is said to stay inside
             "orca_write": (False, False, True), "orca_write_confirm": (False, True, True),
-            "answer_ticket": (False, False, True)})
+            "answer_ticket": (False, False, True),
+            # the five that were added later read, or write one small file of the server and nothing in Orca
+            "progress": (True, False, False), "catch_up": (True, False, False), "health": (True, False, False),
+            "my_answers": (True, False, False), "snooze": (True, False, False)})
 
     def test_the_descriptions_say_what_matters(self):
         server.configure(config(**self.EVERYTHING))
@@ -2038,7 +2043,8 @@ class DocsOf03Test(unittest.TestCase):
         self.assertEqual(server.Answered.made_file().name, "answered.made")
         # "has no default and cannot be left out": the tool as it is registered takes it without a default
         source = (self.HERE / "server.py").read_text(encoding="utf-8")
-        self.assertEqual(source.count("def answer_item(bot: str, number: int, words: str, question_key: str) -> str:"), 1)
+        self.assertEqual(source.count("def answer_item(bot: str, number: int, words: str, question_key: str, "
+                                      "choice: int = 0) -> str:"), 1)
         self.assertEqual([x.split(":")[0] for x in body[1:5]], ["Item", "Question-ID", "Question", "Owner's words (as carried)"])
         self.assertEqual(server.Config(state_dir="x").answered_file.name, "answered.jsonl")
         says = {"README.md": ("### `answer_item` (off by default)\n\n**First: in claude.ai, set `answer_item` to \"ask every time\", always.**",

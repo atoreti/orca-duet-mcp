@@ -50,6 +50,41 @@ what was tried under "What has been tested").
 - **One server per state folder.** The server takes a lock (`server.lock`) when it starts; a second one with
   the same `state_dir` ends with `Could not start: another server is running with the same state folder`.
 
+### Added before 0.3.0 was finished (all off by default)
+
+With the config file you had, none of this changes what the server lists or returns. The README has the
+details under "Added to 0.3.0: by voice, progress, catching up".
+
+- **`spoken`** (`enable_spoken`): `list_needs_you`, `show_item` and `catch_up` add the parts of an item for a
+  conversation by voice (what it is about, numbered choices with what each changes, the bot's
+  recommendation, and what the bot did not write), and the server's instructions tell Claude how to say
+  them, how to ask again (three times at most, never guessing) and to say an answer back before carrying
+  it. The server puts fields together and rewords nothing. Approvals can be carried by voice as well; the
+  protection is the one every carried answer has (mark, question key, one answer per question, the bot
+  asking once more), and nothing was added that a machine checks. `docs/voice-trial.md` has the steps to
+  try it. **Not tried with the voice mode of claude.ai.**
+- **`progress`** (`enable_progress`): how a sent question or an item stands. **It returns the title and
+  status of items in every state**, and the titles of the work a bot started (`orca bot work list`); no
+  description, no question text, no event text.
+- **`catch_up`** (`enable_catch_up`): what changed since it was last called, counted by the server, and the
+  item you stopped at.
+- **`health`** (`enable_health`), **`my_answers`** (`enable_my_answers`), **`snooze`** (`enable_snooze`).
+- New optional arguments, which change nothing when left out: `list_needs_you(bot, only_new, limit, order)`,
+  `show_item(compare_a, compare_b, decision)`, `read_replies(only_unheard)`, `answer_item(choice)`,
+  `ask_orchestrator(preset, confirm_new)`.
+- **`answer_item(choice)`** adds one line to the message, `Choice: #<n> <label>`, between `Question:` and
+  `Owner's words (as carried):`. Only when the call names a choice. A bot that reads the lines by their
+  names is not affected; one that counted lines has to look at the names.
+- **`presets`**: requests written in the config file, sent by name, with the AI line on top like any request.
+- **`check_pending_before_ask`**: a new request is held once while an earlier one to the same bot has no
+  reply. With it on, `sent.jsonl` keeps the subject of each request.
+- `sent.jsonl` lines now also hold the tool and the bot (and, for a carried answer, the item number and the
+  question key). New files in `state_dir`: `heard.json`, and with the settings above `snoozed.json` and
+  `caught.json`. None holds a text of Orca or of yours.
+- A new file, `extras.py`: the parts above that only compute. It runs nothing.
+- Not included: a second tool call that confirms a send ("draft, then confirm"). The read-back is asked of
+  Claude in the instructions and is not checked by the server.
+
 ### Added
 
 - `ask_orchestrator` takes `bot` (a bot of the new setting `send_bots`), `chat` (`Home`, `new` or a chat id)
@@ -95,7 +130,7 @@ what was tried under "What has been tested").
   into the Windows Task Scheduler and takes it out again (`windows-task.ps1`; without `-Install` it
   registers nothing, the task is `\orca-duet-mcp\keep-running-<port>`, and `-Uninstall` removes only a
   task that runs this keeper), and a launchd file for macOS that **has not been run on a Mac**.
-- Tests: `test_parts.py`, `test_gate.py`, `test_autostart.py`.
+- Tests: `test_parts.py`, `test_gate.py`, `test_autostart.py`, `test_extras.py`.
 
 ### Holes that remain (read before you turn `answer_item` on)
 
