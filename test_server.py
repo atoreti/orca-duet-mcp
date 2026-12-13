@@ -3407,9 +3407,12 @@ class ReleaseDocsTest(unittest.TestCase):
     # version that has no list of its own does not borrow this one.
     # The newest version that was published. The version in server.py may be ahead of it: then the changelog
     # has that one under "Unreleased", without a date, and the lists for it stand in front of these.
-    RELEASED = "0.2.0"
-    NEWER = {"README.md": f"Checked for version {RELEASED} (",
-             "README.ja.md": f"版 {RELEASED} で確かめた("}
+    RELEASED = "0.3.0"
+    # The version that moved the server to the MCP package 2. Its lists, its entry in the changelog and its
+    # run of the checklist are kept as they were written; a later version has lists of its own in front.
+    MCP2 = "0.2.0"
+    NEWER = {"README.md": f"Checked for version {MCP2} (",
+             "README.ja.md": f"版 {MCP2} で確かめた("}
     # The one trial of this version over the real path is one entry of that list.
     REAL = {"README.md": "- The real path on ", "README.ja.md": "- 本番の道("}
 
@@ -3470,6 +3473,20 @@ class ReleaseDocsTest(unittest.TestCase):
         dates = [h.split("(")[1] for h in heads]
         self.assertEqual(dates, sorted(dates, reverse=True))        # newest first
         self.assertNotIn("not released", self._read("CHANGELOG.md"))
+        if not unreleased:
+            # The version in server.py is published: its entry says when, and says in its first lines what
+            # it was not run on. No word of the time before is left.
+            day = dates[0].rstrip(")")
+            top = log[log.index(heads[0]):log.index("\n## ", log.index(heads[0]) + 3)].split("### ")[0]
+            self.assertIn(f"Published on {day} (tag `v{self.RELEASED}`). Made and tried on one Windows\n", top)
+            self.assertIn("**not run on a Mac or a Linux computer of our own (its tests passed on the\n"
+                          "machines of GitHub), and connected to claude.ai twice, for two voice\n"
+                          "conversations in the desktop app**", top)
+            for word in ("Unreleased", "Planned as", "Not published", "is a plan"):
+                self.assertNotIn(word, log, word)
+            for name in ("README.md", "README.ja.md", "docs/prepublish-checklist.md"):
+                for word in ("not published", "Unreleased", "was pushed", "まだ公開していない版", "は公開していません", "push して"):
+                    self.assertNotIn(word, self._read(name), f"{name}: {word}")
         last = re.search(r"(?m)^## Last run \((\d{4}-\d{2}-\d{2}), version ([\d.]+)[,)]",
                          self._read("docs/prepublish-checklist.md"))
         self.assertIsNotNone(last)                                  # the checklist was run for the published
@@ -3482,8 +3499,10 @@ class ReleaseDocsTest(unittest.TestCase):
         # before it is the one the changelog has next
         version, older = server.__version__, heads[0 if unreleased else 1].split()[1]
         self.assertNotEqual(version, older)
-        status = {"README.md": (f"> Status: version {version}, an early release.", f"for what changed since {older}. "),
-                  "README.ja.md": (f"> 状態: 版 {version}(出たばかりの版)。", f"、{older} から変わった所は [CHANGELOG.md](CHANGELOG.md)")}
+        status = {"README.md": (f"> Status: version {version}, an early release. It was published on "
+                                f"{dates[0].rstrip(')')} (tag `v{version}`).\n", f"for what changed since {older}. "),
+                  "README.ja.md": (f"> 状態: 版 {version}(出たばかりの版)。{dates[0].rstrip(')')} に公開しました"
+                                   f"(版の印は `v{version}`)。", f"、{older} から変わった所は [CHANGELOG.md](CHANGELOG.md)")}
         if unreleased:
             status = {"README.md": (f"> Status: version {version}, not published yet (in the changelog it stands under "
                                     f"\"Unreleased\", without a date).", f"for what changed since {older}. "),
@@ -3505,7 +3524,7 @@ class ReleaseDocsTest(unittest.TestCase):
         which says what that one trial showed, and nothing of the runs with 0.1.1."""
         import re
         mcp, uvicorn = self._pinned()
-        version = self.RELEASED         # these lists are the record of the newest published version
+        version = self.MCP2             # these lists are the record of the version that made that move
         self.assertEqual(mcp.split(".")[0], str(server.MCP_MAJOR))
         says = {"README.md": (f"Windows 11, Python 3.12, mcp {mcp}, uvicorn {uvicorn}",
                               "But for the one entry\nabout the real path, these are automatic tests and our own requests",
@@ -3683,12 +3702,18 @@ class ReleaseDocsTest(unittest.TestCase):
         # the checklist: a table of its own for this version, in which a step that was not run says so and
         # nothing of the run for 0.1.1 stands; the run for 0.1.1 is kept above it under its own heading
         check = self._read("docs/prepublish-checklist.md")
-        self.assertEqual((check.count("\n## Last run ("), check.count("\n## Run for version 0.1.1 (2026-12-09)\n")), (1, 1))
-        a, b = check.index("\n## Run for version 0.1.1 ("), check.index("\n## Last run (")
+        self.assertEqual((check.count("\n## Last run ("), check.count("\n## Run for version 0.1.1 (2026-12-09)\n"),
+                          check.count(f"\n## Run for version {version} (")), (1, 1, 1))
+        a, b, c = (check.index("\n## Run for version 0.1.1 ("), check.index(f"\n## Run for version {version} ("),
+                   check.index("\n## Last run ("))
         self.assertLess(a, b)
-        before, last = check[a:b], check[b:]
-        self.assertTrue(last.startswith(f"\n## Last run ({day.group(1)}, version {version})\n"), last[:60])
-        self.assertNotIn("\n## ", last[3:])                      # it is the last thing in the file
+        self.assertLess(b, c)                                    # the run of a later version stands below it
+        before, last = check[a:b], check[b:c]
+        self.assertTrue(last.startswith(f"\n## Run for version {version} ({day.group(1)})\n"), last[:60])
+        self.assertNotIn("\n## ", last[3:])                      # one table, with no other heading in it
+        self.assertIn("It is kept as\nit was written then, and none of its results is counted for 0.3.0.",
+                      last.split("| Check | Result |")[0])
+        self._the_run_for_0_3_0(check[c:])
         self.assertLess(last.index(f"**This table is the run for {version}**"), last.index("| Check | Result |"))
         self.assertIn("No result of the run for 0.1.1 above is counted here.", last.split("| Check | Result |")[0])
         rows = dict(ln.strip("| ").split(" | ", 1) for ln in last.split("|---|---|\n")[1].strip("\n").split("\n"))
@@ -3730,6 +3755,59 @@ class ReleaseDocsTest(unittest.TestCase):
         self.assertIn("`python -m pip show mcp`", how)
         self.assertIn("was written\n  for `mcp` 1.x and from 0.2.0 on for `mcp` 2.x", how)
         self.assertNotIn("the code after it", how)
+
+    def _the_run_for_0_3_0(self, last):
+        """The run of the checklist for 0.3.0 was made after 0.3.0 was published. The table says so, says
+        "not run" where a step was not run, and gives the result of the workflow with the run that failed."""
+        import re
+        self.assertTrue(last.startswith("\n## Last run (2026-12-14, version 0.3.0)\n"), last[:60])
+        self.assertNotIn("\n## ", last[3:])                      # it is the last thing in the file
+        head = last.split("| Check | Result |")[0]
+        for ph in ("**This table is the run for 0.3.0, and it was made after 0.3.0 was published, not before.**",
+                   "The checklist was\nnot run before the push.",
+                   "against what was published (the tag `v0.3.0`, commit\n`a7067fe`)",
+                   "A step that was not run says \"not run\".",
+                   "No result of the runs for\n0.1.1 and 0.2.0 above is counted here."):
+            self.assertIn(ph, head)
+        rows = dict(ln.strip("| ").split(" | ", 1) for ln in last.split("|---|---|\n")[1].strip("\n").split("\n"))
+        for step, result in (("Internal notes (task ids, decision numbers, private document names), ids that look real, "
+                              "`ts.net` names", "not run"),
+                             ("Real key string in any file", "not run: "),
+                             ("Safeguards broken on purpose", "not run again for this run: "),
+                             ("`pip-audit` over `constraints.txt`", "not run here. "),
+                             ("Live read-only check against a real Orca (`check_live.py`)", "not run for this run. "),
+                             ("Clean clone from the local repository with no Git/GitHub login", "not run: "),
+                             ("The workflow on GitHub (`.github/workflows/tests.yml`)",
+                              "run for the commit `a7067fe` on 2026-12-14: the 12 jobs of tests"),
+                             ("`CHANGELOG.md`", "entry `0.3.0 (2026-12-14)`"),
+                             ("Copyright holder in `LICENSE`", "atoreti (MIT)")):
+            with self.subTest(step=step):
+                self.assertTrue(rows[step].startswith(result), rows[step][:60])
+        ci_row = rows["The workflow on GitHub (`.github/workflows/tests.yml`)"]
+        for ph in ("and the job of `pip-audit` all passed", "The run before it, for the commit `bd99486`",
+                   "failed: tests of `test_autostart.py` on the four jobs of Windows and the four of macOS",
+                   "no code of the server, the keeper or the task script was changed",
+                   "whether any was skipped, was not noted", "The tests use the fake orca",
+                   "a real Orca, Tailscale and claude.ai on macOS and Linux are still open"):
+            self.assertIn(ph, ci_row)
+        self.assertNotRegex(ci_row, r"none (was )?skipped|\d+ passed|\d+ (unit |end-to-end )?tests|with a real Orca")
+        path = rows["The real path with this version (claude.ai, the server on one Windows computer, Orca)"]
+        for ph in ("two voice conversations in the claude.ai desktop app, on 2026-12-13 and 2026-12-14",
+                   "before this run and not repeated by it", "as they were reported by those who held them",
+                   "this run read no record of them", "Not tried: a typed conversation, a phone app, a browser"):
+            self.assertIn(ph, path)
+        names = rows["Names in the history"]
+        for ph in ("for every commit but two", "carry the name and an e-mail address of that account",
+                   "Nothing was changed"):
+            self.assertIn(ph, names)
+        self.assertNotRegex(last, r"[\w.+-]+@(?!anthropic\.com)[\w-]+\.[\w.]+")      # and no address is written out
+        self.assertRegex(rows["Unit and end-to-end tests (Windows 11, mcp 2.3.0), run from a working copy whose "
+                              "files are those of the tag (`git diff` shows none)"],
+                         r"\A\d+ passed \(\d+ unit, \d+ end-to-end\), none skipped, with Python 3\.12, 3\.11, 3\.13 and 3\.14")
+        clone = rows["Clone from GitHub without login, install as in the README, run the tests"]
+        self.assertRegex(clone, r"\A(not run: |cloned on 2026-12-14 )")
+        for claim in ("@@", "macOS computer was", "phone app worked", "13 jobs", "Orca 1.4.299", "dac4d61"):
+            self.assertNotIn(claim, last, claim)
 
     def test_whoever_comes_from_0_1_1_is_told_to_install_the_packages_again(self):
         """The server stops with one sentence when the old packages are still there. Both READMEs and the

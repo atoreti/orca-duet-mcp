@@ -8,11 +8,12 @@ To upgrade: stop the server, replace the files of this folder with the new versi
 pinned packages again (`python -m pip install -r requirements.txt -c constraints.txt` with the Python of your
 virtual environment), start the server. Your key, config file and sent list are kept; they live in `state_dir`.
 
-## Unreleased
+## 0.3.0 (2026-12-14)
 
-Planned as 0.3.0. Not published: the number is a plan and there is no date yet. Made and tried on one Windows
-computer with Orca 1.4.305; **not run on a Mac or on Linux, and connected to claude.ai once, for one voice
-conversation in the desktop app** (the README lists
+Published on 2026-12-14 (tag `v0.3.0`). Made and tried on one Windows
+computer with Orca 1.4.305; **not run on a Mac or a Linux computer of our own (its tests passed on the
+machines of GitHub), and connected to claude.ai twice, for two voice
+conversations in the desktop app** (the README lists
 what was tried under "What has been tested").
 
 ### Changed (look at these when you update)
@@ -65,15 +66,17 @@ details under "Added to 0.3.0: by voice, progress, catching up".
   questions to you: the choice, and a confirmation with the operation named ("This will publish <what>. Do you really want me to send it?"),
   asked before the second of the two answers the bot needs, while the first is carried without a
   read-back. The owner decided this on 2026-12-13, after every answer was said back and an approval took
-  four questions in the trial below; **this way of asking has
-  not been tried**, and it is asked for typed answers as well. The README names the papers whose ideas the
+  four questions in the trial below; **this way of asking was tried
+  once, in one voice conversation on 2026-12-14** (an answer by the name of a choice arrived without a
+  question; an approval took the choice and one confirmation, which named the operation in Claude's own
+  words), and it is asked for typed answers as well. The README names the papers whose ideas the
   order of speaking and the way of confirming took ("Design notes"). The server puts fields together and
   rewords nothing. Approvals can be carried by voice as well; the
   protection is the one every carried answer has (mark, question key, one answer per question, the bot
   asking once more), and nothing was added that a machine checks. `docs/voice-trial.md` has the steps to
-  try it. **Tried in one voice conversation, in the claude.ai desktop app on Windows:** the items were read
+  try it. **Tried in two voice conversations, in the claude.ai desktop app on Windows. In the first (2026-12-13)** the items were read
   as the instructions of that time ask, and three answers were carried, each after it was said back and met
-  with a "yes". **No permission prompt was shown for `answer_item`, though it was set to "ask every time".** By
+  with a "yes". **No permission prompt was shown for `answer_item`, though it was set to "ask every time".** None was shown in the second conversation either. By
   voice, an approval to send, delete or publish therefore stands on the receiving bot asking once more. The
   phone apps, claude.ai in a browser and a Mac were not tried.
 - **`progress`** (`enable_progress`): how a sent question or an item stands. **It returns the title and

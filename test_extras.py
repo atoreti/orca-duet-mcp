@@ -2822,19 +2822,32 @@ class AddedDocsTest(unittest.TestCase):
         self.assertIn("(docs/voice-trial.md)", self._read("README.md"))
         self.assertIn("(docs/voice-trial.ja.md)", self._read("README.ja.md"))
 
-    def test_the_way_of_confirming_is_written_as_decided_and_not_tried(self):
+    def test_the_way_of_confirming_is_written_as_decided_and_as_far_as_it_was_tried(self):
         says = {"README.md": ("is carried at once, without a question", "\"This will\n  publish <what>. Do you really want me to send it?\"",
                               "The owner of the project decided this on 2026-12-13",
-                              "**The new way of asking has not been tried.**",
+                              "**The new way of asking was tried once, in one voice\nconversation on 2026-12-14**",
+                              "in words of its own and not in the form above", "That is one conversation.\n",
                               "A bot that acts\non one answer acts on what Claude heard."),
                 "README.ja.md": ("確認を聞かずに、その場で運びます", "○○を公開することになりますが、本当に送ってよろしいですか?",
                                  "このプロジェクトの持ち主が決めました(2026-12-13)",
-                                 "**新しい聞き方は、まだ試していません。**",
+                                 "**新しい聞き方は、2026-12-14 に声の会話で1回試しました**",
+                                 "上の形ではなく Claude 自身の言葉でした", "届きました。会話は1回です。",
                                  "1回の答えで動く BOT は、Claude が聞き取ったとおりに動きます。"),
                 "CHANGELOG.md": ("carried at once when it was heard clearly", "This will publish <what>. Do you really want me to send it?",
-                                 "**this way of asking has\n  not been tried**"),
-                "docs/voice-trial.md": ("**T5, T7 and T10 in this form have not been tried.**",),
-                "docs/voice-trial.ja.md": ("**この形の T5・T7・T10 は、まだ試していません。**",)}
+                                 "**this way of asking was tried\n  once, in one voice conversation on 2026-12-14**",
+                                 "which named the operation in Claude's own\n  words"),
+                "docs/voice-trial.md": ("**T7 and T10 in this form were tried once, on 2026-12-14; T5 in\n"
+                                        "this form has not been tried.**",
+                                        "\n## What a second trial showed (2026-12-14)\n",
+                                        "These were words of its own, not the form",
+                                        "**No prompt\nand no button was shown for any of the three** (seen on a copy of the owner's screen)."),
+                "docs/voice-trial.ja.md": ("**この形の T7 と T10 は、2026-12-14 に1回試しました。この形の T5 は、まだ試していません。**",
+                                           "\n## 2回目の試しで分かった事(2026-12-14)\n",
+                                           "Claude 自身の言葉だった。",
+                                           "**3回とも、確認の画面もボタンも出ませんでした**(持ち主の画面の写しで見ました)。")}
+        for name, gone in (("README.md", "has not been tried.**"), ("README.ja.md", "まだ試していません。**"),
+                           ("CHANGELOG.md", "not been tried**")):
+            self.assertNotIn(gone, self._read(name), name)         # the words of before the trial are gone
         for name, phrases in says.items():
             text = self._read(name)
             for ph in phrases:
