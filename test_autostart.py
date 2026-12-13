@@ -23,7 +23,19 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-_TMP = tempfile.mkdtemp(prefix="orca-duet-test-auto-all-")
+
+def _real_tmp(prefix=None):
+    """A temp folder of the test (a new one when a prefix is given, else the temp folder itself), named by
+    its real path. The name the system hands out can be another name of the same folder: on macOS it starts
+    with /var, a link to /private/var, and on Windows it can hold a short name (C:\\Users\\RUNNER~1 for
+    C:\\Users\\runneradmin). The programs under test give a path back as the system names it: os.getcwd()
+    after a chdir gives /private/var, and GetFullPath of Windows PowerShell 5.1 writes the long name. Both
+    are the same file, but the tests hold the text of the path against what they gave, so they give the
+    real name from the start. What is compared stays the same: the whole path, letter by letter."""
+    return Path(tempfile.mkdtemp(prefix=prefix) if prefix else tempfile.gettempdir()).resolve()
+
+
+_TMP = str(_real_tmp("orca-duet-test-auto-all-"))
 # (before server.py is imported: it must never read the settings of the person who runs the tests)
 for _k in [k for k in os.environ if k.upper().startswith("ORCA_DUET_")]:
     del os.environ[_k]
@@ -180,7 +192,7 @@ def child_env(home: Path) -> dict:
 
 class KeeperTest(unittest.TestCase):
     def setUp(self):
-        self.state = Path(tempfile.mkdtemp(prefix="orca-duet-test-auto-"))
+        self.state = _real_tmp("orca-duet-test-auto-")
         self.addCleanup(shutil.rmtree, self.state, True)
         self.said = []
         self.clock = [1000.0]
@@ -831,7 +843,7 @@ class WindowsTaskScriptTest(unittest.TestCase):
 
     def _folder(self):
         if not getattr(self, "tmp", None):
-            self.tmp = Path(tempfile.mkdtemp(prefix="orca-duet-test-ps1-"))
+            self.tmp = _real_tmp("orca-duet-test-ps1-")
             self.addCleanup(shutil.rmtree, self.tmp, True)
             self.store = self.tmp / "tasks.jsonl"
             (self.tmp / "fake-scheduler.ps1").write_text(FAKE_SCHEDULER, encoding="ascii", newline="\n")
@@ -1204,7 +1216,7 @@ class WindowsTaskScriptTest(unittest.TestCase):
     def test_uninstall_does_not_need_the_settings_of_the_server(self):
         """The config file the task was made with may be gone or name another port by now. -Uninstall looks
         at what is registered and never asks the keeper where the server listens."""
-        gone = str(Path(tempfile.gettempdir()) / "orca-duet-no-such-file.toml")
+        gone = str(_real_tmp() / "orca-duet-no-such-file.toml")
         r = self._run("-Uninstall", "-Config", gone, config=False)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("There is no such task. Nothing was changed.", r.stdout)
@@ -1215,7 +1227,7 @@ class WindowsTaskScriptTest(unittest.TestCase):
         self.assertIn("Removed the task.", r.stdout)
         self.assertEqual(self._tasks(), [])
         # a Python that is gone does not keep its task in: it is named, and the task registered with it goes
-        no_python = str(Path(tempfile.gettempdir()) / "no-such-venv" / "python.exe")
+        no_python = str(_real_tmp() / "no-such-venv" / "python.exe")
         task = self._put(40041, python=no_python, config=gone)
         r = self._run("-Uninstall", config=False)               # the Python of the test is not that one
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
