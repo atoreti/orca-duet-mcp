@@ -3796,10 +3796,15 @@ class ReleaseDocsTest(unittest.TestCase):
                    "before this run and not repeated by it", "as they were reported by those who held them",
                    "this run read no record of them", "Not tried: a typed conversation, a phone app, a browser"):
             self.assertIn(ph, path)
-        names = rows["Names in the history"]
-        for ph in ("for every commit but two", "carry the name and an e-mail address of that account",
-                   "Nothing was changed"):
-            self.assertIn(ph, names)
+        # the table says nothing of who made a commit: no row of names, and the row of the history says
+        # that those lines are not counted in it
+        self.assertNotIn("Names in the history", rows)
+        self.assertEqual(last.count("Names in the history"), 0)
+        history = rows["Same 11 patterns over the history of the tag (`git log -p`: 47 commits, messages included)"]
+        self.assertTrue(history.startswith("no hit in a file or in a message but generic lines"), history[:60])
+        self.assertTrue(history.endswith("The lines that name who made a commit are not part of this row"), history[-70:])
+        for word in ("merge commit", "e-mail address of that account", "account that merged"):
+            self.assertNotIn(word, last, word)
         self.assertNotRegex(last, r"[\w.+-]+@(?!anthropic\.com)[\w-]+\.[\w.]+")      # and no address is written out
         self.assertRegex(rows["Unit and end-to-end tests (Windows 11, mcp 2.3.0), run from a working copy whose "
                               "files are those of the tag (`git diff` shows none)"],
