@@ -4938,16 +4938,42 @@ def build_mcp():
     if "answer_item" in on:
         # (The owner decided against a second tool call that confirms a send. Saying it back is asked of
         # Claude here; the server cannot see whether it happened.)
-        carried += (" Before answer_item, say back to the user which item and which question it is, the "
-                    "choice with its number and name when they picked one, and their words; ask whether to "
-                    "send it; call answer_item only after a clear yes. Anything but a clear yes means not "
-                    "confirmed: ask what to change. When they picked one of the choices, by its number or "
-                    "by its name, pass the number of that choice as \"choice\". An answer that lets something be sent, published, deleted or "
-                    "paid takes two questions: after the first carried answer the bot asks once more with a "
-                    "new question, and the user answers that one as well, with its own questionKey. These "
-                    "are not that second answer: a yes to your saying it back, an answer to another "
-                    "question the item asked at the same time, and the first answer sent again. One "
-                    "answer is never sent twice, and you never answer the bot's second question by "
+        # (The owner decided, 2026-12-13, how an answer is confirmed. An answer that starts nothing and
+        # was heard clearly: carried at once. An approval: the first answer carried at once, and one
+        # confirmation that names the operation, asked before the second of the two answers the bot needs.)
+        carried += (" How you confirm an answer depends on what the answer starts. An answer that starts "
+                    "nothing by itself (nothing is sent out, published, deleted or paid, and nothing is "
+                    "done that cannot be undone): when you understood it clearly and it fits exactly one "
+                    "choice, by its number or by its name, carry it at once with answer_item, without "
+                    "asking again, and tell the user what you carried. One question takes one carried "
+                    "answer and it cannot be taken back from here, so do that only when you are sure of "
+                    "what you heard. When you are not sure, when two choices fit, or when the answer is "
+                    "no choice but words of the user's own: say back to the user which item and which "
+                    "question it is, the choice with its number and name when they picked one, and their "
+                    "words; ask whether to send it; call answer_item only after a clear yes. Anything but "
+                    "a clear yes means not confirmed: ask what to change. When they picked one of the "
+                    "choices, by its number or by its name, pass the number of that choice as \"choice\". "
+                    "An answer that lets something be sent, published, deleted or paid, or lets something "
+                    "be done that cannot be undone, takes two questions of the bot: after the first "
+                    "carried answer the bot asks once more with a new question, and the user answers that "
+                    "one as well, with its own questionKey. Take an answer for such an approval when the "
+                    "title, the question or a choice speaks of sending, publishing, deleting, paying, "
+                    "reaching outside or what cannot be undone, or when the bot's question asks once more "
+                    "about an answer it got; in doubt, take it for one. For such an approval the user is "
+                    "asked twice: which answer, and one confirmation. Carry the user's first answer at "
+                    "once, without saying it back: the bot does nothing on it and writes what was chosen "
+                    "into its second question. Then read the item again (show_item) for that second "
+                    "question and make it your confirmation: ask the user in this form, with the operation "
+                    "the bot names (publish, send, delete, pay) and what it is done to: \"This will "
+                    "publish <what>. Do you really want me to send it?\" (in Japanese: "
+                    "\"<what>を公開することになりますが、本当に送ってよろしいですか?\"). Call answer_item "
+                    "for the second question only after a clear yes to that; it takes the place of saying "
+                    "the answer back. When the second question is not there yet, say so and look again "
+                    "when the user asks. When you cannot tell whether a question is the bot's first or its "
+                    "second, ask in that form before you carry anything. These are not that second answer: "
+                    "a yes the user gave before the bot's second question was read to them, an answer to "
+                    "another question the item asked at the same time, and the first answer sent again. "
+                    "One answer is never sent twice, and you never answer the bot's second question by "
                     "yourself: read it to the user and wait for their words.")
     voice = ""
     if CFG.enable_spoken:
@@ -4978,10 +5004,12 @@ def build_mcp():
                  f"window. \"notShown\" in a spoken question: there are more choices than are listed; say so.")
         if "answer_item" in on:
             voice += (" By voice the user may also answer a question whose answer lets something be sent, "
-                      "published or deleted (\"careful\" in \"spoken\" hints at it; it can miss one). Then "
-                      "say out loud what would be done and to what before you ask whether to send the "
-                      "answer, and carry it only after a clear yes. The two questions such an approval "
-                      "takes are the same by voice.")
+                      "published or deleted (\"careful\" in \"spoken\" hints at it; it can miss one). The "
+                      "two questions such an approval takes are the same by voice, and the user is asked "
+                      "twice only: carry the first answer without a read-back, and before the second say "
+                      "the confirmation out loud in the form above, with what would be done and to what. "
+                      "By voice, \"understood clearly\" means that you heard one number or one name and "
+                      "nothing that speaks against it.")
     mcp = MCPServer(
         "orca-duet",
         # What a client is told about this server: its own version (without this the MCP package sends an

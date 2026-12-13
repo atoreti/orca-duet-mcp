@@ -115,8 +115,10 @@ carried answer.
   permission prompt of claude.ai by voice:** in the one voice conversation that was tried (the claude.ai
   desktop app on Windows, `answer_item` set to "ask every time"), `answer_item` was called three times and
   no prompt was shown. Whether the app took the spoken "yes" for the approval is not known; the phone apps,
-  a browser and a Mac were not tried. What is left by voice: Claude saying the answer back and your "yes"
-  (asked of Claude, checked by no machine), the mark and the key of the question (written by the server),
+  a browser and a Mac were not tried. What is left by voice: Claude asking before it sends, where the
+  instructions say so (asked of Claude, checked by no machine: an answer that starts nothing and was heard
+  clearly is carried without a question, and of an approval the first answer is carried as Claude heard it
+  and the second after a confirmation that names the operation), the mark and the key of the question (written by the server),
   one carried answer per question (the server refuses a second), and the receiving bot asking once more
   with a new question before it acts (the bot compares the keys). An approval by voice to send something
   out, to delete or to publish stands on that last rule; a bot without it acts on one answer.

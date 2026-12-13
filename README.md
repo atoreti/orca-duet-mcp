@@ -468,9 +468,35 @@ use that word in the title or the question.
 published or deleted. What protects such an approval is what protects every carried answer, and none of it
 is different by voice: the mark on the first line, the key of the question, one carried answer per
 question, and the rule of the receiving bot to ask once more with a new question and to act only on two
-marked answers ("What the mark does not do", further up). On top of that the instructions
-ask Claude to say back what would be done and to what, and to carry the answer only after a clear yes; a
-yes to that read-back is not the second answer. `careful` only makes Claude read more slowly. It is a list
+marked answers ("What the mark does not do", further up).
+
+On top of that the instructions ask Claude to confirm an answer in a way that fits what the answer starts:
+
+- **An answer that starts nothing by itself** (the time of a report, say), heard clearly and fitting
+  exactly one choice by its number or its name, is carried at once, without a question: you are asked once,
+  and Claude tells you what it carried. One question takes one carried answer and it cannot be taken back
+  from here, which is why "heard clearly" is the condition: when Claude is not sure, when two choices fit,
+  or when you answer in words of your own, it says the answer back first ("I will answer 'twelve o'clock'.
+  Shall I send it?") and sends after a clear yes.
+- **An approval** to send something out, to publish, to delete, to pay, or to do what cannot be undone
+  takes two questions to you: which answer, and one confirmation with the operation named: "This will
+  publish <what>. Do you really want me to send it?" Behind them the bot still gets its two answers. Claude
+  carries your choice at once, without saying it back (the bot does nothing on a first answer and writes
+  what was chosen into its second question), reads that second question, asks you in the form above, and
+  carries the second answer only after a clear yes. Claude is asked to take an answer for an approval when
+  the title, the question or a choice speaks of such an operation, or when the bot's question asks once
+  more, and to take it for one in doubt.
+
+The owner of the project decided this on 2026-12-13, after the trial below: with the instructions as they
+were then, every answer was said back, and an approval took four questions by voice (the choice, a
+read-back, the bot's second question, a second read-back). **The new way of asking has not been tried.**
+Know what it gives up. An answer that starts nothing and sounded clear goes out as Claude heard it; if it
+was misheard, correct it in the Orca window. The first answer of an approval reaches the bot as Claude heard
+it, too: with a bot that waits for the second answer, a misheard choice comes back to you in the bot's
+question before anything is done. A bot that acts
+on one answer acts on what Claude heard.
+
+`careful` only makes Claude read more slowly. It is a list
 of words and misses an approval a bot words differently, so nothing depends on it. A misheard word can
 still become an answer.
 
@@ -483,7 +509,7 @@ tried. What you have by voice is this:
 
 | What | Who checks it |
 |---|---|
-| Claude says back the item, the question and the choice, and sends only after your "yes" | Nobody. It is a request to Claude. In the trial Claude did it before each of the three sends |
+| Claude asks before it sends where the instructions say so (a doubtful answer is said back; an approval is confirmed with the operation named, before the second answer) | Nobody. It is a request to Claude. In the trial, with the instructions as they were then, Claude said the answer back before each of the three sends |
 | The permission prompt of claude.ai | Not shown in the trial |
 | The mark on the first line and the key of the question | The server writes them; Claude cannot set them |
 | One carried answer per question | The server refuses a second one |
@@ -491,12 +517,41 @@ tried. What you have by voice is this:
 
 So an approval by voice to send something out, to delete or to publish stands on the receiving bot asking
 once more. Give a bot that rule ("What the mark does not do", further up) before you answer its approvals
-by voice. Without it, one misheard word, said back and met with a "yes" you did not mean, is enough. What
+by voice. Without it the bot acts on the first answer, which is not said back to you: one misheard word is
+enough. What
 was heard in the trial, and the steps to try it yourself, are in
 [docs/voice-trial.md](docs/voice-trial.md).
 
 The server has no second step that confirms a send (a "draft, then confirm" pair of calls was considered
 and left out, by the owner's decision): the read-back is asked of Claude and is not checked by a machine.
+
+### Design notes: what the voice presentation borrows
+
+The order in which an item is said, and the way Claude is asked to ask again and to confirm, took ideas
+from papers on speech interfaces. Ideas only: **No code and no text of any of them was copied**, and no
+code of another project either. The column "How far it was read" is how far each paper was checked when
+the design was made; what the papers say beyond that was not checked.
+
+| Paper | How far it was read | The idea, and where it is here |
+|---|---|---|
+| Designing SpeechActs: Issues in Speech User Interfaces. Yankelovich, Levow, Marx. 1995 (CHI '95). [Text](https://faculty.washington.edu/levow/papers/CHI_95/chi95.htm) | the text was read | Make a confirmation as heavy as what a mistake costs: an answer that starts nothing is carried at once, an approval is confirmed with the operation named. Ask again in steps: briefly the first time, with how to answer the second time. In a confirmation, anything but a yes counts as a no |
+| MailCall: Message Presentation and Navigation in a Nonvisual Environment. Marx, Schmandt. 1996 (CHI '96). [Text](https://www.chi1996.chistatic.hosting.acm.org/proceedings/papers/Marx/mtm_txt.html) | the text was read | Say the summary first (`spoken.counts` before any item). Let the listener point by place or by content: a choice is taken by its number or by its name |
+| Speechworthy Instruction-tuned Language Models. Cho and seven others. 2024. [arXiv 2409.14672](https://arxiv.org/abs/2409.14672) | the abstract was read | Text written for the eye does not suit the ear: Claude is asked not to read ids, keys, field names, URLs or brackets aloud |
+| A Comparison of Broad Versus Deep Auditory Menu Structures. Commarford, Lewis, Smither, Gentzler. 2008 (Human Factors 50(1)). [Entry](https://stars.library.ucf.edu/facultybib2000/233) | the abstract was read | A list for the ear is better flat than deep: the choices of a question are read as one list. The number of choices read in one turn (four) is this project's own choice and does not come from the paper |
+| An Evaluation of a Cognitive Theory of Response-Order Effects in Survey Measurement. Krosnick, Alwin. 1987 (Public Opinion Quarterly 51). [PDF](https://web.stanford.edu/dept/communication/faculty/krosnick/docs/1987/1987%20an%20evaluation%20of%20a%20cognitive%20theory%20of%20response-order%20effect.pdf) | the abstract was read | Only a question it raised: where a recommendation stands may sway the choice. That the recommendation is said after the choices is this project's own choice, not a finding of the paper; [docs/voice-trial.md](docs/voice-trial.md) has a step to compare the two orders |
+
+Listed only: of these papers the entry in a catalogue was looked at and the text was not read (of the
+second, the abstract was read). They were candidates to read, and nothing in the design rests on them.
+
+- Nomadic Radio: Speech and Audio Interaction for Contextual Messaging in Nomadic Environments. Sawhney,
+  Schmandt. 2000 (ACM TOCHI).
+- Sorry, I Didn't Catch That! An Investigation of Non-understanding Errors and Recovery Strategies. Bohus,
+  Rudnicky. 2005 (SIGdial). [ACL Anthology](https://aclanthology.org/2005.sigdial-1.14)
+- Design guidelines for hands-free speech interaction. Murad, Munteanu, Clark, Cowan. 2018 (MobileHCI '18
+  Adjunct).
+- User Interaction Patterns and Breakdowns in Conversing with LLM-Powered Voice Assistants. Mahmood, Wang,
+  Yao, Wang, Huang. 2025 (Int. J. Human-Computer Studies).
+- Grounding in Communication. Clark, Brennan. 1991 (in Perspectives on Socially Shared Cognition).
 
 ### `progress` (off by default)
 
@@ -1575,8 +1630,8 @@ and not on Linux. It was connected to claude.ai once, for one voice conversation
 
 Checked for version 0.3.0 (Windows 11, Python 3.12, mcp 2.3.0, uvicorn 0.55.0, Orca 1.4.305; 2026-12-12 and 2026-12-13):
 
-- The tests: 851 tests pass (715 of the parts in `test_server.py`, `test_parts.py`, `test_gate.py`, `test_autostart.py` and `test_extras.py`, and 136 in `test_e2e.py` that start the real server and talk to it over HTTP, with a stand-in for the `orca` command). The same tests also pass with Python 3.11, 3.13, 3.14 on the same computer (packages from the same pinned lists). These runs are of 2026-12-13, with the final code.
-- Safeguards broken on purpose, one at a time: 39 changes run against the final code (a request that was held and its confirmation, the look at every earlier request of 24 hours, what the records keep of a read that failed, `-Uninstall` of the Windows task script against stand-ins, a relative `state_dir` of an earlier version, the rest of the replies to one question, `catch_up` and `list_needs_you` when items do not fit or the list before cannot be written, `health`, and what the documents say). The tests caught 39. Before these last fixes, 87 changes were run against the code of that time in one round (what `errors.log` and the exceptions keep, the gate after Orca changed, calls that are alike and a confirmation, replies that cannot be followed or marked, results that are too long, the look at an earlier request, `catch_up` and `only_new` when not everything fits, the keeper and a relative `state_dir`, `.gitignore`, the outcome of a carried answer and `my_answers`, `health`, the wait limit, names said aloud and the label of a choice, `-Uninstall` of the Windows task script against stand-ins, and what the documents say). The tests caught 87; 10 of those 87 are among the 39 above (3 as they were, 7 in the form the code of now needs), **and the other 77 were not run again with the final code.** Before that, 169 other changes (the defaults, the key of a question, the reasons of a failure, the record of carried answers, the gate, one server per state folder, the keeper, the Windows task script, what was added later) were made against the code of that time, and the tests caught 169; **those were not run again with the final code either.**
+- The tests: 856 tests pass (720 of the parts in `test_server.py`, `test_parts.py`, `test_gate.py`, `test_autostart.py` and `test_extras.py`, and 136 in `test_e2e.py` that start the real server and talk to it over HTTP, with a stand-in for the `orca` command). The same tests also pass with Python 3.11, 3.13, 3.14 on the same computer (packages from the same pinned lists). These runs are of 2026-12-13, with the final code.
+- Safeguards broken on purpose, one at a time: 39 changes run against the final code (a request that was held and its confirmation, the look at every earlier request of 24 hours, what the records keep of a read that failed, `-Uninstall` of the Windows task script against stand-ins, a relative `state_dir` of an earlier version, the rest of the replies to one question, `catch_up` and `list_needs_you` when items do not fit or the list before cannot be written, `health`, and what the documents say). The tests caught 39. After that, 26 changes to what the instructions ask about confirming an answer, and to what the documents say of it, were run against the final code: the tests caught 26. That last change (2026-12-13) touched only the sentences of the instructions that say how an answer is confirmed; no trial with a real Orca or with claude.ai was made after it. Before these last fixes, 87 changes were run against the code of that time in one round (what `errors.log` and the exceptions keep, the gate after Orca changed, calls that are alike and a confirmation, replies that cannot be followed or marked, results that are too long, the look at an earlier request, `catch_up` and `only_new` when not everything fits, the keeper and a relative `state_dir`, `.gitignore`, the outcome of a carried answer and `my_answers`, `health`, the wait limit, names said aloud and the label of a choice, `-Uninstall` of the Windows task script against stand-ins, and what the documents say). The tests caught 87; 10 of those 87 are among the 39 above (3 as they were, 7 in the form the code of now needs), **and the other 77 were not run again with the final code.** Before that, 169 other changes (the defaults, the key of a question, the reasons of a failure, the record of carried answers, the gate, one server per state folder, the keeper, the Windows task script, what was added later) were made against the code of that time, and the tests caught 169; **those were not run again with the final code either.**
 - After the trials listed below, the code was changed twice (2026-12-13: first what `errors.log` keeps, the gate after Orca changed, replies that cannot be followed, results that are too long, `catch_up` with a full list, the keeper, the outcome of a carried answer; then the check before a new request, what the records keep of a read that failed, `-Uninstall`, a relative `state_dir` of an earlier version, and how `catch_up`, `list_needs_you` and `read_replies` go on when a result or a file falls short). "The code as it is now" in the lines below means the code before those changes; those trials were not repeated. Between the two changes, with the code of then and the same real Orca (the server on port 8792, started by the keeper, which handed over the full path of the config file and the address it watches), `health`, `my_answers`, `catch_up(peek=true)`, `read_replies`, `read_replies(only_unheard=true)`, `progress` with a question id and `list_needs_you` answered. Nothing was sent and no write was run. **With the final code, nothing was tried with a real Orca.**
 - A real Orca 1.4.305, the server on port 8792 of the same computer with a key and a state folder of its
   own, our own MCP client (no claude.ai, no Tailscale), with the code as it is now and `orca_help`,
@@ -1637,7 +1692,8 @@ failure, the gate as a list of what was looked at), and **not repeated with the 
 - `autostart/windows-task.ps1` as a dry run printed the plan and registered nothing (the tests run it as a
   dry run with the script as it is now).
 - One voice conversation in the claude.ai desktop app on this computer (2026-12-13, held by the owner of
-  the project, with the server code as it is now and `enable_spoken`, `enable_answer_item`,
+  the project, with the server code as it was before the instructions on confirming an answer were changed
+  later that day (they asked then for every answer to be said back), and with `enable_spoken`, `enable_answer_item`,
   `enable_progress`, `enable_catch_up`, `enable_health`, `enable_my_answers`, `enable_snooze` and
   `check_pending_before_ask` on; in claude.ai the read tools on "always allow", `answer_item` and
   `ask_orchestrator` on "ask every time"; three items made for the trial, none of which starts anything).

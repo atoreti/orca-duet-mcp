@@ -59,13 +59,21 @@ details under "Added to 0.3.0: by voice, progress, catching up".
 - **`spoken`** (`enable_spoken`): `list_needs_you`, `show_item` and `catch_up` add the parts of an item for a
   conversation by voice (what it is about, numbered choices with what each changes, the bot's
   recommendation, and what the bot did not write), and the server's instructions tell Claude how to say
-  them, how to ask again (three times at most, never guessing) and to say an answer back before carrying
-  it. The server puts fields together and rewords nothing. Approvals can be carried by voice as well; the
+  them, how to ask again (three times at most, never guessing) and how to confirm an answer. An answer
+  that starts nothing is carried at once when it was heard clearly and fits one choice (one question to
+  you), and is said back first when it was not. An approval to send, publish, delete or pay takes two
+  questions to you: the choice, and a confirmation with the operation named ("This will publish <what>. Do you really want me to send it?"),
+  asked before the second of the two answers the bot needs, while the first is carried without a
+  read-back. The owner decided this on 2026-12-13, after every answer was said back and an approval took
+  four questions in the trial below; **this way of asking has
+  not been tried**, and it is asked for typed answers as well. The README names the papers whose ideas the
+  order of speaking and the way of confirming took ("Design notes"). The server puts fields together and
+  rewords nothing. Approvals can be carried by voice as well; the
   protection is the one every carried answer has (mark, question key, one answer per question, the bot
   asking once more), and nothing was added that a machine checks. `docs/voice-trial.md` has the steps to
   try it. **Tried in one voice conversation, in the claude.ai desktop app on Windows:** the items were read
-  as the instructions ask, and three answers were carried, each after it was said back and met with a
-  "yes". **No permission prompt was shown for `answer_item`, though it was set to "ask every time".** By
+  as the instructions of that time ask, and three answers were carried, each after it was said back and met
+  with a "yes". **No permission prompt was shown for `answer_item`, though it was set to "ask every time".** By
   voice, an approval to send, delete or publish therefore stands on the receiving bot asking once more. The
   phone apps, claude.ai in a browser and a Mac were not tried.
 - **`progress`** (`enable_progress`): how a sent question or an item stands. **It returns the title and

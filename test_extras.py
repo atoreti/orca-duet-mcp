@@ -598,8 +598,15 @@ class SpokenListTest(_Parts):
         server.configure(config(enable_spoken=True, enable_answer_item=True))
         text = server.build_mcp().instructions
         for part in ("By voice the user may also answer", "takes two questions", "only after a clear yes",
-                     "are not that second answer", "The two questions such an approval takes are the same by voice"):
+                     "are not that second answer", "two questions such an approval takes are the same by voice",
+                     "the user is asked twice only: carry the first answer without a read-back",
+                     "before the second say the confirmation out loud in the form above, with what would be "
+                     "done and to what",
+                     "By voice, \"understood clearly\" means that you heard one number or one name and "
+                     "nothing that speaks against it."):
             self.assertIn(part, text)
+        # the voice part asks for no read-back of its own any more (four questions became two)
+        self.assertNotIn("before you ask whether to send the answer", text)
 
     def test_saying_it_back_is_asked_whenever_answer_item_is_on(self):
         server.configure(config(enable_answer_item=True))
@@ -607,12 +614,79 @@ class SpokenListTest(_Parts):
         self.assertIn("say back to the user", text)
         self.assertIn("only after a clear yes", text)
         # the two questions of an approval are asked for with answer_item alone, without spoken
-        for part in ("takes two questions", "with its own questionKey", "a yes to your saying it back",
+        for part in ("takes two questions", "with its own questionKey",
+                     "a yes the user gave before the bot's second question was read to them",
                      "another question the item asked at the same time", "the first answer sent again",
                      "never answer the bot's second question by yourself"):
             self.assertIn(part, text)
         server.configure(config(enable_spoken=True))
         self.assertNotIn("takes two questions", server.build_mcp().instructions)     # (answer_item is off)
+
+    def _confirming(self):
+        server.configure(config(enable_answer_item=True))
+        return server.build_mcp().instructions
+
+    LIGHT = "An answer that starts nothing by itself (nothing is sent out, published, deleted or paid, and nothing is done that cannot be undone)"
+    HEAVY = ("An answer that lets something be sent, published, deleted or paid, or lets something be done "
+             "that cannot be undone, takes two questions of the bot")
+
+    def test_an_answer_that_starts_nothing_is_carried_at_once_only_when_it_was_heard_clearly(self):
+        text = self._confirming()
+        part = text[text.index(self.LIGHT):text.index(self.HEAVY)]
+        at_once = ("when you understood it clearly and it fits exactly one choice, by its number or by its name, "
+                   "carry it at once with answer_item, without asking again, and tell the user what you carried.")
+        why = ("One question takes one carried answer and it cannot be taken back from here, so do that only "
+               "when you are sure of what you heard.")
+        doubt = ("When you are not sure, when two choices fit, or when the answer is no choice but words of the "
+                 "user's own: say back to the user which item and which question it is")
+        order = [part.find(p) for p in (at_once, why, doubt, "ask whether to send it; call answer_item only "
+                                        "after a clear yes.", "Anything but a clear yes means not confirmed")]
+        self.assertNotIn(-1, order)
+        self.assertEqual(order, sorted(order))
+        # nothing but this kind of answer is carried without asking again
+        self.assertEqual(text.count("without asking again"), 1)
+        self.assertEqual(text.count("How you confirm an answer depends on what the answer starts."), 1)
+
+    def test_an_approval_takes_two_questions_and_the_confirmation_names_the_operation(self):
+        text = self._confirming()
+        twice = "For such an approval the user is asked twice: which answer, and one confirmation."
+        first = ("Carry the user's first answer at once, without saying it back: the bot does nothing on it and "
+                 "writes what was chosen into its second question.")
+        form = ("ask the user in this form, with the operation the bot names (publish, send, delete, pay) and "
+                "what it is done to: \"This will publish <what>. Do you really want me to send it?\"")
+        ja = "\"<what>を公開することになりますが、本当に送ってよろしいですか?\""
+        yes = "Call answer_item for the second question only after a clear yes to that"
+        order = [text.find(p) for p in (self.LIGHT, self.HEAVY, twice, first, form, ja, yes)]
+        self.assertNotIn(-1, order)
+        self.assertEqual(order, sorted(order))
+        for part in (self.LIGHT, self.HEAVY, twice, first, form, ja, yes):
+            self.assertEqual(text.count(part), 1, part)
+        # only the first answer of an approval goes without a read-back
+        self.assertEqual(text.count("without saying it back"), 1)
+        # what tells an approval from another answer, and which way a doubt goes
+        for part in ("speaks of sending, publishing, deleting, paying, reaching outside or what cannot be undone",
+                     "or when the bot's question asks once more about an answer it got",
+                     "in doubt, take it for one",
+                     "When you cannot tell whether a question is the bot's first or its second, ask in that "
+                     "form before you carry anything",
+                     "it takes the place of saying the answer back",
+                     "When the second question is not there yet, say so and look again when the user asks"):
+            self.assertIn(part, text)
+
+    def test_what_a_machine_checks_is_said_as_before(self):
+        # (113 changed what Claude is asked about confirming; these sentences and the code behind them stayed)
+        server.configure(config(enable_answer_item=True, enable_spoken=True))
+        text = " ".join(server.build_mcp().instructions.split())
+        for part in ("Every message this server sends starts with a line the code writes, which cannot be removed",
+                     "for an answer carried with answer_item or answer_ticket it says that an AI carried the "
+                     "owner's words",
+                     "The owner's own answer to an item's question is carried with answer_item, and only when "
+                     "the user said those words in this conversation",
+                     "the user answers that one as well, with its own questionKey",
+                     "One answer is never sent twice, and you never answer the bot's second question by "
+                     "yourself: read it to the user and wait for their words."):
+            self.assertIn(part, text)
+        self.assertEqual(server.CARRIED_ITEM_MARK, "[Carried answer via answer_item]")
 
 
 # ---------------------------------------------------------------- answer_item: choice
@@ -2747,6 +2821,50 @@ class AddedDocsTest(unittest.TestCase):
             self.assertEqual(text.count("T0 and T5") + text.count("T0 と T5"), 0)
         self.assertIn("(docs/voice-trial.md)", self._read("README.md"))
         self.assertIn("(docs/voice-trial.ja.md)", self._read("README.ja.md"))
+
+    def test_the_way_of_confirming_is_written_as_decided_and_not_tried(self):
+        says = {"README.md": ("is carried at once, without a question", "\"This will\n  publish <what>. Do you really want me to send it?\"",
+                              "The owner of the project decided this on 2026-12-13",
+                              "**The new way of asking has not been tried.**",
+                              "A bot that acts\non one answer acts on what Claude heard."),
+                "README.ja.md": ("確認を聞かずに、その場で運びます", "○○を公開することになりますが、本当に送ってよろしいですか?",
+                                 "このプロジェクトの持ち主が決めました(2026-12-13)",
+                                 "**新しい聞き方は、まだ試していません。**",
+                                 "1回の答えで動く BOT は、Claude が聞き取ったとおりに動きます。"),
+                "CHANGELOG.md": ("carried at once when it was heard clearly", "This will publish <what>. Do you really want me to send it?",
+                                 "**this way of asking has\n  not been tried**"),
+                "docs/voice-trial.md": ("**T5, T7 and T10 in this form have not been tried.**",),
+                "docs/voice-trial.ja.md": ("**この形の T5・T7・T10 は、まだ試していません。**",)}
+        for name, phrases in says.items():
+            text = self._read(name)
+            for ph in phrases:
+                with self.subTest(doc=name, phrase=ph[:40]):
+                    self.assertEqual(text.count(ph), 1)
+
+    def test_the_papers_are_listed_with_how_far_each_was_read(self):
+        for name, head, end, read, listed, copied in (
+                ("README.md", "### Design notes: what the voice presentation borrows", "### `progress` (off by default)",
+                 ("| the text was read |", "| the abstract was read |"), "Listed only",
+                 "No code and no text of any of them was copied"),
+                ("README.ja.md", "### 設計の覚え書き(声の出し方が借りた考え)", "### `progress`(既定は切)",
+                 ("| 本文を読んだ |", "| 要旨まで読んだ |"), "挙げただけの物",
+                 "どの論文からも、コードも本文も写していません")):
+            text = self._read(name)
+            self.assertEqual(text.count(head), 1, name)
+            part = text[text.index(head):text.index(end)]
+            for title in ("Designing SpeechActs: Issues in Speech User Interfaces", "MailCall: Message Presentation",
+                          "Speechworthy Instruction-tuned Language Models",
+                          "A Comparison of Broad Versus Deep Auditory Menu Structures"):
+                rows = [ln for ln in part.splitlines() if ln.startswith("|") and title in ln]
+                self.assertEqual(len(rows), 1, title)
+                self.assertTrue(any(r in rows[0] for r in read), title)
+            # a paper of which only the entry in a catalogue was looked at is no ground for the design
+            below = part[part.index(listed):]
+            for title in ("Nomadic Radio", "Grounding in Communication", "Design guidelines for hands-free speech interaction",
+                          "User Interaction Patterns and Breakdowns"):
+                self.assertEqual(part.count(title), 1, title)
+                self.assertIn(title, below, title)
+            self.assertIn(copied, part)
 
 
 class RecordsTest(unittest.TestCase):
