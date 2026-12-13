@@ -1147,7 +1147,10 @@ class ToolsTest(_Live):
             self.assertIn("error id", out)
             self.assertIn("not_found", out)                     # a code this server knows has a fixed sentence
             self.assertNotIn("fake-secret-folder", out)
-        self.assertIn("fake-secret-folder", (self.srv.state / "errors.log").read_text(encoding="utf-8"))
+        # and it is kept nowhere: what orca printed may repeat a title or a letter, for a read as for a send
+        log = (self.srv.state / "errors.log").read_text(encoding="utf-8")
+        self.assertNotIn("fake-secret-folder", log)
+        self.assertIn("code: not_found", log)                   # the code this server knows, and lengths
 
     def test_unknown_orca_error_code_stays_on_this_computer(self):
         sc = base_scenario()
@@ -1157,7 +1160,9 @@ class ToolsTest(_Live):
         for out in (self.srv.call("show_item", bot=LEAD, number=1), self.srv.call("list_needs_you")):
             self.assertIn("the code is not one this server passes on", out)
             self.assertNotIn("MadeUpNotebook", out)
-        self.assertIn("MadeUpNotebook", (self.srv.state / "errors.log").read_text(encoding="utf-8"))
+        log = (self.srv.state / "errors.log").read_text(encoding="utf-8")
+        self.assertNotIn("MadeUpNotebook", log)                 # a short word can be a name: kept nowhere
+        self.assertIn("code: (not one this server knows)", log)
 
     def test_unreadable_orca_output(self):
         sc = base_scenario()
@@ -1166,6 +1171,7 @@ class ToolsTest(_Live):
         out = self.srv.call("show_item", bot=LEAD, number=1)
         self.assertTrue(out.startswith("Failed:"))
         self.assertNotIn("fake-secret-folder", out)
+        self.assertNotIn("fake-secret-folder", (self.srv.state / "errors.log").read_text(encoding="utf-8"))
 
 
 class SendTest(_Live):
@@ -1970,7 +1976,9 @@ class NewPartsTest(_Live):
         outs = [self.srv.call("ask_orchestrator", subject="Once", body="the very same text") for _ in range(2)]
         first, again = _loads(outs[0]), _loads(outs[1])
         self.assertNotIn("repeated", first)
-        self.assertIn("no second letter went out", again.pop("repeated"))    # the second result says what it is
+        said = again.pop("repeated")                             # the second result says what it is
+        self.assertIn("this call ran nothing: it sent nothing and held nothing", said)
+        self.assertNotIn("was sent", said)                      # what became of the first call is its "status"
         self.assertEqual(first, again)
         self.assertEqual(len(self.sent()), before + 1)
         self.assertEqual(self.srv.call_lines()[-1]["note"], "repeat_not_run")

@@ -112,9 +112,10 @@ enable_health = false
 enable_my_answers = false
 # snooze: put a waiting item aside for some hours. Written in state_dir only; Orca and the bot are not told.
 enable_snooze = false
-# ask_orchestrator holds a new request back once while an earlier request to the same bot (last 24 hours) has
-# no reply; Claude then asks you, and sends it with confirm_new=true when you say so. With this on, the
-# subject of each request is kept in sent.jsonl (never the body).
+# ask_orchestrator holds a new request back once when it sent an earlier request to the same bot in the last
+# 24 hours, with or without a reply (a reply does not say that the work is done); Claude then asks you, and
+# sends it with confirm_new=true when you say so. With this on, the subject of each request is kept in
+# sent.jsonl (never the body).
 check_pending_before_ask = false
 
 # Requests you send often, sent by name: ask_orchestrator(preset="morning"). Config file only. Each is sent

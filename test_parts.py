@@ -1072,6 +1072,61 @@ class NoCallerTextInRecordsTest(_Parts):
                     self.nothing_kept(name, out)
                     m.stop()
 
+    def test_a_read_that_fails_keeps_no_code_and_no_text_of_what_was_printed(self):
+        # (108, 6) Reading an inbox, a list, an item or the tickets: what the command prints holds letters,
+        # titles and questions. A code this server does not know, a message, output that is not JSON and
+        # an answer in another form leave nothing of it in an exception or in a record.
+        code, body = "owner_sample", "LETTER-BODY-KEPT-NOWHERE"
+        server.configure(config(bots=[ORCH], send_bots=[ORCH], ticket_list_command=["tickets", "--list"]))
+        server._remember_sent("msg_read000001", base.H1, {"tool": "ask_orchestrator", "to": ORCH})
+        answers = {
+            "a code that is not known": json.dumps({"ok": False, "error": {"code": code, "message": body}}),
+            "not JSON": f"{code}: {body}",
+            "neither true nor false": json.dumps({"ok": code, body: body}),
+            "no result": json.dumps({"ok": True, "result": body, code: 1}),
+            "another form": json.dumps({"ok": True, "result": {code: body, "messages": {body: code}, "items": body,
+                                                           "item": body}}),
+        }
+        reads = {
+            "read_replies": lambda: server._wrap("read_replies", server.do_read_replies),
+            "list_needs_you": lambda: server._wrap("list_needs_you", server.do_list_needs_you),
+            "show_item": lambda: server._wrap("show_item", server.do_show_item, ORCH, 3),
+        }
+        for what, printed in answers.items():
+            done = mock.Mock(returncode=1, stdout=printed, stderr=f"{code} {body}")
+            with mock.patch("subprocess.run", return_value=done):
+                for tool, call in reads.items():
+                    with self.subTest(what=what, tool=tool):
+                        out = call()
+                        self.assertNotIn(code, out)
+                        self.assertNotIn(body, out)
+                checks = ((server.build_inbox(base.H1), server._inbox_messages),
+                          (server.build_list(ORCH), lambda r: server._list_items(r, ORCH)))
+                for args, check in checks:
+                    with self.subTest(what=what, args=args[:2]):
+                        with self.assertRaises(server.OrcaError) as cm:
+                            check(server.run_orca(args))                # (the form is looked at after the run)
+                        self.assertNotIn(code, _everything_of(cm.exception))
+                        self.assertNotIn(body, _everything_of(cm.exception))
+        # the ticket list: an error code of the tool, and output that is no list
+        for done in (mock.Mock(returncode=3, stdout=f"{code} {body}".encode(), stderr=body.encode()),
+                     mock.Mock(returncode=0, stdout=json.dumps({code: body}).encode(), stderr=b"")):
+            with self.subTest(tickets=done.returncode), mock.patch("subprocess.run", return_value=done):
+                with self.assertRaises(server.TicketError) as cm:
+                    server.list_tickets()
+                self.assertNotIn(code, _everything_of(cm.exception))
+                self.assertNotIn(body, _everything_of(cm.exception))
+                self.assertIn(f"exit {done.returncode}; stdout: {len(done.stdout)} bytes", cm.exception.detail)
+                with mock.patch.object(server, "run_orca", return_value={"items": [], "bot": ORCH}):
+                    out = server._wrap("list_needs_you", server.do_list_needs_you)
+                self.assertNotIn(body, out)
+                self.assertNotIn(code, out)
+        records = _all_records()
+        self.assertNotIn(code, records)
+        self.assertNotIn(body, records)
+        self.assertTrue(_lines(server.CFG.error_file))                  # the failures were written, without them
+        self.assertIn("(not one this server knows)", server.CFG.error_file.read_text(encoding="utf-8"))
+
     def test_errors_log_keeps_no_text_of_an_exception_also_when_one_holds_it(self):
         # The second line of defence, looked at by itself: the commands above no longer raise an exception
         # that holds a text, so this hands the record exceptions that do, for every tool that takes text.
@@ -1152,12 +1207,12 @@ class NoCallerTextInRecordsTest(_Parts):
                 if tool != "orca_write":        # (what orca printed for a line of the gate goes back to its caller)
                     self.assertNotIn(self.SMALL, out, tool)
                 m.stop()
-        e = server._orca_said_no({"code": self.SMALL, "message": self.SMALL}, carried=True)
+        e = server._orca_said_no({"code": self.SMALL, "message": self.SMALL})
         self.assertEqual(e.code, "")
         self.assertNotIn(self.SMALL, _everything_of(e))
         self.assertIn("(not one this server knows)", e.facts)
         # a code this server knows is still written down, and still decides what happens next
-        e = server._orca_said_no({"code": "invalid_argument", "message": self.SMALL}, carried=True)
+        e = server._orca_said_no({"code": "invalid_argument", "message": self.SMALL})
         self.assertTrue(e.not_done)
         self.assertIn("code: invalid_argument;", e.facts)
         self.assertNotIn(self.SMALL, _everything_of(e))
@@ -1725,7 +1780,7 @@ class DedupTest(_Parts):
         self.assertNotIn("repeated", first)
         self.assertEqual(again.pop("repeated"), server.REPEATED)
         self.assertEqual(again, first)
-        self.assertIn("no second letter went out", server.REPEATED)
+        self.assertIn("this call ran nothing", server.REPEATED)
         self.assertEqual(json.loads(outs[2])["questionId"], QID)
         self.assertEqual(len(server._load_sent()), 1)
         self.assertEqual(base._last_log()["note"], "repeat_not_run")
@@ -2453,7 +2508,9 @@ class GateToolsTest(_Parts):
         self.assertEqual((g["orcaNow"], g["tableMatchesOrcaNow"], g["writesClosedAfterStart"], g["whyClosedAfterStart"],
                           g["whyWritesClosed"]),
                          (test_gate.CHECKED, True, True, "another Orca than at the start was seen",
-                          "the table was not checked for the Orca that runs"))
+                          server.WRITES_CLOSED_AFTER_START))
+        self.assertIn("until the server is started again", g["whyWritesClosed"])
+        self.assertNotIn("was not checked", g["whyWritesClosed"])      # (it was: "tableMatchesOrcaNow" is true)
         out = server._wrap("orca_write", server.do_orca_write, ["chat", "rename", "--session=c", "--name=t"])
         self.assertTrue(out.startswith("Refused: "), out)
 

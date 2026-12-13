@@ -54,7 +54,8 @@ This is a small project without a team behind it: there is no promised response 
 - The key or message text ending up in the logs. That includes `errors.log`: the arguments of a call
   (a subject, a body, carried words, a command line) must not be written there on any failure, a time-out
   included. An error code is written there only when it is one of the codes this server knows; of any
-  other code, and of what a command printed after it was given a text of the caller, only lengths are kept.
+  other code, and of what orca or a command printed, for a call that reads as for one that sends, only
+  lengths are kept (a title or a letter that orca repeats in an error is a text like the caller's own).
 - Making the command gate run a write after the Orca that runs was seen to be another version than the one
   the server started with, or while its version cannot be read.
 
@@ -78,10 +79,10 @@ you have taken out of the settings since.
 
 | Tool | Bots it reaches now | What it returns from the record | Text it returns that a bot or a person wrote | What it keeps |
 |---|---|---|---|---|
-| `list_needs_you`, `show_item` | The bots of `bots` and the orchestrator; only items that need you or wait | Nothing | Titles, questions, choices, descriptions, what "done" means, events (`show_item`) | `seen.json`: the ids of the last list |
-| `ask_orchestrator` | Sends to the orchestrator and the bots of `send_bots`. A bot that is only in `bots` gets no request | Nothing, except with `check_pending_before_ask`: **a request that is held returns the id, the time and the subject of the newest request to that bot of the last 24 hours that has no reply, and how many there are** (also after the bot was taken out of `send_bots`). A request that goes out says only how many earlier ones have a reply | Only in a held result: the subject of that earlier request, as it was sent then (a path or a link in it is passed on as it stands) | `sent.jsonl`: id, inbox, time, tool, name of the bot. **The subject only with `check_pending_before_ask`.** Never the body |
+| `list_needs_you`, `show_item` | The bots of `bots` and the orchestrator; only items that need you or wait. **With `enable_cards`: the chats of every agent on this Orca that stopped at a question card or wait for a person, also outside the bots of the settings.** With `ticket_list_command`: your ticket tool | Nothing | Titles, questions, choices, descriptions, what "done" means, events (`show_item`). With `enable_cards`: the title of each such chat, the name of its workspace, and the text of the card. With `ticket_list_command`: the id, the title and the question of each ticket, as your tool prints them | `seen.json`: the ids of the last list (item numbers, and with those settings the ids of chats and tickets) |
+| `ask_orchestrator` | Sends to the orchestrator and the bots of `send_bots`. A bot that is only in `bots` gets no request | Nothing, except with `check_pending_before_ask`: **a request that is held returns the id, the time and the subject of one request this server sent to that bot in the last 24 hours (one without a reply before one with a reply), whether it has a reply, and how many there are.** Only for a bot a request can still go to: after a bot was taken out of `send_bots`, the call is refused before the record is looked at, and nothing of the record comes back | Only in a held result: the subject of that earlier request, as it was sent then (a path or a link in it is passed on as it stands) | `sent.jsonl`: id, inbox, time, tool, name of the bot. **The subject only with `check_pending_before_ask`.** Never the body |
 | `answer_item` | Sends to the bot an item belongs to: a bot of `bots`, or the orchestrator. A bot that is only in `send_bots` gets no carried answer | Nothing | Nothing | `answered.jsonl`: question key, name of the bot, item number, what became of the send. `sent.jsonl`: as above, with item number and question key. Never the words |
-| `read_replies`, `wait_reply` | Reads the inboxes this server sent from | Replies to the last 50 letters of `sent.jsonl` (with `check_pending_before_ask` also to the requests of the 24 hours before them, the newest 50), **also to a bot that is no longer in the settings** | The subject and the body of a reply, and the name of its sender | `heard.json`: the ids of the replies that were returned |
+| `read_replies`, `wait_reply` | Reads the inboxes this server sent from | Replies to the last 50 letters of `sent.jsonl` (with `check_pending_before_ask` also to every request of the last 24 hours that is older than those 50), **also to a bot that is no longer in the settings** | The subject and the body of a reply, and the name of its sender | `heard.json`: the ids of the replies that were returned |
 | `progress` | With a bot and a number: the bots of `bots` and the orchestrator, **items in every state** | With a question id: when it was sent, with which tool, the **name of the bot it went to (also one no longer in the settings)**, how many replies (a question id is looked up in the same range as `read_replies`). The item and the work of that bot only while it is in `bots` | Titles of items, and the titles of the work of the bot the question went to or the bot you named: all the work of that bot, not only what you asked for (a link inside a title is passed on as it stands). Never a description, a question text or an event text | Nothing |
 | `catch_up` | The bots of `bots` and the orchestrator | The replies not yet returned, as for `read_replies` (sender, subject, time; no body). The place you stopped at: bot and number, **also when that bot is no longer in the settings** ("could not be read") | For new and changed items what `list_needs_you` returns: **titles, questions, choices, what "done" means**. For items that left: the title | `caught.json`: bot, number, event number, status of what waited, and the place you stopped at. No text |
 | `my_answers` | None (it reads the record, and the inbox for the count of replies) | Every question that was taken for a carried answer, 50 in one result (the older ones with `skip`): time, **name of the bot (also one no longer in the settings)**, item number, question key, what became of the send | Nothing | Nothing |
@@ -93,8 +94,10 @@ you have taken out of the settings since.
 Text that a bot or a person wrote is passed on as it was written, cut to a length: **a path or a link
 inside a title, a question or a reply reaches claude.ai as it stands.** The home folder and the account
 name are replaced only in what the server writes itself (error sentences) and in what the commands of the
-gate print. Taking a bot out of `bots` or `send_bots` stops new reads and sends for it; what the record
-holds about it is still returned as the table says, until you delete the files (the README says how, under "Removing it").
+gate print. Taking a bot out of `bots` stops new reads of it, and taking it out of `send_bots` stops new
+requests to it (`ask_orchestrator` is then refused for it, whatever the record holds). What the record
+holds about it is still returned by the tools that read the record (`read_replies`, `wait_reply`,
+`progress` with a question id, `catch_up`, `my_answers`), as the table says, until you delete the files (the README says how, under "Removing it").
 
 `bots`, `send_bots` and the orchestrator are three separate permissions. `bots` is what is read (lists,
 items, `progress`, `catch_up`, `snooze`) and where `answer_item` may carry an answer. `send_bots` is where
@@ -126,6 +129,8 @@ carried answer.
 - A send whose binding to the Run changed while it ran and was back right after it is not noticed
   (the reply then arrives somewhere else, and the tools say "no reply yet").
 - `check_pending_before_ask` only knows whether a reply came. It does not look at the state of the work.
+  That is why it holds a request also when the earlier ones have a reply, and says that a reply is not the
+  end of the work.
 
 The README says the same under "Who wrote a message: the marks".
 

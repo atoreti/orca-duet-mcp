@@ -97,8 +97,8 @@ details under "Added to 0.3.0: by voice, progress, catching up".
     could be written (`heardNotSaved`, `repliesWithoutId`).
   - With `check_pending_before_ask`, `read_replies`, `wait_reply` and `progress` also know the requests of
     the last 24 hours that are older than the last 50 letters, so the request a hold names can be looked
-    up. The same request again within 10 seconds is neither held nor sent (`repeated`), a confirmation is
-    used once, and a request that goes out although earlier ones have a reply says so (`earlierRequests`).
+    up. The same request again within 10 seconds is neither held nor sent (`repeated`), and a confirmation
+    is used once.
   - **Changed:** a `state_dir` that is not a full path is read from the folder of the config file (before:
     from the folder the process ran in). The keeper tells the server which state folder it read
     (`--expect-state`).
@@ -112,12 +112,36 @@ details under "Added to 0.3.0: by voice, progress, catching up".
   - `answer_item(choice)` sends the label as long as the list shows it (600 characters; before: 200).
   - `autostart\windows-task.ps1 -Uninstall` holds everything it is given against the registered task and
     removes nothing that differs. The tests of that script no longer touch the Task Scheduler.
+- **After the fourth review** (2026-12-13):
+  - **Changed:** with `check_pending_before_ask`, a request is held also when every request of the last 24
+    hours to that bot has a reply (`pending.reply`, `pendingCount`, `repliedCount`): a reply does not say
+    that the work is done. `earlierRequests` is gone. Every request of those 24 hours is looked at, however
+    many letters went out since.
+  - A confirmation (`confirm_new`) is dropped when the held request goes out without it, so a late one
+    cannot send the request a second time; the hold, the send and the confirmation run as one step.
+  - `repeated` says only that the call ran nothing; it no longer says that something was sent.
+  - **Changed:** no failure keeps what orca printed or a code this server does not know, for a call that
+    reads as for one that sends (`errors.log`, the exceptions, and the outcome of the ticket commands).
+  - **Changed:** a `state_dir` that is not a full path, with a key in the folder an earlier version used
+    and none in the folder of now: the server does not start and says which full path to write.
+  - `autostart\windows-task.ps1 -Uninstall` also holds the user the task runs as, its folder, its
+    description and the whole line of its arguments against what `-Install` writes. The tests of the keeper
+    name the orca they run, and none of them looks for the real one.
+  - `read_replies(only_this_question=true)` returns the rest of one question and marks no other; `wait_reply`
+    names it for its rest.
+  - `catch_up` gets to every item that left a full page (what a call did not read or list comes first in
+    the next one, a changed question first), and an item that is too long for a list is listed short
+    (`tooLong`) and read one question at a time with `show_item` (`decisionsShown`).
+  - `list_needs_you(offset)` with `bot` goes on without `seen.json`: the first list of one bot and a list
+    that could not be written say so (`seenNotSaved`) and name where to go on.
+  - `health`: `whyWritesClosed` says that the gate closed its writes after the start and that the server
+    must be started again, also when the Orca that runs now is the one the table was checked for.
 - The README and SECURITY.md have one table that says, for each tool, which bots it reaches, what it
   returns from the record, which text of bots it passes on and what it keeps. `.gitignore` names every
   state file.
 - New optional arguments, which leave the result as it was when left out (`read_replies` and `wait_reply`
-  note in `heard.json` which replies they returned, whatever the arguments): `list_needs_you(bot, only_new, limit, order)`,
-  `show_item(compare_a, compare_b, decision)`, `read_replies(only_unheard, from_question, from_reply)`, `answer_item(choice)`,
+  note in `heard.json` which replies they returned, whatever the arguments): `list_needs_you(bot, only_new, limit, order, offset)`,
+  `show_item(compare_a, compare_b, decision)`, `read_replies(only_unheard, from_question, from_reply, only_this_question)`, `answer_item(choice)`,
   `ask_orchestrator(preset, confirm_new)`.
 - **`answer_item(choice)`** adds one line to the message, `Choice: #<n> <label>`, between `Question:` and
   `Owner's words (as carried):`. Only when the call names a choice. A bot that reads the lines by their

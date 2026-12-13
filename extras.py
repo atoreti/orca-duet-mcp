@@ -366,6 +366,10 @@ def caught_load(path: Path):
             and not isinstance(mark.get("number"), bool) and isinstance(mark.get("event"), str)
             and parse_time(mark.get("at")) is not None):
         out["bookmark"] = {k: mark[k] for k in ("bot", "number", "event", "at")}
+    later = data.get("later")
+    if isinstance(later, list) and later:
+        # the items the call that wrote this mark did not get to (not read, or read and not listed)
+        out["later"] = [k for k in later if isinstance(k, str) and k in items]
     return out
 
 

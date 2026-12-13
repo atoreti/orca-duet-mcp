@@ -20,8 +20,11 @@
   the task folder above, it has the description this script writes, its one action runs the keep_running.py
   next to this file, and its program is the Python of -Python (default: the virtual environment next to
   server.py) or the pythonw.exe beside it. Everything you give is held against the task: -Port (the number
-  at the end of the task name), -Config (the file the task was registered with) and -Python. When one of
-  them does not fit the task the others point at, nothing is removed and the script says what differs.
+  at the end of the task name), -Config (the file the task was registered with), -Python, and -Worktree and
+  -StartIn when they are given. The task must also have the very form -Install writes: it runs as the user
+  who runs this script, in the folder of this server, and its arguments are the line -Install builds with
+  nothing added, taken out or there twice. When one of these does not fit, nothing is removed and the
+  script says what differs.
   It does not read the settings of the server: it looks at what is registered, so it also works after the
   config file was changed or deleted. With one such task, that one is removed; with more than one, say which
   with -Port or -Config. The task is read once more right before it is removed.
@@ -119,23 +122,85 @@ function MadeHere($task) {
     return ([string]$actions[0].Arguments).StartsWith((Quote $keeper) + " ")
 }
 
+function Field($object, [string]$name) {
+    # A property as text, "" when the object has none of that name (a task that was changed by hand, or by
+    # another program, need not have every field).
+    if ($null -eq $object) { return "" }
+    $p = $object.PSObject.Properties[$name]
+    if ($null -eq $p -or $null -eq $p.Value) { return "" }
+    return [string]$p.Value
+}
+
+# The user -Install registers the task for: the one who runs this script. The Task Scheduler gives the name
+# back without the computer or the domain in front, so the last part is what is compared.
+$Me = ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name -split '\\')[-1]
+$GaveWorktree = $PSBoundParameters.ContainsKey("Worktree")
+$GaveStartIn = $PSBoundParameters.ContainsKey("StartIn")
+
+function Whole($task) {
+    # Everything of a task that is held against what was given, as one text: two reads of the same task
+    # give the same text, and a task that changed in any of these gives another.
+    $action = @($task.Actions)[0]
+    return (@((Field $task "TaskName"), (Field $task "Description"), (Field $action "Execute"),
+              (Field $action "Arguments"), (Field $action "WorkingDirectory"),
+              (Field (Field2 $task "Principal") "UserId"), [string]@($task.Actions).Count) -join "`n")
+}
+
+function Field2($object, [string]$name) {
+    # A property that is an object itself, or $null.
+    if ($null -eq $object) { return $null }
+    $p = $object.PSObject.Properties[$name]
+    if ($null -eq $p) { return $null }
+    return $p.Value
+}
+
 function Differs($task) {
-    # Everything that was given, held against one task of this keeper. Returns what does not fit (a list of
-    # sentences; empty when all fits). The program must be the very Python (or the pythonw.exe beside it):
-    # a file name alone is not enough.
+    # One task of this keeper, held against the whole form -Install writes and against everything that was
+    # given. Returns what does not fit (a list of sentences; empty when all fits). The arguments must be the
+    # very line -Install builds: the keeper, --python, --start-in, then --config and --worktree when they
+    # were given at the time, each once, and nothing else. A line that only holds the right words somewhere
+    # (a second --config after the first, another option added by hand) is not that task.
     $no = @()
-    $program = [string]$task.Actions[0].Execute
-    $words = ([string]$task.Actions[0].Arguments) + " "
+    $action = @($task.Actions)[0]
+    $program = Field $action "Execute"
+    $words = Field $action "Arguments"
+    $quoted = '"[^"]*"'
+    $form = '^' + [regex]::Escape((Quote $keeper)) + ' --python (' + $quoted + ') --start-in (orca|plain)' +
+        '( --config (' + $quoted + '))?( --worktree (' + $quoted + '))?$'
+    $m = [regex]::Match($words, $form)
+    if (-not $m.Success) {
+        $no += "its arguments are not the line this script registers (something was added, taken out or is there twice)"
+        return ,$no
+    }
     if (($program -ne $Python) -and ($program -ne $windowless)) {
         $no += "its program is $program, not the Python given here ($Python): give -Python"
-    } elseif (-not $words.Contains(" --python " + (Quote $Python) + " ")) {
+    } elseif ($m.Groups[1].Value -ne (Quote $Python)) {
         $no += "it starts the server with another Python than the one given here ($Python): give -Python"
     }
-    if ($Config -and -not $words.Contains(" --config " + (Quote $Config) + " ")) {
+    if ($Config -and ($m.Groups[4].Value -ne (Quote $Config))) {
         $no += "it was not registered with the config file $Config"
     }
-    if (($Port -ne 0) -and ($task.TaskName -ne "keep-running-$Port")) {
+    if ($GaveWorktree -and ($m.Groups[6].Value -ne $(if ($Worktree) { Quote $Worktree } else { "" }))) {
+        $no += "it was not registered with that worktree"
+    }
+    if ($GaveStartIn -and ($m.Groups[2].Value -ne $StartIn)) {
+        $no += "it was not registered with -StartIn $StartIn"
+    }
+    $name = Field $task "TaskName"
+    if (($Port -ne 0) -and ($name -ne "keep-running-$Port")) {
         $no += "its name does not end in $Port"
+    }
+    if ((Field $action "WorkingDirectory") -ne $root) {
+        $no += "its working folder is not the folder of this server ($root)"
+    }
+    $number = $name -replace '^keep-running-', ''
+    $said = '^' + [regex]::Escape($Described) + '[A-Za-z0-9.:\[\]-]{1,255}:' + [regex]::Escape($number) + '\.$'
+    if (-not ((Field $task "Description") -match $said)) {
+        $no += "its description is not the one this script writes for a task of that name"
+    }
+    $who = ((Field (Field2 $task "Principal") "UserId") -split '\\')[-1]
+    if ((-not $who) -or ($who -ne $Me)) {
+        $no += "it does not run as the user who runs this script"
     }
     return ,$no
 }
@@ -182,19 +247,19 @@ if ($Uninstall) {
     Write-Output "Task      : $TaskPath$TaskName"
     Write-Output "Program   : $([string]$found.Actions[0].Execute)"
     Write-Output "Arguments : $([string]$found.Actions[0].Arguments)"
+    Write-Output "Runs as   : $(Field (Field2 $found "Principal") "UserId")"
     if ($DryRun) {
         Write-Output "Dry run: -Uninstall would remove the task named above. Nothing was changed."
         exit 0
     }
     # The task is read once more, by its name, right before it is removed: what is removed is what is
-    # registered now, and it must still be this keeper's, fit everything that was given, and be the one shown.
+    # registered now, and it must still be this keeper's, fit everything that was given, and be the one shown
+    # in every field that was looked at (name, description, program, arguments, working folder, user).
     $now = @(Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue)
     $same = $false
     if ($now.Count -eq 1) {
         $same = (MadeHere $now[0]) -and ((Differs $now[0]).Count -eq 0) -and
-            ($now[0].TaskName -eq $TaskName) -and
-            (([string]$now[0].Actions[0].Execute) -eq ([string]$found.Actions[0].Execute)) -and
-            (([string]$now[0].Actions[0].Arguments) -eq ([string]$found.Actions[0].Arguments))
+            ($now[0].TaskName -eq $TaskName) -and ((Whole $now[0]) -ceq (Whole $found))
     }
     if (-not $same) {
         Write-Output "The task changed or went away while this script looked at it. Nothing was changed."

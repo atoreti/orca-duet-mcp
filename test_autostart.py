@@ -110,7 +110,9 @@ function Register-ScheduledTask {
     Write-FakeLog "register|$TaskPath|$TaskName"
     $task = [ordered]@{
         TaskPath = $TaskPath; TaskName = $TaskName; Description = $Description
-        Actions = @(@{ Execute = [string]$Action.Execute; Arguments = [string]$Action.Arguments })
+        Actions = @(@{ Execute = [string]$Action.Execute; Arguments = [string]$Action.Arguments
+                       WorkingDirectory = [string]$Action.WorkingDirectory })
+        Principal = @{ UserId = ([string]$Principal.UserId -split '\\')[-1] }
         RunLevel = [string]$Principal.RunLevel; LogonType = [string]$Principal.LogonType
         Triggers = @($Trigger | ForEach-Object { if ($_.AtLogOn) { "logon" } else { "every " + $_.Every } })
     }
@@ -476,6 +478,73 @@ class KeeperTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(json.loads(r.stdout)["state_dir (in use)"], mine)   # from the folder of the config file, not cwd3
 
+    def test_a_relative_state_dir_of_an_earlier_version_is_not_left_behind_without_a_word(self):
+        # (108, 5) Before: the server was started in the folder of the program, with a config file in
+        # another folder that says state_dir = "state". Its key and its record of carried answers are in
+        # <program folder>/state. Now "state" is read from the folder of the config file.
+        import server
+        port = _free_port()
+        program, settings = self.state / "program", self.state / "settings"
+        for folder in (program / "state", settings):
+            folder.mkdir(parents=True)
+        key = "k" * 64
+        (program / "state" / "key").write_text(key, encoding="utf-8", newline="\n")
+        ledger = program / "state" / "answered.jsonl"
+        ledger.write_text(json.dumps({"at": "2026-12-01T10:00:00+09:00", "step": "made"}) + "\n" + json.dumps(
+            {"at": "2026-12-01T10:00:01+09:00", "step": "carried", "key": "e77#1", "bot": "Lead", "item": 7}) + "\n",
+            encoding="utf-8", newline="\n")
+        (program / "state" / "answered.made").write_text("2026-12-01T10:00:00+09:00\n", encoding="utf-8", newline="\n")
+        cfg = settings / "config.toml"
+        cfg.write_text(f'port = {port}\nstate_dir = "state"\n', encoding="utf-8", newline="\n")
+        env = child_env(self.state / "home5")
+
+        def start(*more, cwd=program):
+            return subprocess.run([sys.executable, str(AUTO.parent / "server.py"), "--config", str(cfg), *more],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                                  env=env, cwd=str(cwd))
+        # started as before: it does not start, makes nothing, and names the folder to write
+        for more in ([], ["--new-key"]):
+            r = start(*more)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("Not started: state_dir is not a full path", r.stderr)
+            self.assertIn(f'state_dir = "{(program / "state").as_posix()}"', r.stderr)
+            self.assertIn("Nothing was made and nothing was moved.", r.stderr)
+            self.assertNotIn(key, r.stdout + r.stderr)
+        r = start("--check")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("state folder: state_dir is not a full path", r.stdout)
+        self.assertFalse((settings / "state").exists())                 # no new key, no new record
+        self.assertFalse(keeper.listening("127.0.0.1", port, 0.2))
+        self.assertEqual((program / "state" / "key").read_text(encoding="utf-8"), key)
+        # the way the upgrade notes say: the full path of the old folder; the key and the record stay
+        cfg.write_text(f'port = {port}\nstate_dir = "{(program / "state").as_posix()}"\n', encoding="utf-8",
+                       newline="\n")
+        r = start("--show-config")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(server.same_folder(json.loads(r.stdout)["state_dir (in use)"], program / "state"))
+        r = start("--check")
+        self.assertNotIn("state folder:", r.stdout)
+        self.assertIn("key file:", r.stdout)
+        self.assertIn("exists", [x for x in r.stdout.splitlines() if "key file:" in x][0])
+        before = server.CFG
+        self.addCleanup(server.configure, before)
+        server.configure(server.load_config(str(cfg)))
+        self.assertEqual(server.ensure_key(), key)                      # the same key
+        self.assertEqual(server.state_moved_problem(str(program)), "")
+        taken = server.Answered()
+        self.assertEqual([c["key"] for c in taken.carried()], ["e77#1"])   # the question that was answered
+        with self.assertRaises(server.Refused):
+            taken.take("e77#1", "Lead", 7)                              # is not answered a second time
+        self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 2)
+        # nothing to say when the two folders are the same, when both hold a key, and for a full path
+        cfg.write_text(f'port = {port}\nstate_dir = "state"\n', encoding="utf-8", newline="\n")
+        server.configure(server.load_config(str(cfg)))
+        self.assertEqual(server.state_moved_problem(str(settings)), "")
+        self.assertIn("state_dir is not a full path", server.state_moved_problem(str(program)))
+        (settings / "state").mkdir()
+        (settings / "state" / "key").write_text("n" * 64, encoding="utf-8", newline="\n")
+        self.assertEqual(server.state_moved_problem(str(program)), "")
+
     def test_a_path_with_a_control_character_starts_nothing(self):
         port = _free_port()
         with mock.patch("subprocess.run") as run:
@@ -653,13 +722,60 @@ class KeeperTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         (line,) = called.read_text(encoding="utf-8").splitlines()
         self.assertEqual(json.loads(line)[:3], ["create", "--title", "orca-duet-mcp"])
-        # without --orca the process finds no orca at all: the start fails, and nothing of this computer ran
+        # A start that must fail names an orca that is not there. It is never left to the keeper to look for
+        # one (on another computer an orca may be in a folder of the PATH above, or under the home folder):
+        # here an orca that could be found is even put on the PATH, and it must not be the one that runs.
         (self.state / "child-home" / ".config" / "orca-duet-mcp" / f"autostart-{port}.json").unlink()
-        r = subprocess.run(base, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env, cwd=str(work))
+        found_dir = self.state / "a-folder-with-an-orca"
+        found_dir.mkdir()
+        found = found_dir / "this-orca-ran.txt"
+        if os.name == "nt":
+            (found_dir / "orca.cmd").write_text(f'@echo ran>> "{found}"\r\n', encoding="utf-8", newline="")
+        else:
+            script = found_dir / "orca"
+            script.write_text(f'#!/bin/sh\necho ran >> "{found}"\n', encoding="utf-8", newline="\n")
+            script.chmod(0o755)
+        env = {**env, "PATH": str(found_dir) + os.pathsep + env["PATH"]}
+        self.assertIsNotNone(shutil.which("orca", path=env["PATH"]))    # the search would find it
+        missing = work / "no-orca-here" / ("orca.exe" if os.name == "nt" else "orca")
+        self.assertFalse(missing.exists())
+        r = subprocess.run([*base, "--orca", str(missing)], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=60, env=env, cwd=str(work))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("start failed: ", r.stdout)
         self.assertEqual(len(called.read_text(encoding="utf-8").splitlines()), 1)
-        self.assertIsNone(shutil.which("orca", path=env["PATH"]))
+        self.assertFalse(found.exists())                                # the orca on the PATH was not run
+
+    def test_no_test_starts_the_keeper_without_naming_the_orca_it_runs(self):
+        # Every start of the real file in this module gives --orca (a stand-in, or a path that is not
+        # there), --start-in plain, --dry-run or --where: none leaves the search to the keeper.
+        source = Path(__file__).read_text(encoding="utf-8")
+        runs = [m.start() for m in re.finditer(r"subprocess\.run\(", source)]
+        self.assertTrue(runs)
+        for at in runs:
+            call = source[at:source.index("\n", source.index(")", at))]
+            head = source[max(0, at - 1200):at] + call
+            if "KEEPER" not in head.split("def test_")[-1]:
+                continue
+            with self.subTest(call=call[:60]):
+                self.assertTrue(any(word in head.split("def test_")[-1]
+                                    for word in ('"--orca"', '"plain"', '"--dry-run"', '"--where"')), call)
+
+    def test_the_search_for_orca_is_looked_at_with_a_stand_in_and_runs_nothing(self):
+        with mock.patch.object(keeper.shutil, "which", return_value="/somewhere/orca") as which, \
+                mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen") as popen:
+            self.assertEqual(keeper.default_orca_exe(), "/somewhere/orca")
+            which.assert_called_once_with("orca")
+        with mock.patch.object(keeper.shutil, "which", return_value=None), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.state / "local")}), \
+                mock.patch("subprocess.run") as run2, mock.patch("subprocess.Popen") as popen2:
+            got = keeper.default_orca_exe()
+        if os.name == "nt":
+            self.assertEqual(Path(got), self.state / "local" / "Programs" / "orca" / "resources" / "bin" / "orca.exe")
+        else:
+            self.assertEqual(got, "orca")
+        for m in (run, popen, run2, popen2):
+            m.assert_not_called()                                       # looking for it starts nothing
 
 
 class WindowsTaskScriptTest(unittest.TestCase):
@@ -760,8 +876,10 @@ class WindowsTaskScriptTest(unittest.TestCase):
         self.assertNotIn("THE REAL MODULE WAS LOADED", r.stdout)
         return r
 
+    ME = os.environ.get("USERNAME", "")         # (the stand-in keeps the name as the Task Scheduler gives it)
+
     def _put(self, port, *, python=None, config=None, script=None, folder="\\orca-duet-mcp\\", name=None,
-             described=True, actions=None):
+             described=True, actions=None, user=None, workdir=None, more="", description=None):
         """Put a task into the stand-in, as this script (or something else) would have registered it."""
         self._folder()
         python = python or sys.executable
@@ -770,10 +888,17 @@ class WindowsTaskScriptTest(unittest.TestCase):
         arguments = f'"{script}" --python "{python}" --start-in orca'
         if config:
             arguments += f' --config "{config}"'
+        arguments += more
+        workdir = str(PS1.parent.parent) if workdir is None else workdir
+        for a in actions or []:
+            a.setdefault("WorkingDirectory", workdir)
         task = {"TaskPath": folder, "TaskName": name or f"keep-running-{port}",
-                "Description": (f"Starts the orca-duet MCP server when nothing listens on 127.0.0.1:{port}."
-                                if described else "Something else."),
-                "Actions": actions if actions is not None else [{"Execute": runner, "Arguments": arguments}]}
+                "Description": description if description is not None else
+                (f"Starts the orca-duet MCP server when nothing listens on 127.0.0.1:{port}."
+                 if described else "Something else."),
+                "Actions": actions if actions is not None else [{"Execute": runner, "Arguments": arguments,
+                                                                 "WorkingDirectory": workdir}],
+                "Principal": {"UserId": self.ME if user is None else user}}
         with open(self.store, "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(task) + "\n")
         return task
@@ -967,6 +1092,71 @@ class WindowsTaskScriptTest(unittest.TestCase):
         # the script never lists another folder than its own
         self.assertEqual({c[1] for c in self._calls()}, {"\\orca-duet-mcp\\"})
 
+    def test_a_task_that_differs_from_what_install_writes_in_any_field_is_left_alone(self):
+        # (108, 4) the user, the working folder, the address of the description, a config file that is
+        # there twice, an option added by hand: each is a task this script did not write as it stands.
+        if not self.ME:
+            self.skipTest("no USERNAME in the environment")
+        keeper_py = str(PS1.parent / "keep_running.py")
+        self._folder()
+        mine = str(self.tmp / "config.toml")
+        other = "C:\\in-use\\other.toml"
+        cases = {
+            "another user": dict(user="SomeoneElse"),
+            "no user": dict(user=""),
+            "another working folder": dict(workdir="C:\\elsewhere"),
+            "no working folder": dict(workdir=""),
+            "a description for another port": dict(description="Starts the orca-duet MCP server when nothing "
+                                                               "listens on 127.0.0.1:1."),
+            "a description with more behind it": dict(description="Starts the orca-duet MCP server when nothing "
+                                                                  "listens on 127.0.0.1:{port}. And more."),
+            "the config given, then another": dict(config=mine, more=f' --config "{other}"'),
+            "another config, then the one given": dict(config=other, more=f' --config "{mine}"'),
+            "an option added by hand": dict(config=mine, more=" --state-dir C:\\elsewhere"),
+            "the python twice": dict(config=mine, more=f' --python "{sys.executable}"'),
+            "words before the options": dict(actions=[{"Execute": str(Path(sys.executable).with_name("pythonw.exe")),
+                                                       "Arguments": f'"{keeper_py}" --port 1 --python '
+                                                                    f'"{sys.executable}" --start-in orca'}]),
+        }
+        for n, (what, kw) in enumerate(cases.items()):
+            port = 40100 + n
+            if "description" in kw:
+                kw = {**kw, "description": kw["description"].replace("{port}", str(port))}
+            with self.subTest(what=what):
+                self.store.unlink(missing_ok=True)
+                task = self._put(port, **({"config": mine} | kw))
+                for more in (["-Port", str(port)], []):
+                    r = self._run("-Uninstall", *more)                  # (-Config is the file `mine`)
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertIn("A task of this keeper is registered, but it is not the one asked for:", r.stdout)
+                    self.assertIn("Nothing was changed.", r.stdout)
+                    self.assertEqual(self._tasks(), [task])
+                self.assertNotIn("unregister", [c[0] for c in self._calls()])
+        # and the task as -Install writes it, with the same things given, goes
+        self.store.unlink(missing_ok=True)
+        self._put(40199, config=mine)
+        r = self._run("-Uninstall", "-Port", "40199")
+        self.assertEqual((r.returncode, self._tasks()), (0, []), r.stdout + r.stderr)
+        self.assertIn(f"Runs as   : {self.ME}", r.stdout)
+
+    def test_what_install_registers_is_what_uninstall_takes(self):
+        # The form -Uninstall asks for is the form -Install writes: registered through the stand-in with a
+        # config file, a worktree and --start-in plain, the task is found and removed, and with another
+        # worktree or another -StartIn given it is not.
+        r = self._run("-Install", "-Worktree", "path:C:/src/app", "-StartIn", "plain")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        (task,) = self._tasks()
+        self.assertEqual(task["Actions"][0]["WorkingDirectory"], str(PS1.parent.parent))
+        self.assertTrue(task["Principal"]["UserId"])
+        port = self.port
+        for more in (["-Worktree", "path:C:/src/other"], ["-StartIn", "orca"], ["-Worktree", ""]):
+            with self.subTest(more=more):
+                r = self._run("-Uninstall", *more, port=port)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(self._tasks(), [task])
+        r = self._run("-Uninstall", "-Worktree", "path:C:/src/app", "-StartIn", "plain", port=port)
+        self.assertEqual((r.returncode, self._tasks()), (0, []), r.stdout + r.stderr)
+
     def test_with_two_tasks_that_fit_it_asks_which_one(self):
         a, b = self._put(40020), self._put(40021)
         r = self._run("-Uninstall", config=False)
@@ -989,11 +1179,18 @@ class WindowsTaskScriptTest(unittest.TestCase):
                               "Arguments": f'"{PS1.parent / "keep_running.py"}" --python "C:\\in-use\\python.exe"'}]},
                 {"Actions": [{"Execute": runner, "Arguments": f'"{PS1.parent / "keep_running.py"}" --python "{python}" '
                                                               f'--start-in orca --config "C:\\in-use\\c.toml"'}]},
+                # only the user, only the working folder, only the address of the description changed
+                {"Principal": {"UserId": "SomeoneElse"}},
+                {"Actions": [{"Execute": runner, "Arguments": f'"{PS1.parent / "keep_running.py"}" --python "{python}" '
+                                                              f'--start-in orca', "WorkingDirectory": "C:\\elsewhere"}]},
+                {"Description": "Starts the orca-duet MCP server when nothing listens on 10.0.0.9:{port}."},
                 None)):
             with self.subTest(then=then):
                 self.store.unlink(missing_ok=True) if getattr(self, "store", None) else None
                 first = self._put(40030 + n)
                 later = Path(str(self.store) + ".then")
+                if then and "Description" in then:
+                    then = {"Description": then["Description"].replace("{port}", str(40030 + n))}
                 later.write_text("" if then is None else json.dumps({**first, **then}) + "\n",
                                  encoding="utf-8", newline="\n")
                 r = self._run("-Uninstall", "-Port", str(40030 + n), config=False)

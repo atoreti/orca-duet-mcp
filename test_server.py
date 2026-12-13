@@ -4883,7 +4883,10 @@ class ErrorTextTest(_Base):
                 with self.assertRaises(server.OrcaError) as cm:
                     server.run_orca(server.build_list(ORCH))
                 self.assertEqual((cm.exception.public, cm.exception.kind), (server.UNKNOWN_ORCA_ERROR, "error"))
-        self.assertIn("MadeUpName", self._logged())             # the code and message are kept locally
+        logged = self._logged()                                 # kept locally: that a code came, not the code
+        self.assertNotIn("MadeUpName", logged)
+        self.assertNotIn("made-up-notebook", logged)
+        self.assertIn("(not one this server knows)", logged)
 
     def test_error_without_a_usable_error_object_is_a_plain_failure(self):
         for answer in ({"ok": False}, {"ok": False, "error": None}, {"ok": False, "error": "text " + SECRET_PATH},
@@ -4916,7 +4919,9 @@ class ErrorTextTest(_Base):
             with self.assertRaises(server.OrcaError) as cm:
                 server.run_orca(server.build_list(ORCH))
         self.assertNotIn("secret-folder", cm.exception.public)
-        self.assertIn("secret-folder", cm.exception.detail)
+        self.assertNotIn("secret-folder", cm.exception.detail)  # what orca printed may hold a letter: lengths only
+        self.assertEqual(cm.exception.detail, f"unreadable output; exit 3; stdout: {len(fake.stdout)} characters; "
+                                              f"stderr: 0 characters")
 
     def test_redact_home_folder(self):
         with mock.patch.dict(os.environ, {"USERNAME": "", "USER": ""}):

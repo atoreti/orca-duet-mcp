@@ -417,12 +417,12 @@ fields together, counts and compares; putting things into words is left to the C
 | `enable_health` | The tool `health` |
 | `enable_my_answers` | The tool `my_answers` |
 | `enable_snooze` | The tool `snooze`, and `snoozed` and `snoozedCount` in `list_needs_you` |
-| `check_pending_before_ask` | `ask_orchestrator` first looks whether an earlier request to the same bot is still open |
+| `check_pending_before_ask` | `ask_orchestrator` first looks whether an earlier request went to the same bot in the last 24 hours, and asks you before it sends another |
 | `presets` | Requests you wrote in the config file, sent by name |
 
 Without a setting, four tools take more arguments; left out, they return what they returned:
-`list_needs_you(bot, only_new, limit, order)`, `show_item(compare_a, compare_b, decision)`,
-`read_replies(only_unheard, from_question, from_reply)` and, with `answer_item` on, `answer_item(choice)`. (What stays the same is the
+`list_needs_you(bot, only_new, limit, order, offset)`, `show_item(compare_a, compare_b, decision)`,
+`read_replies(only_unheard, from_question, from_reply, only_this_question)` and, with `answer_item` on, `answer_item(choice)`. (What stays the same is the
 result. `read_replies` and `wait_reply` note in `heard.json` which replies they returned, whatever the
 arguments.)
 
@@ -509,14 +509,14 @@ is why it is off by default.
 | `new` | Items that wait now and did not then (up to 10, as `list_needs_you` shows them) |
 | `questionChanged` | Items that ask something else than then |
 | `gone` | Items that waited then and do not now, with their title and status now (up to 10 are read again) |
-| `beyondList` | Items that waited then, are not in the list that was read now, and still wait when read by themselves: with a list that came back full (50 items) newer items pushed them out of the page, and with a shorter list the item came back between the two reads. They are not counted as gone. Up to 20 such items are read per call; what was not read is counted under `couldNotTell` and kept for the next call |
+| `beyondList` | Items that waited then, are not in the list that was read now, and still wait when read by themselves: with a list that came back full (50 items) newer items pushed them out of the page, and with a shorter list the item came back between the two reads. They are not counted as gone. Up to 20 such items are read per call, and the ones whose question changed are listed first; what was not read is counted under `couldNotTell`, and what a call did not read or did not list comes first in the next call, so calling again gets to every one of them |
 | `unheardReplies` | How many replies no `read_replies` or `wait_reply` returned yet, with sender, subject and time. Not their text: read them with `read_replies(only_unheard=true)` |
 | `longestWaiting` | The three items that wait longest |
 | `counts` | Every number above, and how many items wait now. Counted by the server. With a full list also `stillWaitingBeyondList` and `couldNotTell` |
 | `resume` | Only after you stopped at an item, see below |
 | `errors`, `truncated`, `markMoved` | What could not be read (never shown as "nothing there"), what was cut, and whether the mark moved |
 | `markNote` | Only when another call moved the mark while this one worked, and this one therefore left it alone |
-| `moreChanges` | Only when not every change fitted into the result: how many new, changed and gone items are not listed. The mark was moved only past what is listed, so the next calls bring the rest |
+| `moreChanges` | Only when not every change fitted into the result: how many new, changed and gone items are not listed, and how many items out of the page whose question changed (`beyondList`). The mark was moved only past what is listed, so the next calls bring the rest |
 
 The first call has nothing to compare with and only sets the mark. The mark moves only when `catch_up` is
 called; `list_needs_you` has a mark of its own (`newSince`), so another conversation that lists the items
@@ -526,7 +526,9 @@ put an older state over a newer one: a call reads the mark before it reads the l
 only when it is still that very mark. A call whose mark was moved under it leaves the mark alone and says
 so (`markNote`); what it lists may be listed again by the next call, and nothing is lost. A result that is
 too long lists what fits and moves the mark only past that: the changes that are not listed (`moreChanges`
-counts them) come with the next calls, each of them once.
+counts them) come with the next calls, each of them once. An item that is too long for a list by itself
+(many questions with many long choices) is listed short, with its bot, number, title and status and with
+`tooLong`: it counts as told, it keeps nothing after it out of the result, and `show_item` reads it.
 
 **Stopping in the middle.** When you say "let us stop here", Claude can pass the item you stopped at
 (`stopped_at_bot`, `stopped_at_number`). The server keeps the bot, the number, the number of the event that
@@ -556,11 +558,18 @@ a full page is read by itself before it is called gone.) Nothing you said is kep
   `whyClosedAfterStart`: another Orca was seen, or the version could not be read just before a write).
   `null` means "could not be seen", never "no". Writes that closed stay closed until the server is started
   again, also when the first Orca is back. No text of Orca, no path, no key, no error text.
-- **`list_needs_you(bot, only_new, limit, order)`.** `bot` reads the items of one bot only (other bots,
+- **`list_needs_you(bot, only_new, limit, order, offset)`.** `bot` reads the items of one bot only (other bots,
   cards and tickets are not read then, and `onlyBot` says so); `only_new` keeps what was not in the list
   before; `order` is `newest` or `oldest` by last activity; `limit` cuts each bot's list, and `truncated`
   says how many more there are. With `only_new`, a new item that did not get into the result (the limit, or
-  a result that would be too long) stays new: `moreNew` says how many, and calling again brings them.
+  a result that would be too long) stays new: `moreNew` says how many, and calling again brings them. That
+  rests on the list before (`seen.json`). Two cases have none to rest on, and the result says so under
+  `seenNotSaved`: the first list ever, when it is the list of one bot (it is not kept, so that the next
+  list of all bots is still the first one), and a `seen.json` that could not be written. `moreNew` then
+  names the place to go on from instead (`next`, or `byBot` when no bot was named): `offset` with `bot`
+  leaves out that many items from the start of that bot's list, so the rest is read within the same bot and
+  without the file. An item that is too long for a list by itself is listed short, with `tooLong`, and
+  `show_item` reads it.
 - **`my_answers`.** One line per question the server took for a carried answer: when, to which bot and
   item, for which question key, what became of the send, and how many replies came. `delivery` is a short
   word, and `meaning` in the same result says once what each word means: `accepted` (by orca);
@@ -577,14 +586,18 @@ a full page is read by itself before it is called gone.) Nothing you said is kep
   ones that fit, whole, and say under `more` (or `moreReplies`) how many are left; only the replies that
   were returned are noted in `heard.json`. `more.next` names where the rest begins (`from_question`, and
   `from_reply`: the place of the reply among the replies of that question): `read_replies` with those two
-  goes on from there. That place does not depend on `heard.json`, so the reading comes to its end also when
+  goes on from there, through that question and the ones after it. With `only_this_question=true` as well
+  (what `wait_reply` names for the rest of its replies) it returns the replies of that one question and
+  marks no other. That place does not depend on `heard.json`, so the reading comes to its end also when
   the record cannot be written (the result then says `heardNotSaved`) and for replies Orca gave no id
   (`repliesWithoutId`: they cannot be marked as returned). A single reply that is too long by itself comes
   with a shortened body and `bodyCut`.
 - **`show_item(compare_a, compare_b)`.** For "what is the difference between two and four?": the result
   also holds `compare`, the two choices side by side in the bot's own words and with their own numbers
   (`decision` says which question when the item asks several). What Claude says about the difference is
-  its reading; it is never put into `answer_item` as your words.
+  its reading; it is never put into `answer_item` as your words. An item that is too long for one result
+  comes one question at a time: `decisionsShown` says which question of how many is there, and
+  `show_item(bot, number, decision=N)` returns each of the others.
 
 ### `snooze` (off by default)
 
@@ -613,32 +626,39 @@ sent with the same first line as every request, the one that says an AI sent it*
 that you asked for it now is the claim of the AI that called the tool. Whoever can write your config file
 can write your presets.
 
-### Before a new request: is an earlier one still open? (off by default)
+### Before a new request: was there an earlier one? (off by default)
 
-With `check_pending_before_ask = true`, `ask_orchestrator` first looks at its own record: is there a
-request to the same bot, sent in the last 24 hours, that has no reply yet? The requests of those 24 hours
-are looked at also when more than 50 letters went out since (the newest 50 of them, besides the last 50
-letters), and `read_replies`, `wait_reply` and `progress` look at that same list: a request the hold names
-can be looked up with them. If so, nothing is sent. The
-result has `status: "held"`, the newest such request (its id, when it was sent, its subject) and how many
-there are, and Claude asks you: hear how the earlier one stands, or send this one as new? When you say
+With `check_pending_before_ask = true`, `ask_orchestrator` first looks at its own record: did this server
+send a request to the same bot in the last 24 hours? Every request of those 24 hours is looked at, however
+many letters went out since, to this bot or to others, and `read_replies`, `wait_reply` and `progress` look
+at that same list: a request the hold names can be looked up with them. If there is one, nothing is sent.
+The result has `status: "held"`, one such request under `pending` (its id, when it was sent, its subject,
+and under `reply` whether it has a reply), how many have no reply (`pendingCount`) and how many have one
+(`repliedCount`); a request without a reply is named before one that has a reply. Claude asks you: hear
+how the earlier one stands, or send this one as new? When you say
 "send it", Claude calls again with the same arguments and `confirm_new=true`, and it is sent like any
 request (the same first line, counted against the same hourly limit). `confirm_new=true` lets through only
 the request that was held, with the same bot and the same words: on a request that was not held before, or
 with other words, it changes nothing and that request is held in its turn. A confirmation is used up by
-the one request it lets through. The same request again within 10 seconds is neither held nor sent, with or
-without `confirm_new`: it gets the result of the send before, with `repeated`. (What was held is remembered
-in the running server only; after a restart a request is held once more.) When the inbox cannot be read, the
+the one request it lets through, and it is dropped when that request goes out without it (the earlier
+request was more than 24 hours old by then): a `confirm_new=true` that comes late does not send the request
+a second time. The same request again within 10 seconds of a send is not run at all, with or without
+`confirm_new`: it gets the result of the call before, with `repeated`, which says only that this call ran
+nothing; what became of the first call is in its `status` (after a time-out that is still "unknown").
+(What was held is remembered in the running server only; after a restart a request is held once more.)
+When the inbox cannot be read, the
 request is held too, and the result says that it could not be checked; when the reply to the earlier
 request cannot be followed from here (see [Start](#start)), the result says that
 instead of "no reply yet". The server never withdraws, merges or resends anything.
 
 Three things to know. With this setting on, the **subject** of each request is kept in `sent.jsonl` (never
 the body), so that the earlier request can be named. "The same request" is not judged by the server:
-it only knows that a reply is still owed. Whether the new request is about the same thing is for you to say.
-And "a reply" is any reply: a bot that only wrote "taken on" has replied, and the next request goes out
-without a hold. Its result then says under `earlierRequests` how many earlier requests have a reply, and
-that a reply is not the end of the work. A request is not tied to an item in Orca, so the server cannot
+whether the new request is about the same thing is for you to say.
+And "a reply" is any reply: a bot that only wrote "taken on" has replied. That is why a request is held
+also when every earlier request has a reply: `pending.reply` then says "replied (whether the work is done
+is not known from here)", and Claude tells you that a reply is not the end of the work. So with this
+setting on, every request to a bot within 24 hours of the one before is held once and asked about. A
+request is not tied to an item in Orca, so the server cannot
 look at the state of the work; `progress` shows what can be seen of it.
 
 ## Requirements
@@ -782,7 +802,7 @@ Setting `ORCA_DUET_CONFIG` once in the terminal avoids this.
 | `bots` | `[]` (= orchestrator only) | `ORCA_DUET_BOTS` (comma separated) | Bots Claude may read |
 | `orca_exe` | auto (`orca` on PATH, then `%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`) | `ORCA_DUET_ORCA_EXE` | Path to the orca CLI |
 | `host` / `port` | `127.0.0.1` / `8791` | `ORCA_DUET_HOST` / `ORCA_DUET_PORT` | Where the server listens. `host` is a host name or an IP address and nothing else (no `http://`, no user name, no port, no path); anything else stops the server with a `Config error` that does not repeat the value. A name with `_` in it is refused: write the IP address, or another name of that computer without `_`. One dot at the end of a name is allowed |
-| `state_dir` | `~/.config/orca-duet-mcp` | `ORCA_DUET_STATE_DIR` | Key, call log, sent question ids. Use a folder that holds nothing else (the default is one): the server uses a `key` file and adds to log files that are already there. A path that is not a full path is read from the folder of the config file |
+| `state_dir` | `~/.config/orca-duet-mcp` | `ORCA_DUET_STATE_DIR` | Key, call log, sent question ids. Use a folder that holds nothing else (the default is one): the server uses a `key` file and adds to log files that are already there. A path that is not a full path is read from the folder of the config file (up to 0.2: from the folder the server was started in. When that folder holds a key and the folder of now holds none, the server does not start, `--check` shows a `FAIL` line, and both say which full path to write here. Nothing is made, moved or merged) |
 | `body_prefix` | `Request from Duet (claude.ai):` | `ORCA_DUET_BODY_PREFIX` | Second line of every question (the first is the fixed mark). May be empty |
 | `auth_fail_limit` / `auth_fail_window_sec` / `auth_lockout_sec` | `5` / `60` / `300` | `ORCA_DUET_AUTH_...` | Door lock after failed attempts (see Security) |
 | `send_limit_per_hour` | `20` | `ORCA_DUET_SEND_LIMIT_PER_HOUR` | Max sends per rolling hour, for `ask_orchestrator`, `answer_item` and `answer_ticket` together; `0` = no sending |
@@ -803,7 +823,7 @@ Setting `ORCA_DUET_CONFIG` once in the terminal avoids this.
 | `enable_health` | `False` | `ORCA_DUET_ENABLE_HEALTH` | The tool `health` |
 | `enable_my_answers` | `False` | `ORCA_DUET_ENABLE_MY_ANSWERS` | The tool `my_answers` |
 | `enable_snooze` | `False` | `ORCA_DUET_ENABLE_SNOOZE` | The tool `snooze`, and `snoozed` in `list_needs_you` |
-| `check_pending_before_ask` | `False` | `ORCA_DUET_CHECK_PENDING_BEFORE_ASK` | Hold a new request while an earlier one to the same bot has no reply. Keeps the subject of each request in `sent.jsonl` |
+| `check_pending_before_ask` | `False` | `ORCA_DUET_CHECK_PENDING_BEFORE_ASK` | Hold a new request once when an earlier one went to the same bot in the last 24 hours, with or without a reply. Keeps the subject of each request in `sent.jsonl` |
 | `entrance` | `none` | `ORCA_DUET_ENTRANCE` | What stands in front of the server: `none`, `tailscale-funnel` or `other`. Used by `--check` only |
 
 Three settings can be set in the config file only (a command is a list, and one environment variable cannot
@@ -879,7 +899,8 @@ runs in, as in 0.2.0: Orca refuses a reply that is sent after that terminal was 
 (`terminal_not_found ... has no live pane or durable Run/Dispatch mailbox`), and that reply is lost. Both
 were measured on Windows with Orca 1.4.305 (see [What has been tested](#what-has-been-tested)).
 
-The server remembers each sent question id and the inbox it was sent from (`sent.jsonl`, no subject or body).
+The server remembers each sent question id and the inbox it was sent from (`sent.jsonl`: never the body, and the
+subject only with `check_pending_before_ask`).
 A letter is returned as a reply only when it lies in the inbox
 its question was sent from and names that one question; a letter that names a question sent
 from another inbox, or more than one question at once, is not returned (a line in `errors.log` says so).
@@ -956,10 +977,14 @@ Orca, which is the case for a scheduler.
   task with the same name that runs something else is left alone. No other task can be named. `-Uninstall`
   does not read the settings of the server: it looks at what is registered, so it also finds the task after
   the config file was changed or deleted. Everything you give is held against the registered task, all of
-  it: the keeper, `-Python`, `-Config` and `-Port`. A task of this keeper that differs in one of them is
+  it: the keeper, `-Python`, `-Config` and `-Port`, and `-Worktree` and `-StartIn` when you give them. The
+  task must also have the very form `-Install` writes: it runs as you (the user who runs the script), in
+  the folder of this server, with the description the script writes for that port, and its arguments are
+  the line `-Install` builds, with nothing added, nothing taken out and nothing there twice (a second
+  `--config` behind the first one is not that task). A task of this keeper that differs in one of these is
   not removed; the script says what differs and stops. With more than one task that fits, it asks which one
-  (`-Port` is the number at the end of its name). Right before it removes the task it reads it once more,
-  and a task that changed in between is left alone. **Take the task out before you stop the server for
+  (`-Port` is the number at the end of its name). Right before it removes the task it reads it once more
+  and compares all of it, and a task that changed in between is left alone. **Take the task out before you stop the server for
   good or delete its files**: a task that is still there starts the server again within a minute.
 
   ```powershell
@@ -1214,10 +1239,10 @@ you have taken out of the settings since.
 
 | Tool | Bots it reaches now | What it returns from the record | Text it returns that a bot or a person wrote | What it keeps |
 |---|---|---|---|---|
-| `list_needs_you`, `show_item` | The bots of `bots` and the orchestrator; only items that need you or wait | Nothing | Titles, questions, choices, descriptions, what "done" means, events (`show_item`) | `seen.json`: the ids of the last list |
-| `ask_orchestrator` | Sends to the orchestrator and the bots of `send_bots`. A bot that is only in `bots` gets no request | Nothing, except with `check_pending_before_ask`: **a request that is held returns the id, the time and the subject of the newest request to that bot of the last 24 hours that has no reply, and how many there are** (also after the bot was taken out of `send_bots`). A request that goes out says only how many earlier ones have a reply | Only in a held result: the subject of that earlier request, as it was sent then (a path or a link in it is passed on as it stands) | `sent.jsonl`: id, inbox, time, tool, name of the bot. **The subject only with `check_pending_before_ask`.** Never the body |
+| `list_needs_you`, `show_item` | The bots of `bots` and the orchestrator; only items that need you or wait. **With `enable_cards`: the chats of every agent on this Orca that stopped at a question card or wait for a person, also outside the bots of the settings.** With `ticket_list_command`: your ticket tool | Nothing | Titles, questions, choices, descriptions, what "done" means, events (`show_item`). With `enable_cards`: the title of each such chat, the name of its workspace, and the text of the card. With `ticket_list_command`: the id, the title and the question of each ticket, as your tool prints them | `seen.json`: the ids of the last list (item numbers, and with those settings the ids of chats and tickets) |
+| `ask_orchestrator` | Sends to the orchestrator and the bots of `send_bots`. A bot that is only in `bots` gets no request | Nothing, except with `check_pending_before_ask`: **a request that is held returns the id, the time and the subject of one request this server sent to that bot in the last 24 hours (one without a reply before one with a reply), whether it has a reply, and how many there are.** Only for a bot a request can still go to: after a bot was taken out of `send_bots`, the call is refused before the record is looked at, and nothing of the record comes back | Only in a held result: the subject of that earlier request, as it was sent then (a path or a link in it is passed on as it stands) | `sent.jsonl`: id, inbox, time, tool, name of the bot. **The subject only with `check_pending_before_ask`.** Never the body |
 | `answer_item` | Sends to the bot an item belongs to: a bot of `bots`, or the orchestrator. A bot that is only in `send_bots` gets no carried answer | Nothing | Nothing | `answered.jsonl`: question key, name of the bot, item number, what became of the send. `sent.jsonl`: as above, with item number and question key. Never the words |
-| `read_replies`, `wait_reply` | Reads the inboxes this server sent from | Replies to the last 50 letters of `sent.jsonl` (with `check_pending_before_ask` also to the requests of the 24 hours before them, the newest 50), **also to a bot that is no longer in the settings** | The subject and the body of a reply, and the name of its sender | `heard.json`: the ids of the replies that were returned |
+| `read_replies`, `wait_reply` | Reads the inboxes this server sent from | Replies to the last 50 letters of `sent.jsonl` (with `check_pending_before_ask` also to every request of the last 24 hours that is older than those 50), **also to a bot that is no longer in the settings** | The subject and the body of a reply, and the name of its sender | `heard.json`: the ids of the replies that were returned |
 | `progress` | With a bot and a number: the bots of `bots` and the orchestrator, **items in every state** | With a question id: when it was sent, with which tool, the **name of the bot it went to (also one no longer in the settings)**, how many replies (a question id is looked up in the same range as `read_replies`). The item and the work of that bot only while it is in `bots` | Titles of items, and the titles of the work of the bot the question went to or the bot you named: all the work of that bot, not only what you asked for (a link inside a title is passed on as it stands). Never a description, a question text or an event text | Nothing |
 | `catch_up` | The bots of `bots` and the orchestrator | The replies not yet returned, as for `read_replies` (sender, subject, time; no body). The place you stopped at: bot and number, **also when that bot is no longer in the settings** ("could not be read") | For new and changed items what `list_needs_you` returns: **titles, questions, choices, what "done" means**. For items that left: the title | `caught.json`: bot, number, event number, status of what waited, and the place you stopped at. No text |
 | `my_answers` | None (it reads the record, and the inbox for the count of replies) | Every question that was taken for a carried answer, 50 in one result (the older ones with `skip`): time, **name of the bot (also one no longer in the settings)**, item number, question key, what became of the send | Nothing | Nothing |
@@ -1229,8 +1254,10 @@ you have taken out of the settings since.
 Text that a bot or a person wrote is passed on as it was written, cut to a length: **a path or a link
 inside a title, a question or a reply reaches claude.ai as it stands.** The home folder and the account
 name are replaced only in what the server writes itself (error sentences) and in what the commands of the
-gate print. Taking a bot out of `bots` or `send_bots` stops new reads and sends for it; what the record
-holds about it is still returned as the table says, until you delete the files (see
+gate print. Taking a bot out of `bots` stops new reads of it, and taking it out of `send_bots` stops new
+requests to it (`ask_orchestrator` is then refused for it, whatever the record holds). What the record
+holds about it is still returned by the tools that read the record (`read_replies`, `wait_reply`,
+`progress` with a question id, `catch_up`, `my_answers`), as the table says, until you delete the files (see
 [Removing it](#removing-it)).
 
 `bots`, `send_bots` and the orchestrator are three separate permissions. `bots` is what is read (lists,
@@ -1341,7 +1368,10 @@ before use, and use the server at your own responsibility (see also the no-warra
   `errors.log` with the detail of errors, which may contain local paths. **It never holds the arguments of
   a call.** For the tools that take text (`ask_orchestrator`, `answer_item`, `answer_ticket`, `orca_help`,
   `orca_read`, `orca_write`, `orca_write_confirm`) the detail is the kind of the error with numbers and
-  fixed words: no subject, no body, no carried words, no command line, and nothing the command printed.
+  fixed words: no subject, no body, no carried words, no command line. **Nor does it hold what orca or a
+  command of yours printed**, for a tool that reads as for one that sends: when orca says no or answers
+  in a form the server does not know, the detail has numbers and fixed words, no title and no text of a
+  letter, and of an error code only one this server knows (of any other code: that it was not one).
   A time-out is written for every tool as "the command did not end within N seconds", without the command
   (Python puts the whole argument list into the text of that error; the server does not use that text).
   From 0.3.0 on also: `access.log` (one line per
@@ -1377,7 +1407,8 @@ before use, and use the server at your own responsibility (see also the no-warra
   paths, your account name and command lines do not reach claude.ai. The detail is in `errors.log` under the
   same id (without the arguments of the call, as said above). An error code from orca is shown only when it is one of the codes listed in `server.py`
   (`ORCA_ERROR_TEXT`, for example `invalid_argument` or `not_found`); any other code is replaced by a fixed
-  sentence and kept in `errors.log`, because a short word can also be a file, bot or terminal name.
+  sentence and is kept nowhere (`errors.log` says only that the code was not a known one), because a short
+  word can also be a file, bot or terminal name.
 - **What Claude can see:** the titles, questions, descriptions and recent events of the items that need you
   or are waiting, of the bots you list in `bots`, and replies to questions this server sent. Items in any
   other state are not shown, even by number. Do not list bots whose items you do not want in claude.ai.
@@ -1520,9 +1551,9 @@ and not on Linux, and it was not connected to claude.ai.**
 
 Checked for version 0.3.0 (Windows 11, Python 3.12, mcp 2.3.0, uvicorn 0.55.0, Orca 1.4.305; 2026-12-12 and 2026-12-13):
 
-- The tests: 830 tests pass (694 of the parts in `test_server.py`, `test_parts.py`, `test_gate.py`, `test_autostart.py` and `test_extras.py`, and 136 in `test_e2e.py` that start the real server and talk to it over HTTP, with a stand-in for the `orca` command). The same tests also pass with Python 3.11, 3.13, 3.14 on the same computer (packages from the same pinned lists). These runs are of 2026-12-13, with the final code.
-- Safeguards broken on purpose, one at a time: 87 changes, every one of them run against the final code in one round, with no result taken over from an earlier round (what `errors.log` and the exceptions keep, the gate after Orca changed, calls that are alike and a confirmation, replies that cannot be followed or marked, results that are too long, the look at an earlier request, `catch_up` and `only_new` when not everything fits, the keeper and a relative `state_dir`, `.gitignore`, the outcome of a carried answer and `my_answers`, `health`, the wait limit, names said aloud and the label of a choice, `-Uninstall` of the Windows task script against stand-ins, and what the documents say). The tests caught 87. Before the last fixes, 169 other changes (the defaults, the key of a question, the reasons of a failure, the record of carried answers, the gate, one server per state folder, the keeper, the Windows task script, what was added later) were made against the code of that time, and the tests caught 169; **those were not run again with the final code.**
-- After the trials listed below, the code was changed once more (2026-12-13: what `errors.log` keeps, the gate after Orca changed, replies that cannot be followed, results that are too long, `catch_up` with a full list, the keeper, the outcome of a carried answer). "The code as it is now" in the lines below means the code before that change; those trials were not repeated. With the final code and the same real Orca (the server on port 8792, started by the keeper, which handed over the full path of the config file and the address it watches), `health`, `my_answers`, `catch_up(peek=true)`, `read_replies`, `read_replies(only_unheard=true)`, `progress` with a question id and `list_needs_you` answered. Nothing was sent and no write was run.
+- The tests: 851 tests pass (715 of the parts in `test_server.py`, `test_parts.py`, `test_gate.py`, `test_autostart.py` and `test_extras.py`, and 136 in `test_e2e.py` that start the real server and talk to it over HTTP, with a stand-in for the `orca` command). The same tests also pass with Python 3.11, 3.13, 3.14 on the same computer (packages from the same pinned lists). These runs are of 2026-12-13, with the final code.
+- Safeguards broken on purpose, one at a time: 39 changes run against the final code (a request that was held and its confirmation, the look at every earlier request of 24 hours, what the records keep of a read that failed, `-Uninstall` of the Windows task script against stand-ins, a relative `state_dir` of an earlier version, the rest of the replies to one question, `catch_up` and `list_needs_you` when items do not fit or the list before cannot be written, `health`, and what the documents say). The tests caught 39. Before these last fixes, 87 changes were run against the code of that time in one round (what `errors.log` and the exceptions keep, the gate after Orca changed, calls that are alike and a confirmation, replies that cannot be followed or marked, results that are too long, the look at an earlier request, `catch_up` and `only_new` when not everything fits, the keeper and a relative `state_dir`, `.gitignore`, the outcome of a carried answer and `my_answers`, `health`, the wait limit, names said aloud and the label of a choice, `-Uninstall` of the Windows task script against stand-ins, and what the documents say). The tests caught 87; 10 of those 87 are among the 39 above (3 as they were, 7 in the form the code of now needs), **and the other 77 were not run again with the final code.** Before that, 169 other changes (the defaults, the key of a question, the reasons of a failure, the record of carried answers, the gate, one server per state folder, the keeper, the Windows task script, what was added later) were made against the code of that time, and the tests caught 169; **those were not run again with the final code either.**
+- After the trials listed below, the code was changed twice (2026-12-13: first what `errors.log` keeps, the gate after Orca changed, replies that cannot be followed, results that are too long, `catch_up` with a full list, the keeper, the outcome of a carried answer; then the check before a new request, what the records keep of a read that failed, `-Uninstall`, a relative `state_dir` of an earlier version, and how `catch_up`, `list_needs_you` and `read_replies` go on when a result or a file falls short). "The code as it is now" in the lines below means the code before those changes; those trials were not repeated. Between the two changes, with the code of then and the same real Orca (the server on port 8792, started by the keeper, which handed over the full path of the config file and the address it watches), `health`, `my_answers`, `catch_up(peek=true)`, `read_replies`, `read_replies(only_unheard=true)`, `progress` with a question id and `list_needs_you` answered. Nothing was sent and no write was run. **With the final code, nothing was tried with a real Orca.**
 - A real Orca 1.4.305, the server on port 8792 of the same computer with a key and a state folder of its
   own, our own MCP client (no claude.ai, no Tailscale), with the code as it is now and `orca_help`,
   `orca_read`, `orca_write` and `answer_item` turned on: the list of tools held those four and the five that
