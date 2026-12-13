@@ -241,14 +241,18 @@ class Gate:
         self.policy = policy
         self.commands = {**commands, **policy.extra}       # (the table's own entry wins for a command in both)
         self.installed = installed
+        self.at_start = installed                       # the version this gate was made with: never changed
         self.writes_checked = bool(policy.orca_version) and installed == policy.orca_version
         self.closed_after_start = False
+        self.closed_why = ""                            # "changed" or "unreadable", once close_writes() ran
         self._longest = max((name.count(" ") + 1 for name in self.commands), default=1)
 
     def close_writes(self, seen: str) -> None:
         """`seen` is the version read now ("" when it could not be read)."""
         self.writes_checked = False
         self.installed = seen
+        if not self.closed_after_start:                 # (the first reason stays: it is why the writes closed)
+            self.closed_why = "changed" if seen else "unreadable"
         self.closed_after_start = True
 
     def _blocked(self, name: str) -> bool:

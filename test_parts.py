@@ -663,7 +663,11 @@ class AnswerItemTest(_Parts):
         # a record this server wrote is read: the question in it is taken, another one is free
         server.CFG.answered_file.write_text(ok, encoding="utf-8", newline="\n")
         orca = self.by_command(_asked(event="e9"))
-        self.assertTrue(self.answer(ORCH, 7, "Friday", "e9#1").startswith("Refused: an answer to this question"))
+        # (a reservation without an outcome and without a letter: reserved, and not called "carried")
+        out = self.answer(ORCH, 7, "Friday", "e9#1")
+        self.assertTrue(out.startswith("Refused: this question of item 7 (question e9#1) was reserved for a "
+                                       "carried answer from here at "), out)
+        self.assertNotIn("already carried", out)
         orca = self.by_command(_asked(event="e10"))
         self.assertEqual(json.loads(self.answer(ORCH, 7, "Friday", "e10#1"))["status"], "accepted")
         server.CFG.answered_file.unlink()
@@ -732,7 +736,12 @@ class AnswerItemTest(_Parts):
         for t in threads:
             t.join(20)
         self.assertEqual(len(sent), 1)
-        self.assertEqual(sorted(o.startswith("Refused: an answer to this question") for o in outs), [False, True, True])
+        # (the two that lost say what the record says at that moment: reserved, or already accepted)
+        self.assertEqual(sorted(o.startswith(("Refused: an answer to this question of item 7 (question e1#1) was "
+                                              "already carried from here at ",
+                                              "Refused: this question of item 7 (question e1#1) was reserved "
+                                              "for a carried answer from here at ")) for o in outs),
+                         [False, True, True])
 
     def test_outside_an_orca_terminal_nothing_is_sent(self):
         orca = self.by_command(_asked())
@@ -937,6 +946,19 @@ def _failures_with_the_arguments():
     ]
 
 
+def _everything_of(e, seen=None) -> str:
+    """All that an exception holds and all that it carries along, as one text: its arguments, its text, its
+    fields, and the same of every exception reached through __cause__ and __context__."""
+    seen = set() if seen is None else seen
+    if e is None or id(e) in seen:
+        return ""
+    seen.add(id(e))
+    held = [type(e).__name__, repr(e.args), str(e), repr(vars(e))]
+    held += [repr(getattr(e, name, None)) for name in ("cmd", "output", "stderr", "stdout", "filename", "filename2",
+                                                       "strerror", "object", "reason", "detail", "facts", "public")]
+    return " | ".join(held) + " || " + _everything_of(e.__cause__, seen) + _everything_of(e.__context__, seen)
+
+
 class NoCallerTextInRecordsTest(_Parts):
     """What a call carries (a subject, a body, the owner's words, the title, question and choice of the
     item, the values of a line for the gate, the text for a ticket) is in no record of the state folder and
@@ -954,6 +976,10 @@ class NoCallerTextInRecordsTest(_Parts):
             args = list(argv[1:])
             if args[:3] == ["bot", "item", "show"]:
                 return _printed({"ok": True, "result": shown}, 0)
+            if args == server.VERSION_ARGS:
+                # (the Orca that runs is the one the table was checked for: a write is not stopped before
+                # the command, and it is the command itself that fails)
+                return _printed({"ok": True, "result": {"runtime": {"appVersion": test_gate.CHECKED}}}, 0)
             got = fail(argv, kw)
             if isinstance(got, tuple):
                 out, err, code = got
@@ -1005,15 +1031,25 @@ class NoCallerTextInRecordsTest(_Parts):
         for name, fail in _failures_with_the_arguments():
             for tool, do, args in (
                     ("orca_write", server.do_orca_write, ["chat", "rename", "--session=c", f"--name={self.VALUE}"]),
+                    ("orca_write_confirm", server.do_orca_write_confirm,
+                     ["worktree", "rm", f"--worktree=name:{self.VALUE}"]),
                     ("orca_read", server.do_orca_read, ["agent", "list", f"--state={self.VALUE}", "--json"]),
                     ("orca_help", server.do_orca_help, "chat rename")):
                 with self.subTest(form=name, tool=tool):
-                    server.configure(config(**GATE_TOOLS, write_limit_per_hour=500))
+                    server.configure(config(**GATE_TOOLS, enable_orca_write_confirm=True, write_limit_per_hour=500))
                     server.GATE = gate.Gate(gate.load_policy(server.CFG.policy_path), GATE_COMMANDS, test_gate.CHECKED)
                     server.DEDUP = type(server.DEDUP)()
                     m = self.fails_with(fail)
                     out = server._wrap(tool, do, args)
                     self.assertTrue(self.runs.called, (name, tool))
+                    if tool != "orca_help":
+                        # The command itself was started with the value in its arguments, and it is the one
+                        # that failed (not the question for the version before it).
+                        last = list(self.runs.call_args_list[-1].args[0])
+                        self.assertIn(self.VALUE, " ".join(last), (name, tool))
+                        self.assertNotEqual(last[1:], server.VERSION_ARGS, (name, tool))
+                        self.assertNotIn("is closed", out, (name, tool))
+                        self.assertTrue(server.GATE.writes_checked, (name, tool))
                     records = _all_records()
                     self.assertNotIn(self.VALUE, records, (name, tool))
                     if name.startswith(RAISES):
@@ -1035,6 +1071,32 @@ class NoCallerTextInRecordsTest(_Parts):
                     self.assertTrue(self.runs.called)
                     self.nothing_kept(name, out)
                     m.stop()
+
+    def test_errors_log_keeps_no_text_of_an_exception_also_when_one_holds_it(self):
+        # The second line of defence, looked at by itself: the commands above no longer raise an exception
+        # that holds a text, so this hands the record exceptions that do, for every tool that takes text.
+        mark = "TEXT-INSIDE-THE-EXCEPTION"
+        tools = ("ask_orchestrator", "answer_item", "answer_ticket", "orca_help", "orca_read", "orca_write",
+                 "orca_write_confirm")
+        self.assertEqual(sorted(tools), sorted(server.TEXT_TOOLS))
+        made = (server.OrcaError("public", f"orca printed {mark}", facts="the facts"),
+                server.TicketError("public", f"the tool printed {mark}", facts="the facts"),
+                FileNotFoundError(2, f"no such file: {mark}"),
+                PermissionError(13, "denied", mark),
+                RuntimeError(f"something with {mark}"),
+                ValueError(mark),
+                subprocess.TimeoutExpired(["orca", mark], 5, output=mark))
+        for tool in tools:
+            for e in made:
+                with self.subTest(tool=tool, kind=type(e).__name__):
+                    detail = server._error_detail(tool, e)
+                    self.assertNotIn(mark, detail)
+                    self.assertIn(type(e).__name__, detail)
+                    server.public_error(tool, e)
+        self.assertNotIn(mark, server.CFG.error_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(_lines(server.CFG.error_file)), len(tools) * len(made))
+        # a number of the operating system is kept, never its text
+        self.assertEqual(server._error_detail("answer_item", made[2]), "FileNotFoundError: errno 2")
 
     def test_the_time_out_that_leaves_the_three_callers_of_a_command_holds_no_argument_and_no_output(self):
         # (errors.log would not show it either way: _error_detail does not use the text of a time-out. This is
@@ -1058,6 +1120,140 @@ class NoCallerTextInRecordsTest(_Parts):
                         self.assertNotIn(text, everything, (name, text))
                     self.assertEqual(e.timeout, 30)
                     self.assertIsNone(e.__context__)
+
+    # A word of small letters only, as an answer of the owner could be one ("yes", a name). orca, or a ticket
+    # tool, could give it back as the code of its refusal.
+    SMALL = "ownersamplekeptnowhere"
+
+    def test_a_code_made_of_what_was_given_is_kept_nowhere_even_when_it_looks_like_a_code(self):
+        self.assertTrue(re.fullmatch(r"[a-z][a-z0-9_]{0,60}", self.SMALL))
+        no = lambda argv, kw: (json.dumps({"ok": False, "error": {"code": self.SMALL, "message": "m"}}), "", 1)  # noqa: E731
+        shown = _asked(text="Which day?", title="t", decisions=[
+            {"question": "Which day?", "replies": [{"label": "Monday", "detail": "d"}, {"label": "Other"}]}])
+        calls = (
+            ("ask_orchestrator", dict(send_limit_per_hour=500, reply_inbox="terminal", check_pending_before_ask=False),
+             lambda: server._wrap("ask_orchestrator", server.do_ask_orchestrator, "A subject", self.SMALL)),
+            ("answer_item", dict(enable_answer_item=True, send_limit_per_hour=500, reply_inbox="terminal"),
+             lambda: server._wrap("answer_item", server.do_answer_item, ORCH, 7, self.SMALL, "e1#1")),
+            ("orca_write", dict(**GATE_TOOLS, write_limit_per_hour=500),
+             lambda: server._wrap("orca_write", server.do_orca_write,
+                                  ["chat", "rename", "--session=c", f"--name={self.SMALL}"])),
+        )
+        for tool, settings, call in calls:
+            with self.subTest(tool=tool):
+                server.configure(config(**settings))
+                server.GATE = gate.Gate(gate.load_policy(server.CFG.policy_path), GATE_COMMANDS, test_gate.CHECKED)
+                server.DEDUP = type(server.DEDUP)()
+                _forget_answers()
+                m = self.fails_with(no, shown)
+                out = call()
+                self.assertTrue(any(self.SMALL in " ".join(c.args[0]) for c in self.runs.call_args_list), tool)
+                self.assertNotIn(self.SMALL, _all_records(), tool)
+                if tool != "orca_write":        # (what orca printed for a line of the gate goes back to its caller)
+                    self.assertNotIn(self.SMALL, out, tool)
+                m.stop()
+        e = server._orca_said_no({"code": self.SMALL, "message": self.SMALL}, carried=True)
+        self.assertEqual(e.code, "")
+        self.assertNotIn(self.SMALL, _everything_of(e))
+        self.assertIn("(not one this server knows)", e.facts)
+        # a code this server knows is still written down, and still decides what happens next
+        e = server._orca_said_no({"code": "invalid_argument", "message": self.SMALL}, carried=True)
+        self.assertTrue(e.not_done)
+        self.assertIn("code: invalid_argument;", e.facts)
+        self.assertNotIn(self.SMALL, _everything_of(e))
+        for code in sorted(server.ORCA_ERROR_TEXT):
+            self.assertEqual(server._orca_said_no({"code": code}).code, code)
+
+    def test_no_failure_of_the_three_callers_of_a_command_holds_an_argument_or_an_output(self):
+        # Every way of failing, not only the time-out: the exception that leaves the caller is looked at
+        # with everything it holds and with everything it carries along (__cause__, __context__).
+        server.configure(config())
+        callers = (
+            ("run_orca", lambda: server.run_orca(
+                ["orchestration", "send", "--to", "bot:" + ORCH, "--subject", self.SUBJECT,
+                 "--body", server.AI_LINE + "\n" + self.BODY, "--json"]), True),
+            ("_orca_plain", lambda: server._orca_plain(["chat", "rename", f"--name={self.VALUE}"]), True),
+            ("_run_ticket", lambda: server._run_ticket([sys.executable, self.WORDS], self.BODY), False))
+        for name, fail in _failures_with_the_arguments():
+            for caller, call, text_mode in callers:
+                with self.subTest(form=name, caller=caller):
+                    m = self.fails_with(fail, text_mode=text_mode)
+                    caught = None
+                    with mock.patch.object(server, "check_allowed"):
+                        try:
+                            call()
+                        except Exception as e:  # noqa: BLE001
+                            caught = e
+                    m.stop()
+                    self.assertTrue(self.runs.called)
+                    if name.startswith(RAISES) or caller == "run_orca" and "says ok without an id" not in name:
+                        self.assertIsNotNone(caught, (name, caller))
+                    if caught is None:
+                        continue                # (the two others hand back what was printed; they raise nothing)
+                    everything = _everything_of(caught)
+                    for text in self.TEXTS:
+                        self.assertNotIn(text, everything, (name, caller, text))
+                    self.assertIsNone(caught.__cause__, (name, caller))
+                    self.assertIsNone(caught.__context__, (name, caller))
+
+    def test_the_kind_of_a_failure_survives_being_made_again(self):
+        for first, kind, number in ((FileNotFoundError(2, "a", "b"), FileNotFoundError, 2),
+                                    (PermissionError(13, "a"), PermissionError, 13),
+                                    (NotADirectoryError(20, "a"), NotADirectoryError, 20),
+                                    (FileNotFoundError("no number"), FileNotFoundError, 0),
+                                    (OSError(5, "a"), OSError, 5), (OSError("no number"), OSError, 0)):
+            made = server._no_arguments(first, "orca x")
+            self.assertIs(type(made), kind)
+            self.assertEqual(made.errno, number)
+            self.assertEqual(isinstance(made, server.NOT_STARTED), isinstance(first, server.NOT_STARTED))
+            self.assertIsNone(made.filename)
+        # an error after the start is never made into "could not be started" by its number
+        self.assertNotIsInstance(server._no_arguments(OSError(5, "a"), "orca x"), server.NOT_STARTED)
+        made = server._no_arguments(KeyError(self.BODY), "orca x")
+        self.assertEqual((type(made), made.was, str(made)), (server.CommandFailed, "KeyError",
+                                                              "KeyError while running orca x"))
+        server.configure(config(bots=[ORCH]))
+        self.fails_with(lambda argv, kw: (_ for _ in ()).throw(KeyError(self.BODY)))
+        out = server._wrap("list_needs_you", server.do_list_needs_you)
+        self.assertIn("unexpected error (KeyError)", out)
+        self.assertNotIn(self.BODY, out + _all_records())
+
+    def test_what_the_ticket_tools_raise_and_write_down_holds_nothing_of_the_command(self):
+        seen = []
+        real = server.public_error
+
+        def keep(tool, e):
+            seen.append(e)
+            return real(tool, e)
+
+        for name, fail in _failures_with_the_arguments():
+            with self.subTest(form=name):
+                server.configure(config(enable_answer_ticket=True, send_limit_per_hour=500,
+                                        ticket_answer_command=[sys.executable, "tool.py", "--ticket={id}"],
+                                        ticket_list_command=[sys.executable, self.VALUE]))
+                server.DEDUP = type(server.DEDUP)()
+                m = self.fails_with(fail, text_mode=False)
+                caught = []
+                with mock.patch.object(server, "public_error", side_effect=keep):
+                    for call in (lambda: server.do_answer_ticket("T-1", self.WORDS), server.list_tickets):
+                        try:
+                            call()
+                        except Exception as e:  # noqa: BLE001
+                            caught.append(e)
+                m.stop()
+                if name.startswith(RAISES):
+                    self.assertTrue(caught, name)
+                for e in caught + seen:
+                    everything = _everything_of(e)
+                    for text in (self.WORDS, "TOOL-SAYS"):
+                        self.assertNotIn(text, everything, (name, text))
+                # (list_tickets hands no text of the caller to its command; what that command printed is
+                # kept for errors.log, which is why only the answer tool is looked at for its output)
+                for e in (x for x in caught + seen if "answer" in getattr(x, "public", "") or "tool" in
+                          getattr(x, "public", "")):
+                    self.assertIsNone(e.__cause__, name)
+                    self.assertIsNone(e.__context__, name)
+                del seen[:]
 
     def test_a_time_out_of_a_read_keeps_no_argument_list_either(self):
         self.fails_with(lambda argv, kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, 30)))
@@ -1523,7 +1719,13 @@ class DedupTest(_Parts):
         orca = self.orca({"messageId": QID})
         outs = [server._wrap("ask_orchestrator", server.do_ask_orchestrator, "s", "same text") for _ in range(3)]
         self.assertEqual(orca.call_count, 1)
-        self.assertEqual(len(set(outs)), 1)
+        # the two that were not run say so, and are the first result otherwise
+        first, again = json.loads(outs[0]), json.loads(outs[1])
+        self.assertEqual(outs[1], outs[2])
+        self.assertNotIn("repeated", first)
+        self.assertEqual(again.pop("repeated"), server.REPEATED)
+        self.assertEqual(again, first)
+        self.assertIn("no second letter went out", server.REPEATED)
         self.assertEqual(json.loads(outs[2])["questionId"], QID)
         self.assertEqual(len(server._load_sent()), 1)
         self.assertEqual(base._last_log()["note"], "repeat_not_run")
@@ -2229,18 +2431,61 @@ class GateToolsTest(_Parts):
         self.plain(_done('{"ok": true, "result": {}}'))
         def gate_now():
             g = json.loads(server._wrap("health", server.do_health).split("\n", 1)[1])["gate"]
+            self.last_gate = g
             return g["tableMatchesOrca"], g["writesOpen"], g["orcaChangedSinceStart"], g["orcaSeenByGate"]
         self.assertEqual(gate_now(), (True, True, False, test_gate.CHECKED))
         self.running("")                    # Orca does not answer health: no write would run now, but the
-        self.assertEqual(gate_now(), (True, False, False, test_gate.CHECKED))    # gate is not closed by that
-        self.running(test_gate.CHECKED)
+        self.assertEqual(gate_now(), (True, False, None, test_gate.CHECKED))     # gate is not closed by that,
+        self.assertEqual((self.last_gate["orcaNow"], self.last_gate["tableMatchesOrcaNow"],     # and what
+                          self.last_gate["writesClosedAfterStart"]), (None, None, False))       # cannot be seen
+        self.running(test_gate.CHECKED)                                                         # is not "no"
         self.assertEqual(gate_now(), (True, True, False, test_gate.CHECKED))
         self.running("1.5.0")
         self.assertEqual(gate_now(), (False, False, True, "1.5.0"))
-        self.running(test_gate.CHECKED)     # the old version is back: the gate stays closed
-        self.assertEqual(gate_now(), (False, False, True, "1.5.0"))
+        g = self.last_gate
+        self.assertEqual((g["orcaAtStart"], g["orcaNow"], g["tableMatchesOrcaNow"], g["writesClosedAfterStart"],
+                          g["whyClosedAfterStart"]),
+                         (test_gate.CHECKED, "1.5.0", False, True, "another Orca than at the start was seen"))
+        # the first Orca is back: that is what runs now, and the writes that closed stay closed
+        self.running(test_gate.CHECKED)
+        self.assertEqual(gate_now(), (False, False, False, "1.5.0"))
+        g = self.last_gate
+        self.assertEqual((g["orcaNow"], g["tableMatchesOrcaNow"], g["writesClosedAfterStart"], g["whyClosedAfterStart"],
+                          g["whyWritesClosed"]),
+                         (test_gate.CHECKED, True, True, "another Orca than at the start was seen",
+                          "the table was not checked for the Orca that runs"))
         out = server._wrap("orca_write", server.do_orca_write, ["chat", "rename", "--session=c", "--name=t"])
         self.assertTrue(out.startswith("Refused: "), out)
+
+    def test_health_tells_a_version_that_could_not_be_read_from_one_that_changed(self):
+        self.open_gate(enable_health=True)
+        self.plain(_done('{"ok": true, "result": {}}'))
+
+        def health():
+            return json.loads(server._wrap("health", server.do_health).split("\n", 1)[1])["gate"]
+        self.running("")
+        out = server._wrap("orca_write", server.do_orca_write, ["chat", "rename", "--session=c", "--name=u"])
+        self.assertTrue(out.startswith("Refused: "), out)                # closed just before a write: not readable
+        g = health()
+        self.assertEqual((g["writesClosedAfterStart"], g["whyClosedAfterStart"], g["orcaChangedSinceStart"],
+                          g["orcaAtStart"], g["orcaNow"]),
+                         (True, "the version of Orca could not be read just before a write", None,
+                          test_gate.CHECKED, None))
+        self.running(test_gate.CHECKED)                                  # readable again, and the same Orca
+        g = health()
+        self.assertEqual((g["orcaChangedSinceStart"], g["tableMatchesOrcaNow"], g["tableMatchesOrca"],
+                          g["whyClosedAfterStart"]),
+                         (False, True, False, "the version of Orca could not be read just before a write"))
+
+    def test_an_orca_that_never_matched_and_changes_again_is_said_to_have_changed(self):
+        self.open_gate(enable_health=True)
+        server.GATE = gate.Gate(gate.load_policy(server.CFG.policy_path), GATE_COMMANDS, "1.4.0")
+        self.plain(_done('{"ok": true, "result": {}}'))
+        self.running("1.6.0")
+        g = json.loads(server._wrap("health", server.do_health).split("\n", 1)[1])["gate"]
+        self.assertEqual((g["orcaAtStart"], g["orcaNow"], g["orcaChangedSinceStart"], g["tableMatchesOrca"],
+                          g["tableMatchesOrcaNow"], g["writesClosedAfterStart"], g["whyClosedAfterStart"]),
+                         ("1.4.0", "1.6.0", True, False, False, False, None))
 
     def test_the_three_ends_of_a_write(self):
         for printed, code, status, counted in (('{"ok": false, "error": {"code": "not_found"}}', 1, "refused_by_orca", 0),

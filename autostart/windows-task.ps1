@@ -17,10 +17,14 @@
   port, nothing is registered and the script says so.
 
   -Uninstall removes that task and nothing else, and only when the task is one this script made: it is in
-  the task folder above, its program is a Python and the script it runs is the keep_running.py next to this
-  file. It does not read the settings of the server: it looks at what is registered, so it also works after
-  the config file was changed or deleted. With one such task, that one is removed; with more than one, give
-  -Port (the number at the end of the task name) or -Config (the file the task was registered with).
+  the task folder above, it has the description this script writes, its one action runs the keep_running.py
+  next to this file, and its program is the Python of -Python (default: the virtual environment next to
+  server.py) or the pythonw.exe beside it. Everything you give is held against the task: -Port (the number
+  at the end of the task name), -Config (the file the task was registered with) and -Python. When one of
+  them does not fit the task the others point at, nothing is removed and the script says what differs.
+  It does not read the settings of the server: it looks at what is registered, so it also works after the
+  config file was changed or deleted. With one such task, that one is removed; with more than one, say which
+  with -Port or -Config. The task is read once more right before it is removed.
   The server, its settings and its key stay as they are. Take the task out BEFORE you stop the server for
   good or delete its files: otherwise the task starts it again within a minute.
 
@@ -72,6 +76,9 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $here
 $keeper = Join-Path $here "keep_running.py"
 if (-not $Python) { $Python = Join-Path $root ".venv\Scripts\python.exe" }
+# (a full path: it is held against what is registered, and the task does not run in this folder)
+if (-not [System.IO.Path]::IsPathRooted($Python)) { $Python = Join-Path (Get-Location).Path $Python }
+$Python = [System.IO.Path]::GetFullPath($Python)
 
 foreach ($path in @($keeper, $Python)) {
     if ($Uninstall -and $path -eq $Python) { continue }     # a Python that is gone does not keep the task in
@@ -101,13 +108,36 @@ if ($Config) {
     $Config = [System.IO.Path]::GetFullPath($Config)
 }
 
+# What -Install writes into the description of the task. -Uninstall asks for it.
+$Described = "Starts the orca-duet MCP server when nothing listens on "
+
 function MadeHere($task) {
-    # A task this script made: one action, a Python as the program, the keeper next to this file first.
+    # A task this script made: its description, one action, the keeper next to this file first.
+    if (-not ([string]$task.Description).StartsWith($Described)) { return $false }
     $actions = @($task.Actions)
     if ($actions.Count -ne 1) { return $false }
-    $program = [string]$actions[0].Execute
-    $isPython = ($program -in @($runner, $Python)) -or ((Split-Path -Leaf $program) -match '^pythonw?\.exe$')
-    return $isPython -and ([string]$actions[0].Arguments).StartsWith((Quote $keeper) + " ")
+    return ([string]$actions[0].Arguments).StartsWith((Quote $keeper) + " ")
+}
+
+function Differs($task) {
+    # Everything that was given, held against one task of this keeper. Returns what does not fit (a list of
+    # sentences; empty when all fits). The program must be the very Python (or the pythonw.exe beside it):
+    # a file name alone is not enough.
+    $no = @()
+    $program = [string]$task.Actions[0].Execute
+    $words = ([string]$task.Actions[0].Arguments) + " "
+    if (($program -ne $Python) -and ($program -ne $windowless)) {
+        $no += "its program is $program, not the Python given here ($Python): give -Python"
+    } elseif (-not $words.Contains(" --python " + (Quote $Python) + " ")) {
+        $no += "it starts the server with another Python than the one given here ($Python): give -Python"
+    }
+    if ($Config -and -not $words.Contains(" --config " + (Quote $Config) + " ")) {
+        $no += "it was not registered with the config file $Config"
+    }
+    if (($Port -ne 0) -and ($task.TaskName -ne "keep-running-$Port")) {
+        $no += "its name does not end in $Port"
+    }
+    return ,$no
 }
 
 if ($Uninstall) {
@@ -117,44 +147,58 @@ if ($Uninstall) {
         Where-Object { $_.TaskName -match '^keep-running-[0-9]{1,5}$' })
     $made = @($all | Where-Object { MadeHere $_ })
     if ($Port -ne 0) {
+        # The name is the first thing asked for; everything else must fit that very task.
+        $named = @($all | Where-Object { $_.TaskName -eq "keep-running-$Port" })
         $made = @($made | Where-Object { $_.TaskName -eq "keep-running-$Port" })
-    } elseif ($Config) {
-        $made = @($made | Where-Object { (([string]$_.Actions[0].Arguments) + " ").Contains(" --config " + (Quote $Config) + " ") })
-    }
-    if ($made.Count -eq 0) {
-        # (a task of another copy of this keeper is none of this script's: it is named only when -Port asks for it)
-        $others = @()
-        if ($Port -ne 0) { $others = @($all | Where-Object { $_.TaskName -eq "keep-running-$Port" }) }
-        if ($others.Count -gt 0) {
+        if (($made.Count -eq 0) -and ($named.Count -gt 0)) {
             Write-Output "A task with that name is there, but it does not run this keeper (another program or another script):"
-            foreach ($t in $others) { Write-Output "  $TaskPath$($t.TaskName)" }
+            foreach ($t in $named) { Write-Output "  $TaskPath$($t.TaskName)" }
             Write-Output "It was not made by this script, so it is left alone. Nothing was changed."
             exit 1
         }
+    }
+    if ($made.Count -eq 0) {
         Write-Output "There is no such task. Nothing was changed."
         exit 0
     }
-    if ($made.Count -gt 1) {
+    $fits = @($made | Where-Object { (Differs $_).Count -eq 0 })
+    if ($fits.Count -eq 0) {
+        Write-Output "A task of this keeper is registered, but it is not the one asked for:"
+        foreach ($t in $made) {
+            Write-Output "  $TaskPath$($t.TaskName)   $([string]$t.Actions[0].Arguments)"
+            foreach ($why in (Differs $t)) { Write-Output "    $why" }
+        }
+        Write-Output "What was given must all fit one task. Nothing was changed."
+        exit 1
+    }
+    if ($fits.Count -gt 1) {
         Write-Output "More than one task of this keeper is registered:"
-        foreach ($t in $made) { Write-Output "  $TaskPath$($t.TaskName)   $([string]$t.Actions[0].Arguments)" }
+        foreach ($t in $fits) { Write-Output "  $TaskPath$($t.TaskName)   $([string]$t.Actions[0].Arguments)" }
         Write-Output "Say which one: -Uninstall -Port <the number at the end of the name>. Nothing was changed."
         exit 1
     }
-    $found = $made[0]
+    $found = $fits[0]
     $TaskName = $found.TaskName
     Write-Output "Task      : $TaskPath$TaskName"
     Write-Output "Program   : $([string]$found.Actions[0].Execute)"
     Write-Output "Arguments : $([string]$found.Actions[0].Arguments)"
-    # Only a task this script made is removed (looked at once more, on the very task that is removed).
-    $mine = MadeHere $found
-    if (-not $mine) {
-        Write-Output "The task with that name does not run this keeper (another program or another script)."
-        Write-Output "It was not made by this script, so it is left alone. Nothing was changed."
-        exit 1
-    }
     if ($DryRun) {
         Write-Output "Dry run: -Uninstall would remove the task named above. Nothing was changed."
         exit 0
+    }
+    # The task is read once more, by its name, right before it is removed: what is removed is what is
+    # registered now, and it must still be this keeper's, fit everything that was given, and be the one shown.
+    $now = @(Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue)
+    $same = $false
+    if ($now.Count -eq 1) {
+        $same = (MadeHere $now[0]) -and ((Differs $now[0]).Count -eq 0) -and
+            ($now[0].TaskName -eq $TaskName) -and
+            (([string]$now[0].Actions[0].Execute) -eq ([string]$found.Actions[0].Execute)) -and
+            (([string]$now[0].Actions[0].Arguments) -eq ([string]$found.Actions[0].Arguments))
+    }
+    if (-not $same) {
+        Write-Output "The task changed or went away while this script looked at it. Nothing was changed."
+        exit 1
     }
     Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Confirm:$false
     Write-Output "Removed the task. The server, its settings and its key were not touched."
@@ -203,6 +247,6 @@ if ($DryRun -or -not $Install) {
 
 Register-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Action $action -Trigger @($atLogon, $everyMinute) `
     -Settings $settings -Principal $principal `
-    -Description "Starts the orca-duet MCP server when nothing listens on $where." | Out-Null
+    -Description ($Described + $where + ".") | Out-Null
 Write-Output "Registered. To remove it: run this script with -Uninstall (before you stop the server for good or delete its files)."
 exit 0

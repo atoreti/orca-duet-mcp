@@ -95,7 +95,15 @@ def server_settings(config: str = "", env=None) -> dict:
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535 \
             or not isinstance(values["host"], str) or not values["host"] or not isinstance(values["state_dir"], str):
         raise SettingsError("host, port or state_dir of the server's settings has a value the server does not take")
-    values["state_dir"] = str(Path(values["state_dir"]).expanduser()) if values["state_dir"] else str(home)
+    # A state_dir that is not a full path is read from the folder of the config file (server.py,
+    # state_dir_of(), holds the same rule). "state_named": the settings name a state folder; the server that
+    # is started is then told which one (--expect-state) and does not start with another.
+    values["state_named"] = bool(values["state_dir"])
+    if values["state_dir"]:
+        named = Path(values["state_dir"]).expanduser()
+        values["state_dir"] = os.path.abspath(named if named.is_absolute() else path.parent / named)
+    else:
+        values["state_dir"] = str(home)
     values["config"] = str(path) if explicit else ""
     values["env"] = handed
     return values
@@ -115,6 +123,7 @@ def resolve(ns, env=None) -> None:
         setattr(ns, key, s[key])
     if not ns.state_dir:
         ns.state_dir = s["state_dir"]
+    ns.server_state = s["state_dir"] if s["state_named"] else ""
     ns.config = s["config"]             # a full path from here on: the server is started in another folder
     ns.hand_env = s["env"]
 
@@ -144,14 +153,17 @@ def _plain(text: str, what: str) -> str:
     return text
 
 
-def server_argv(python: str, server: str, config: str = "", listen: str = "") -> list:
+def server_argv(python: str, server: str, config: str = "", listen: str = "", state: str = "") -> list:
     """Program and arguments that start the server. `listen` ("host:port") is the address the keeper watches:
-    the server gets it as --expect-listen and does not start when its own settings name another one."""
+    the server gets it as --expect-listen and does not start when its own settings name another one.
+    `state` is the state folder the settings name, as a full path (--expect-state, in the same way)."""
     argv = [_plain(python, "the path of python"), _plain(server, "the path of server.py")]
     if config:
         argv += ["--config", _plain(config, "the path of the config file")]
     if listen:
         argv += ["--expect-listen", _plain(listen, "the address")]
+    if state:
+        argv += ["--expect-state", _plain(state, "the path of the state folder")]
     return argv
 
 
@@ -232,7 +244,8 @@ def run(ns, out=print, now=time.time) -> int:
         out(f"up: something listens on {ns.host}:{ns.port}. Nothing was done.")
         return 0
     try:
-        argv = server_argv(ns.python, ns.server, ns.config, f"{ns.host}:{ns.port}")
+        argv = server_argv(ns.python, ns.server, ns.config, f"{ns.host}:{ns.port}",
+                           getattr(ns, "server_state", ""))
         cmd = start_command(ns.start_in, argv, ns.orca, ns.worktree, os.name == "nt", ns.hand_env)
     except ValueError as e:
         out(f"cannot start: {e}. Nothing was done.")

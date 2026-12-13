@@ -16,7 +16,7 @@ from unittest import mock
 
 import extras
 import test_server as base          # its first lines point every setting and the state folder at a temp folder
-from test_parts import QID, _asked, _lines, _Parts
+from test_parts import QID, _asked, _forget_answers, _lines, _Parts
 from test_server import BOT_B, BOT_C, H1, ORCH, _item, _loads, _reply
 
 server = base.server
@@ -230,7 +230,11 @@ class SpokenItemTest(_Parts):
     def test_the_voice_instructions_say_what_to_do_with_names_that_are_cut_or_the_same(self):
         server.configure(config(enable_spoken=True, enable_answer_item=True))
         text = server.build_mcp().instructions
-        for part in ('A choice with "nameCut" or "sameNameAs"', "read its full label", "read the full label back",
+        for part in ('"nameCut": its spoken name is only the beginning of a longer label',
+                     '"sameNameAs": its spoken name is the same as that of the choices numbered there',
+                     "or be the same from end to end (then no label is longer than its name)",
+                     "read its full label", "read the full label back with its number",
+                     f"the full label of the choice (up to {server.CHOICE_LABEL_MAX} characters",
                      "pick neither: the item stays open"):
             self.assertIn(part, text)
         server.configure(config())
@@ -362,6 +366,47 @@ class ListArgumentsTest(_Parts):
         # narrowed, it fits
         d = _loads(_call("list_needs_you", server.do_list_needs_you, limit=2))
         self.assertNotIn("tooLong", d["truncated"])
+
+    def test_a_new_item_that_only_new_did_not_return_stays_new(self):
+        self.lists = {ORCH: [_item(1, "waiting")], BOT_B: [], BOT_C: []}
+        self.list()
+        new = list(range(20, 32))
+        self.lists[ORCH] = [_item(1, "waiting")] + [_item(n, "waiting", doneMeans="d" * 3000) for n in new]
+        got, calls = [], 0
+        while True:
+            calls += 1
+            self.assertLess(calls, 20)
+            self.orca(_by_bot(self.lists))
+            out = _call("list_needs_you", server.do_list_needs_you, only_new=True)
+            self.assertLessEqual(len(out), server.OUTPUT_MAX + len(server.DATA_LINE) + 1)
+            d = _loads(out)
+            shown = [i["number"] for i in d["items"][ORCH]]
+            self.assertTrue(shown)
+            got += shown
+            self.assertEqual(d.get("moreNew", {}).get("count", 0), len(new) - len(got), calls)
+            if "moreNew" not in d:
+                break
+            self.assertEqual(d["moreNew"]["nextSteps"], server.MORE_NEW)
+        self.assertGreater(calls, 1)
+        self.assertEqual(got, new)                                      # each new item once, in order
+        d, _ = self.list(only_new=True)
+        self.assertEqual((d["items"][ORCH], d["newSince"]["items"]), ([], []))
+
+    def test_a_new_item_cut_by_the_limit_of_only_new_stays_new_and_a_plain_list_marks_all(self):
+        self.lists = {ORCH: [_item(1, "waiting")], BOT_B: [], BOT_C: []}
+        self.list()
+        self.lists[ORCH] += [_item(n, "waiting") for n in (5, 6, 7)]
+        d, _ = self.list(only_new=True, limit=2)
+        self.assertEqual(([i["number"] for i in d["items"][ORCH]], d["moreNew"]["count"]), ([5, 6], 1))
+        d, _ = self.list(only_new=True, limit=2)
+        self.assertEqual([i["number"] for i in d["items"][ORCH]], [7])
+        self.assertNotIn("moreNew", d)
+        # a list without only_new names every new id under "newSince", so it marks all of them as before
+        self.lists[ORCH] += [_item(n, "waiting") for n in (8, 9)]
+        d, _ = self.list(limit=1)
+        self.assertEqual(d["newSince"]["items"], [f"{ORCH}#8", f"{ORCH}#9"])
+        d, _ = self.list(only_new=True)
+        self.assertEqual(d["items"][ORCH], [])
 
     def test_a_result_no_tool_could_shorten_is_still_json_and_says_that_it_is_cut(self):
         d = json.loads(server._fit({"text": "z" * (server.OUTPUT_MAX * 2), "count": 3}))
@@ -599,6 +644,37 @@ class ChoiceTest(_Parts):
                                         "number two"])
         server.check_allowed(m.call_args_list[-1][0][0])
 
+    def test_two_labels_that_differ_only_far_behind_are_sent_as_two_names(self):
+        # (as long as a label is passed on, so long it is sent: what was read back is what the bot gets)
+        same = "The plan for the week, in every detail. " * 6            # 240 characters that both begin with
+        labels = [same + "It ends on Monday.", same + "It ends on Friday."]
+        self.assertEqual(labels[0][:200], labels[1][:200])
+        self.assertLess(len(labels[0]), server.CHOICE_LABEL_MAX)
+        sent = []
+        for n in (1, 2):
+            server.DEDUP = type(server.DEDUP)()
+            _forget_answers()
+            shown = _asked(decisions=[_decision(replies=[{"label": x, "recommended": False} for x in labels])])
+            out, m = self.answer(shown, "that one", "e1#1", n)
+            self.assertEqual(json.loads(out)["status"], "accepted")
+            (line,) = [x for x in self.body(m) if x.startswith("Choice:")]
+            self.assertEqual(line, f"Choice: #{n} {labels[n - 1].strip()}")
+            server.check_allowed(m.call_args_list[-1][0][0])
+            sent.append(line.split(" ", 2)[2])
+        self.assertNotEqual(sent[0], sent[1])
+        # the label the list shows is the label that is sent, to its last character
+        summ = server._summ_item(_asked(decisions=[_decision(replies=[{"label": labels[1], "recommended": False}])])["item"])
+        self.assertIn(sent[1], json.dumps(summ))
+        # a label longer than what is passed on is cut at the same place in both, and says so
+        long = "x" * (server.CHOICE_LABEL_MAX + 50)
+        server.DEDUP = type(server.DEDUP)()
+        _forget_answers()
+        out, m = self.answer(_asked(decisions=[_decision(replies=[{"label": long, "recommended": False}])]),
+                             "that one", "e1#1", 1)
+        (line,) = [x for x in self.body(m) if x.startswith("Choice:")]
+        self.assertEqual(line, "Choice: #1 " + "x" * server.CHOICE_LABEL_MAX + "...(cut)")
+        server.check_allowed(m.call_args_list[-1][0][0])
+
     def test_the_choice_of_the_question_the_key_names(self):
         shown = _asked(decisions=[_decision("First?"), _decision("Second?", _replies("X", "Y"))])
         out, m = self.answer(shown, "the second one", "e1#2", 2)
@@ -827,8 +903,8 @@ class PendingTest(_Parts):
     def test_an_open_request_is_found_behind_fifty_letters_to_other_bots(self):
         first, _ = self.ask()
         for n in range(server.SENT_KEEP + 3):
-            server._remember_sent(f"msg_other{n:05d}", H1, {"tool": "ask_orchestrator", "to": BOT_B})
-        self.assertNotIn(first["questionId"], [d["id"] for d in server._load_sent()])
+            server._remember_sent(f"msg_other{n:05d}", H1, {"tool": "answer_item", "to": BOT_B})
+        self.assertNotIn(first["questionId"], [d["id"] for d in server._load_sent(None)[-server.SENT_KEEP:]])
         d, calls = self.ask("Next", "x")
         self.assertEqual((d["status"], calls), ("held", [["orchestration", "inbox"]]))
         self.assertEqual((d["pending"]["questionId"], d["pendingCount"]), (first["questionId"], 1))
@@ -836,6 +912,116 @@ class PendingTest(_Parts):
         self.inbox = [_reply(H1, first["questionId"], "done")]
         d, _ = self.ask("Next", "x")
         self.assertEqual(d["status"], "accepted")
+
+    def test_the_request_a_hold_names_can_be_looked_up_with_the_tools_the_hold_names(self):
+        server.configure(config(check_pending_before_ask=True, send_bots=[BOT_B], enable_progress=True))
+        first, _ = self.ask()
+        qid = first["questionId"]
+        for n in range(server.SENT_KEEP + 3):
+            server._remember_sent(f"msg_other{n:05d}", H1, {"tool": "answer_item", "to": BOT_B})
+        d, _ = self.ask("Next", "x")
+        self.assertEqual((d["status"], d["pending"]["questionId"]), ("held", qid))
+        self.assertIn("read_replies or progress", d["nextSteps"])
+        orca = _by_bot({ORCH: []}, inbox=self.inbox, work={"items": []})
+        self.orca(orca)
+        read = _loads(_call("read_replies", server.do_read_replies))
+        self.assertEqual([q["replies"] for q in read["questions"] if q["questionId"] == qid], ["no reply yet"])
+        prog = _loads(_call("progress", server.do_progress, qid))
+        self.assertEqual((prog["question"]["questionId"], prog["question"]["replies"]), (qid, 0))
+        out = asyncio.run(server._await_wrap("wait_reply", server.do_wait_reply, qid)) if self.wait_short() else ""
+        self.assertEqual(_loads(out)["status"], "not yet")
+        self.inbox.append(_reply(H1, qid, "started", "msg_rep000001"))
+        self.orca(_by_bot({ORCH: []}, inbox=self.inbox, work={"items": []}))
+        read = _loads(_call("read_replies", server.do_read_replies, True))
+        self.assertEqual([(q["questionId"], q["replies"][0]["body"]) for q in read["questions"]], [(qid, "started")])
+
+    def wait_short(self):
+        for name in ("WAIT_SEC", "POLL_SEC"):
+            p = mock.patch.object(server, name, 0.01)
+            p.start()
+            self.addCleanup(p.stop)
+        return True
+
+    def test_what_is_looked_up_beyond_fifty_letters_has_its_limits(self):
+        # with the setting off, the list is the last fifty and no more, as it was
+        first, _ = self.ask()
+        for n in range(server.SENT_KEEP + 3):
+            server._remember_sent(f"msg_other{n:05d}", H1, {"tool": "answer_item", "to": BOT_B})
+        server.configure(config(send_bots=[BOT_B]))
+        self.assertEqual(len(server._load_sent()), server.SENT_KEEP)
+        self.orca({"messages": []})
+        out = _call("read_replies", server.do_read_replies)
+        self.assertNotIn(first["questionId"], out)
+        server.configure(config(check_pending_before_ask=True, send_bots=[BOT_B]))
+        self.assertEqual(server._load_sent()[0]["id"], first["questionId"])
+        # an answer carried with answer_item, and a request older than a day, are not brought back
+        later = server._local_now() + dt.timedelta(hours=server.PENDING_HOURS, minutes=1)
+        with mock.patch.object(server, "_local_now", return_value=later):
+            self.assertEqual(len(server._load_sent()), server.SENT_KEEP)
+            d, _ = self.ask("Next", "x")
+        self.assertEqual(d["status"], "accepted")
+        # and of the older requests only the newest PENDING_KEEP
+        server.CFG.sent_file.unlink()
+        for n in range(server.PENDING_KEEP + server.SENT_KEEP + 4):
+            server._remember_sent(f"msg_many{n:06d}", H1, {"tool": "ask_orchestrator", "to": BOT_B})
+        got = server._load_sent()
+        self.assertEqual((len(got), got[0]["id"]), (server.PENDING_KEEP + server.SENT_KEEP, "msg_many000004"))
+
+    def test_a_reply_to_the_earlier_request_lets_the_new_one_out_and_does_not_call_the_work_done(self):
+        first, _ = self.ask()
+        self.inbox = [_reply(H1, first["questionId"], "I have started.")]
+        d, calls = self.ask("Next", "x")
+        self.assertEqual((d["status"], calls), ("accepted", [["orchestration", "inbox"], ["orchestration", "send"]]))
+        self.assertEqual(d["earlierRequests"], {"withReply": 1, "note": server.EARLIER_REPLIED})
+        self.assertIn("cannot be told from here", server.EARLIER_REPLIED)
+        self.assertNotIn("Make the chart", json.dumps(d))               # counted: no subject, no id of before
+        # the first request of all says nothing about earlier ones
+        self.assertNotIn("earlierRequests", first)
+
+    def test_the_same_request_again_is_neither_held_nor_sent_and_a_confirmation_is_used_once(self):
+        clock = {"t": 1000.0, "now": server._local_now()}
+
+        def tick(seconds):
+            clock["t"] += seconds
+            clock["now"] += dt.timedelta(seconds=seconds)
+        server.DEDUP = server.Dedup(10.0, clock=lambda: clock["t"])
+        self.addCleanup(lambda: setattr(server, "DEDUP", server.Dedup()))
+        sends = lambda: len(server._load_sent())                         # noqa: E731
+        with mock.patch.object(server, "_local_now", side_effect=lambda: clock["now"]):
+            first, _ = self.ask()
+            tick(3)
+            # the same call 3 seconds later: the result of before, marked; not held, not sent, nothing looked up
+            d, calls = self.ask()
+            self.assertEqual((d["status"], d["questionId"], d["repeated"], calls),
+                             ("accepted", first["questionId"], server.REPEATED, []))
+            self.assertEqual((sends(), server._HELD), (1, {}))
+            d, calls = self.ask(confirm_new=True)                       # with a confirmation nobody was asked for
+            self.assertEqual((d["repeated"], calls, sends(), server._HELD), (server.REPEATED, [], 1, {}))
+            tick(11)
+            d, calls = self.ask()                                       # later it is a new request: held
+            self.assertEqual((d["status"], calls, len(server._HELD)), ("held", [["orchestration", "inbox"]], 1))
+            d, calls = self.ask(confirm_new=True)
+            self.assertEqual((d["status"], calls), ("accepted", [["orchestration", "send"]]))
+            self.assertNotIn("repeated", d)
+            second = d["questionId"]
+            self.assertEqual((sends(), server._HELD), (2, {}))          # the confirmation is used up
+            tick(3)
+            d, calls = self.ask(confirm_new=True)                       # at once again: the result of that send
+            self.assertEqual((d["questionId"], d["repeated"], calls, sends(), server._HELD),
+                             (second, server.REPEATED, [], 2, {}))
+            tick(11)
+            d, calls = self.ask(confirm_new=True)                       # and later: asked afresh, not let through
+            self.assertEqual((d["status"], calls, sends()), ("held", [["orchestration", "inbox"]], 2))
+            # a hold that the same call met while its first send was fresh is not left behind either
+            tick(11)
+            self.ask("Other", "words", confirm_new=False)
+            held = dict(server._HELD)
+            self.assertEqual(len(held), 2)
+            d, _ = self.ask("Other", "words", confirm_new=True)
+            self.assertEqual((d["status"], len(server._HELD)), ("accepted", 1))
+            tick(1)
+            d, calls = self.ask("Other", "words", confirm_new=True)
+            self.assertEqual((d["repeated"], calls, sends(), len(server._HELD)), (server.REPEATED, [], 3, 1))
 
     def test_a_subject_with_a_unicode_line_end_is_still_one_record(self):
         for n, ch in enumerate(("\u2028", "\u2029", "\x85", "\x1c", "\x0b", "\x0c")):
@@ -962,7 +1148,10 @@ class UnheardTest(_Parts):
             if "more" not in d:
                 break
             self.assertEqual(d["more"]["replies"], len(every) - len(got))
-            self.assertIn("read_replies(only_unheard=true)", d["more"]["nextSteps"])
+            nxt = d["more"]["next"]
+            self.assertIn(f'read_replies(only_unheard=true, from_question="{nxt["from_question"]}", '
+                          f'from_reply={nxt["from_reply"]})', d["more"]["nextSteps"])
+            self.assertNotIn("heardNotSaved", d)
         self.assertGreater(turn, 1)
         self.assertEqual(sorted(got), sorted(every))
         self.assertEqual(self.read(True)["questions"], [])
@@ -974,9 +1163,14 @@ class UnheardTest(_Parts):
         self.assertEqual(sorted(self.heard()), sorted(ids))
         self.assertEqual(d["more"]["replies"], len(every) - len(ids))
         self.assertGreater(d["more"]["replies"], 0)
-        cut = [q for q in d["questions"] if "moreReplies" in q]
-        self.assertEqual(sum(q["moreReplies"] for q in cut) + d["more"]["replies"] - sum(q["moreReplies"] for q in cut),
-                         d["more"]["replies"])
+        # each question by itself: what it had, less what is here, is what it says is left
+        had = {"msg_q00000001": 6, "msg_q00000002": 2}
+        for q in d["questions"]:
+            self.assertEqual(q.get("moreReplies", 0), had[q["questionId"]] - len(q["replies"]), q["questionId"])
+        here = {q["questionId"] for q in d["questions"]}
+        self.assertEqual(d["more"]["replies"], sum(q.get("moreReplies", 0) for q in d["questions"])
+                         + sum(n for qid, n in had.items() if qid not in here))
+        self.assertEqual(d["more"]["questions"], len(had) - len(here))
         rest = []
         while True:
             part = self.read(True)
@@ -1008,7 +1202,82 @@ class UnheardTest(_Parts):
         self.assertEqual((d["status"], d["moreReplies"]), ("replied", len(every) - len(ids)))
         self.assertTrue(0 < len(ids) < len(every))
         self.assertEqual(sorted(self.heard()), sorted(ids))
-        self.assertIn("read_replies(only_unheard=true)", d["nextSteps"])
+        self.assertIn(f'read_replies(from_question="msg_q00000001", from_reply={len(ids)})', d["nextSteps"])
+        # and that call brings the rest, from there
+        rest, place, turns = [], ("msg_q00000001", len(ids)), 0
+        while place:
+            turns += 1
+            self.assertLess(turns, 20, "the reading never came to an end")
+            part = self.read(False, *place)
+            rest += [r["replyId"] for q in part["questions"] if q["questionId"] == "msg_q00000001"
+                     for r in q["replies"]]
+            nxt = part.get("more", {}).get("next")
+            place = (nxt["from_question"], nxt["from_reply"]) if nxt and nxt["from_question"] == "msg_q00000001" \
+                else None
+        self.assertEqual(ids + rest, every)
+
+    def read_on(self, only_unheard: bool):
+        """Read until nothing is left, each time from where "more" says. Returns the ids in the order they
+        came, and the results."""
+        got, results, place = [], [], ()
+        for _ in range(20):
+            d = self.read(only_unheard, *place)
+            results.append(d)
+            got += [r["replyId"] for q in d["questions"] if isinstance(q["replies"], list) for r in q["replies"]]
+            if "more" not in d:
+                return got, results
+            place = (d["more"]["next"]["from_question"], d["more"]["next"]["from_reply"])
+        self.fail("the reading never came to an end")
+
+    def test_when_the_record_cannot_be_written_the_reading_still_goes_on_to_the_end(self):
+        every = self.long_inbox()
+        for only_unheard in (True, False):
+            with self.subTest(only_unheard=only_unheard):
+                with mock.patch.object(extras, "heard_add", side_effect=PermissionError(13, "no")):
+                    got, results = self.read_on(only_unheard)
+                    # asking for the unheard ones alone would begin at the same replies every time
+                    again = self.read(True)
+                self.assertEqual(self.heard(), [])
+                self.assertGreater(len(results), 1)
+                self.assertEqual(sorted(got), sorted(every))            # each reply once, to the last
+                self.assertEqual(len(got), len(set(got)))
+                for d in results + [again]:
+                    self.assertEqual(d["heardNotSaved"], server.HEARD_NOT_SAVED)
+                self.assertEqual([r["replyId"] for q in again["questions"] for r in q["replies"]],
+                                 [r["replyId"] for q in results[0]["questions"] if isinstance(q["replies"], list)
+                                  for r in q["replies"]])
+                # the place does not depend on the record: with the record written, the same places bring the same
+                self.assertEqual(self.read_on(only_unheard)[0], got)
+                server.CFG.heard_file.unlink(missing_ok=True)
+
+    def test_replies_without_an_id_are_named_and_the_reading_passes_them(self):
+        self.long_inbox()
+        for m in self.inbox[:3]:
+            del m["id"]
+        got, results = self.read_on(True)
+        self.assertEqual(len(got), 8)
+        self.assertEqual(got.count(None), 3)
+        self.assertEqual(sum(d.get("repliesWithoutId", {}).get("count", 0) for d in results), 3)
+        self.assertTrue(all(d["repliesWithoutId"]["note"] == server.REPLIES_WITHOUT_ID
+                            for d in results if "repliesWithoutId" in d))
+        self.assertNotIn(None, self.heard())
+        self.assertEqual(len(self.heard()), 5)
+        # they cannot be marked, so they are what "only unheard" lists from now on, and the result says why
+        d = self.read(True)
+        self.assertEqual([r["replyId"] for q in d["questions"] for r in q["replies"]][:2], [None, None])
+        self.assertIn("repliesWithoutId", d)
+
+    def test_where_to_go_on_is_checked(self):
+        self.orca(lambda args: {"messages": self.inbox})
+        for a in ((False, "msg_q00000009"), (False, "", 2), (False, "msg_q00000001", -1), (False, "msg_q00000001", True),
+                  (False, "not an id"), (False, 7), (False, "msg_q00000001", server.FROM_REPLY_MAX + 1)):
+            out = _call("read_replies", server.do_read_replies, *a)
+            self.assertTrue(out.startswith("Refused: "), (a, out))
+        d = self.read(False, "msg_q00000001", 0)
+        self.assertEqual(([q["questionId"] for q in d["questions"]], d["from"]),
+                         (["msg_q00000001"], {"question": "msg_q00000001", "reply": 0}))
+        d = self.read(False, "msg_q00000001", 1)                         # past its only reply: nothing is left
+        self.assertEqual(d["questions"], [])
 
     def test_only_unheard_leaves_out_what_was_returned_before(self):
         d = self.read(True)
@@ -1409,7 +1678,10 @@ class CatchUpTest(_Parts):
                          (server.CATCH_CHECK_MAX, server.LIST_PAGE - server.CATCH_CHECK_MAX, 0))
         self.assertEqual(len(d["beyondList"]), server.CATCH_LIST_MAX)
         rec = json.loads(server.CFG.caught_file.read_text(encoding="utf-8"))
-        self.assertEqual(len(rec["items"]), 2 * server.LIST_PAGE)
+        # the 50 of before stay, and of the 50 new ones only those that were listed are in the mark
+        self.assertEqual(len(rec["items"]), server.LIST_PAGE + server.CATCH_LIST_MAX)
+        self.assertEqual(d["moreChanges"]["new"], server.LIST_PAGE - server.CATCH_LIST_MAX)
+        self.assertEqual(d["moreChanges"]["beyondList"], server.CATCH_CHECK_MAX - server.CATCH_LIST_MAX)
         _ = page
 
     def test_the_place_is_found_again_out_of_the_page(self):
@@ -1456,24 +1728,78 @@ class CatchUpTest(_Parts):
             a = _loads(_call("catch_up", server.do_catch_up))
         return a, inner["d"], json.loads(server.CFG.caught_file.read_text(encoding="utf-8"))
 
-    def test_a_slow_call_does_not_put_older_lists_over_a_newer_mark(self):
-        a, b, rec = self.two_calls(other_is_newer=True)
-        self.assertIs(b["markMoved"], True)
-        self.assertIs(a["markMoved"], False)
-        self.assertIn("another call moved the mark after this one had read the lists", a["markNote"])
-        self.assertEqual(sorted(rec["items"]), sorted([f"{ORCH}#7", f"{ORCH}#8", f"{ORCH}#30"]))    # the newer call's
-        self.assertEqual(rec["at"], b["asOf"])
+    def test_a_call_whose_mark_moved_under_it_leaves_the_mark_alone(self):
+        for newer in (True, False):
+            with self.subTest(other_is_newer=newer):
+                server.CFG.caught_file.unlink(missing_ok=True)
+                a, b, rec = self.two_calls(other_is_newer=newer)
+                self.assertIs(b["markMoved"], True)
+                self.assertIs(a["markMoved"], False)
+                self.assertEqual(a["markNote"], server.MARK_LEFT)
+                self.assertNotIn("markNote", b)
+                # the mark is the other call's, whole
+                self.assertEqual(sorted(rec["items"]), sorted([f"{ORCH}#7", f"{ORCH}#8", f"{ORCH}#30"]))
+                self.assertEqual(rec["at"], b["asOf"])
+                # and this call compared its own lists with the mark it read before them: 8 and 11 left
+                self.assertEqual(a["since"], b["since"])
+                self.assertEqual((a["counts"]["new"], sorted(g["number"] for g in a["gone"])), (0, [8, 11]))
 
-    def test_a_call_whose_mark_moved_under_it_compares_again_with_the_mark_that_is_there(self):
-        a, b, rec = self.two_calls(other_is_newer=False)
-        self.assertIs(b["markMoved"], True)
-        self.assertIs(a["markMoved"], True)
-        self.assertNotIn("markNote", a)
-        self.assertEqual(a["since"], b["asOf"])                         # made again against the other call's mark
-        # against that mark: 8 and 30 left; 11 had left before it
-        self.assertEqual((a["counts"]["gone"], sorted(g["number"] for g in a["gone"])), (2, [8, 30]))
-        self.assertEqual(sorted(rec["items"]), [f"{ORCH}#7"])
-        self.assertEqual(rec["at"], a["asOf"])
+    def test_a_call_that_finishes_while_another_reads_its_second_list_is_not_overwritten(self):
+        # A reads the first bot (item 30 is not there yet) and waits for the second bot. Meanwhile B reads
+        # everything (30 is there now), reports it as new and moves the mark. A must not call 30 gone, must
+        # not put its older lists over B's mark, and the call after both must not report 30 as new again.
+        self.catch()
+        first = {ORCH: [_asked(7)["item"], _item(8, "waiting")], BOT_B: [_item(11, "waiting", BOT_B)], BOT_C: []}
+        later = {ORCH: first[ORCH] + [_item(30, "waiting")], BOT_B: first[BOT_B], BOT_C: []}
+        inner = {}
+        a_orca = _by_bot(first)
+
+        def orca(args):
+            if args[:3] == ["bot", "item", "list"] and args[4] == BOT_B and not inner:
+                inner["ran"] = True
+                with mock.patch.object(server, "run_orca", side_effect=_by_bot(later)):
+                    inner["d"] = _loads(_call("catch_up", server.do_catch_up))
+            return a_orca(args)
+        self.orca(orca)
+        a = _loads(_call("catch_up", server.do_catch_up))
+        b = inner["d"]
+        self.assertEqual(([i["number"] for i in b["new"]], b["markMoved"]), ([30], True))
+        self.assertEqual((a["gone"], a["counts"]["gone"], a["new"]), ([], 0, []))
+        self.assertEqual((a["markMoved"], a["markNote"]), (False, server.MARK_LEFT))
+        rec = json.loads(server.CFG.caught_file.read_text(encoding="utf-8"))
+        self.assertIn(f"{ORCH}#30", rec["items"])
+        self.assertEqual(rec["at"], b["asOf"])
+        self.lists = later
+        d, _ = self.catch()
+        self.assertEqual((d["counts"]["new"], d["counts"]["gone"], d["markMoved"]), (0, 0, True))
+
+    def test_two_marks_with_the_same_items_in_the_same_second_are_still_two_marks(self):
+        self.catch()
+        rec = json.loads(server.CFG.caught_file.read_text(encoding="utf-8"))
+        one = extras.caught_load(server.CFG.caught_file)
+        self.assertEqual(one["readAt"], rec["readAt"])
+        moved = dict(rec, readAt=rec["readAt"][:20] + "999999" + rec["readAt"][26:])
+        self.assertNotEqual(moved["readAt"], rec["readAt"])
+        extras.write_json(server.CFG.caught_file, moved)
+        self.assertNotEqual(extras.caught_load(server.CFG.caught_file), one)
+
+    def test_an_item_that_waits_again_when_it_is_read_by_itself_is_not_called_gone(self):
+        self.catch()
+        self.lists[ORCH] = [_asked(7)["item"]]                          # the whole list, and 8 is not in it
+        for shown, question in ((_item(8, "waiting"), "same question"),
+                                (_asked(8, event="e4")["item"], "the question changed: read it again from the start")):
+            with self.subTest(question=question):
+                self.shown = {"8": {"item": shown, "events": []}}
+                d, _ = self.catch(True)
+                self.assertEqual((d["gone"], d["counts"]["gone"]), ([], 0))
+                self.assertEqual([(r["number"], r["question"]) for r in d["beyondList"]], [(8, question)])
+                self.assertEqual(d["counts"]["stillWaitingBeyondList"], 1)
+        d, _ = self.catch()
+        rec = json.loads(server.CFG.caught_file.read_text(encoding="utf-8"))
+        self.assertEqual(rec["items"][f"{ORCH}#8"]["event"], "e4")       # kept: it is told again when it leaves
+        self.shown = {"8": {"item": _item(8, "done"), "events": []}}
+        d, _ = self.catch()
+        self.assertEqual([g["number"] for g in d["gone"]], [8])
 
     def test_a_catch_up_too_long_for_one_result_keeps_its_counts(self):
         self.catch()
@@ -1487,7 +1813,47 @@ class CatchUpTest(_Parts):
         self.assertEqual((d["counts"]["new"], d["counts"]["gone"], d["markMoved"]), (12, 2, True))
         self.assertEqual(len(d["new"]) + d["truncated"]["tooLong"]["notShown"]["new"], server.CATCH_LIST_MAX)
         self.assertEqual(d["truncated"]["new"], "2 more not shown")
+        self.assertEqual(d["moreChanges"], {"new": 12 - len(d["new"]), "nextSteps": server.MORE_CHANGES})
         _ = m
+
+    def test_what_a_long_catch_up_did_not_list_comes_with_the_next_calls_and_nothing_twice(self):
+        # new, changed and gone at once, more of each than one result lists; read on until nothing is left
+        many = server.CATCH_LIST_MAX + 3
+        self.lists[ORCH] = [_asked(n, event="e1")["item"] for n in range(100, 100 + many)] + \
+                           [_item(n, "waiting") for n in range(200, 200 + many)]
+        self.catch()
+        self.lists[ORCH] = [_asked(n, event="e2", description="e" * 2500)["item"] for n in range(100, 100 + many)] + \
+                           [_item(n, "waiting", doneMeans="d" * 2500) for n in range(300, 300 + many)]
+        self.lists[BOT_B] = []
+        self.shown = {str(n): {"item": _item(n, "done"), "events": []} for n in range(200, 200 + many)}
+        self.shown["11"] = {"item": _item(11, "done", BOT_B), "events": []}
+        want = {"new": set(range(300, 300 + many)), "questionChanged": set(range(100, 100 + many)),
+                "gone": set(range(200, 200 + many)) | {11}}
+        peeked = self.catch(True)[0]
+        self.assertEqual(peeked["moreChanges"]["nextSteps"], server.MORE_CHANGES_PEEK)
+        got = {name: [] for name in want}
+        calls = 0
+        while True:
+            calls += 1
+            self.assertLess(calls, 40)
+            out = _call("catch_up", server.do_catch_up) if self.orca(_by_bot(self.lists, self.shown)) else ""
+            self.assertLessEqual(len(out), server.OUTPUT_MAX + len(server.DATA_LINE) + 1)
+            d = _loads(out)
+            self.assertIs(d["markMoved"], True)
+            for name in want:
+                got[name] += [row["number"] for row in d[name]]
+            # what is left is counted, by kind, and is what the next calls bring
+            left = d.get("moreChanges", {})
+            for name in want:
+                self.assertEqual(left.get(name, 0), len(want[name]) - len(got[name]), (calls, name))
+            if "moreChanges" not in d:
+                break
+            self.assertEqual(left["nextSteps"], server.MORE_CHANGES)
+        self.assertGreater(calls, 1)
+        for name in want:
+            self.assertEqual(sorted(got[name]), sorted(want[name]), name)       # everything once, nothing twice
+        d, _ = self.catch()
+        self.assertEqual((d["counts"]["new"], d["counts"]["questionChanged"], d["counts"]["gone"]), (0, 0, 0))
 
     def test_a_place_older_than_a_week_is_forgotten(self):
         self.catch(False, ORCH, 7)
@@ -1649,9 +2015,9 @@ class MyAnswersTest(_Parts):
         super().setUp()
         server.configure(config(enable_my_answers=True, enable_answer_item=True))
 
-    def mine(self, inbox=None):
+    def mine(self, inbox=None, *a):
         m = self.orca(_by_bot({}, inbox=inbox))
-        return _loads(_call("my_answers", server.do_my_answers)), m
+        return _loads(_call("my_answers", server.do_my_answers, *a)), m
 
     def carry(self, number=7, key="e1#1", qid=QID):
         server.ANSWERED.take(key, ORCH, number)
@@ -1662,13 +2028,15 @@ class MyAnswersTest(_Parts):
         server._remember_sent(QID, H1, {"tool": "answer_item", "to": ORCH, "item": 7, "key": "e1#1",
                                         "untracked": "binding"})
         d, _ = self.mine()
-        self.assertEqual(d["answers"][0]["replies"], server.NOT_FOLLOWED)
+        self.assertEqual(d["answers"][0]["replies"], "not_followed")
+        self.assertEqual(d["meaning"]["replies"]["not_followed"], server.NOT_FOLLOWED)
         # (a line without an outcome, as an older server wrote it: the sent list says how the send ended)
-        self.assertEqual(d["answers"][0]["delivery"], server.DELIVERY_SAYS["accepted_untracked"])
+        self.assertEqual(d["answers"][0]["delivery"], "accepted_untracked")
+        self.assertEqual(d["meaning"]["delivery"]["accepted_untracked"], server.DELIVERY_SAYS["accepted_untracked"])
         self.assertNotEqual(server.DELIVERY_SAYS["accepted_untracked"], server.DELIVERY_SAYS["accepted"])
         d, _ = self.mine(inbox=[_reply(H1, QID, "noted")])
         self.assertEqual(d["answers"][0]["replies"], 1)
-        self.assertEqual(d["answers"][0]["delivery"], server.DELIVERY_SAYS["accepted_untracked"])
+        self.assertEqual(d["answers"][0]["delivery"], "accepted_untracked")
 
     def test_nothing_carried_yet_reads_nothing_and_makes_no_record(self):
         d, m = self.mine()
@@ -1683,20 +2051,26 @@ class MyAnswersTest(_Parts):
         d, _ = self.mine([_reply(H1, QID, SECRET + " body")])
         self.assertEqual(d["answers"], [
             {"at": mock.ANY, "bot": ORCH, "item": 8, "questionKey": "e4#2", "questionId": "msg_ans0000002",
-             "delivery": "accepted by orca", "replies": 0},
+             "delivery": "accepted", "replies": 0},
             {"at": mock.ANY, "bot": ORCH, "item": 7, "questionKey": "e1#1", "questionId": QID,
-             "delivery": "accepted by orca", "replies": 1}])
+             "delivery": "accepted", "replies": 1}])
+        self.assertEqual((d["total"], d["meaning"]), (2, server.MY_ANSWERS_MEANING))
+        self.assertEqual(sorted(d["meaning"]["delivery"]), ["accepted", "accepted_untracked", "not_recorded", "unknown"])
+        self.assertEqual(d["meaning"]["delivery"]["accepted"], "accepted by orca")
+        self.assertNotIn("more", d)
         self.assertNotIn(SECRET, json.dumps(d))
         self.assertIn("The words are not kept", d["note"])
 
     def test_an_answer_whose_message_id_is_not_known(self):
         server.ANSWERED.take("e1#1", ORCH, 7)
         d, m = self.mine()
-        self.assertEqual((d["answers"][0]["questionId"], d["answers"][0]["replies"]),
-                         (None, "not known: the sent list does not say which message carried this answer"))
+        self.assertEqual((d["answers"][0]["questionId"], d["answers"][0]["replies"]), (None, "no_letter"))
+        self.assertEqual(d["meaning"]["replies"]["no_letter"],
+                         "not known: the sent list does not say which message carried this answer")
         # a reservation alone is not a delivery
-        self.assertEqual(d["answers"][0]["delivery"], server.DELIVERY_SAYS[None])
-        self.assertIn("reserved", d["answers"][0]["delivery"])
+        self.assertEqual(d["answers"][0]["delivery"], "not_recorded")
+        self.assertEqual(d["meaning"]["delivery"]["not_recorded"], server.DELIVERY_SAYS[None])
+        self.assertIn("reserved", d["meaning"]["delivery"]["not_recorded"])
         self.assertIn("do not say that the answer was carried", d["note"])
         m.assert_not_called()
 
@@ -1717,11 +2091,17 @@ class MyAnswersTest(_Parts):
 
     def test_the_reservation_and_what_became_of_the_send_are_told_apart(self):
         import subprocess
+        again = {"accepted": ("was already carried from here at ", ": orca accepted it. A question",
+                              "that their answer was carried before."),
+                 "accepted_untracked": ("was already carried from here at ", "the reply cannot be followed from here",
+                                        "the reply is to be read in Orca"),
+                 "unknown": ("was handed to orca from here at ", "it is not known whether it arrived",
+                             "to look in Orca")}
         for send, status, says, qid in (
-                ({"messageId": QID}, "accepted", "accepted by orca", QID),
-                ({}, "accepted_untracked", "accepted by orca, but the reply cannot be followed from here", None),
-                (subprocess.TimeoutExpired(["orca"], 30), "unknown", server.DELIVERY_SAYS["unknown"], None),
-                (server.OrcaError("no clear answer", kind="unreadable"), "unknown", server.DELIVERY_SAYS["unknown"], None)):
+                ({"messageId": QID}, "accepted", "accepted", QID),
+                ({}, "accepted_untracked", "accepted_untracked", None),
+                (subprocess.TimeoutExpired(["orca"], 30), "unknown", "unknown", None),
+                (server.OrcaError("no clear answer", kind="unreadable"), "unknown", "unknown", None)):
             with self.subTest(status=status, send=type(send).__name__):
                 for f in (server.CFG.answered_file, server.Answered.made_file(), server.CFG.sent_file):
                     f.unlink(missing_ok=True)
@@ -1731,9 +2111,15 @@ class MyAnswersTest(_Parts):
                 self.assertEqual(steps, [("made", None), ("carried", None), ("outcome", status)])
                 d, _ = self.mine()
                 self.assertEqual((d["answers"][0]["delivery"], d["answers"][0]["questionId"]), (says, qid))
-                # the reservation holds whatever became of the send: no second answer
+                # the reservation holds whatever became of the send: no second answer, and the refusal says
+                # what my_answers says became of the first one
                 server.DEDUP = server.Dedup()
-                self.assertIn("was already carried from here", self.answer({"messageId": "msg_second0001"}))
+                out = self.answer({"messageId": "msg_second0001"})
+                self.assertTrue(out.startswith("Refused: "), out)
+                for part in again[status] + ("Nothing was sent. Do not try again",):
+                    self.assertIn(part, out, status)
+                self.assertEqual("already carried" in out, status != "unknown")     # never "carried" when unknown
+                self.assertEqual(len(_lines(server.CFG.answered_file)), 3)         # and nothing was added
 
     def test_a_send_that_certainly_did_not_happen_leaves_no_line(self):
         out = self.answer(server.OrcaError("orca did not accept the request (not_found)", code="not_found"))
@@ -1751,10 +2137,22 @@ class MyAnswersTest(_Parts):
         with mock.patch.object(server, "_append_line", side_effect=append):
             self.assertEqual(json.loads(self.answer({"messageId": QID}))["status"], "accepted")
         d, _ = self.mine()
-        self.assertEqual(d["answers"][0]["delivery"], "accepted by orca")       # (the sent list holds its id)
+        self.assertEqual(d["answers"][0]["delivery"], "accepted")       # (the sent list holds its id)
+        server.DEDUP = server.Dedup()
+        self.assertIn("was already carried from here at ", self.answer({"messageId": "msg_second0001"}))
         server.CFG.sent_file.unlink()
         d, _ = self.mine()
-        self.assertEqual(d["answers"][0]["delivery"], server.DELIVERY_SAYS[None])
+        self.assertEqual(d["answers"][0]["delivery"], "not_recorded")
+        # the second answer is refused with the same state: reserved, and not known whether it arrived
+        server.DEDUP = server.Dedup()
+        out = self.answer({"messageId": "msg_second0001"})
+        self.assertTrue(out.startswith("Refused: this question of item 7 (question e1#1) was reserved for a "
+                                       "carried answer from here at "), out)
+        for part in ("what became of that send was not written down", "it may or may not have arrived",
+                     "Nothing was sent. Do not try again", "to look in Orca"):
+            self.assertIn(part, out)
+        self.assertNotIn("already carried", out)
+        self.assertFalse(server.CFG.sent_file.exists())
 
     def test_an_outcome_line_that_cannot_be_one_makes_the_record_unreadable(self):
         self.carry()
@@ -1777,7 +2175,59 @@ class MyAnswersTest(_Parts):
         self.assertEqual(server.CFG.answered_file.read_text(encoding="utf-8"), before)
         self.assertEqual(len(self.mine()[0]["answers"]), 1)         # (and the record is still one that can be read)
         server.ANSWERED.outcome("e1#1", ORCH, 7, "unknown")
-        self.assertEqual(self.mine()[0]["answers"][0]["delivery"], server.DELIVERY_SAYS["unknown"])
+        self.assertEqual(self.mine()[0]["answers"][0]["delivery"], "unknown")
+
+    def test_fifty_answers_that_cannot_be_followed_fit_into_one_result(self):
+        for n in range(1, server.MY_ANSWERS_MAX + 1):
+            server.ANSWERED.take(f"e{n}#1", "Orchestrator-with-a-long-name", n)
+            server._remember_sent(f"msg_ans{n:07d}", H1, {"tool": "answer_item", "to": ORCH, "item": n,
+                                                           "key": f"e{n}#1", "untracked": "binding"})
+            server.ANSWERED.outcome(f"e{n}#1", ORCH, n, "accepted_untracked")
+        m = self.orca(_by_bot({}, inbox=[]))
+        out = _call("my_answers", server.do_my_answers)
+        self.assertLessEqual(len(out), server.OUTPUT_MAX + len(server.DATA_LINE) + 1)
+        d = _loads(out)
+        self.assertEqual((len(d["answers"]), d["total"]), (server.MY_ANSWERS_MAX, server.MY_ANSWERS_MAX))
+        self.assertNotIn("more", d)
+        self.assertNotIn("tooLong", d)
+        self.assertEqual({(a["delivery"], a["replies"]) for a in d["answers"]}, {("accepted_untracked", "not_followed")})
+        self.assertEqual([a["item"] for a in d["answers"]], list(range(server.MY_ANSWERS_MAX, 0, -1)))
+        # the long texts are there once, not once per line
+        self.assertEqual(out.count(server.NOT_FOLLOWED), 1)
+        self.assertEqual(out.count(server.DELIVERY_SAYS["accepted_untracked"]), 1)
+        _ = m
+
+    def test_more_answers_than_one_result_holds_are_counted_and_the_rest_can_be_asked_for(self):
+        many = server.MY_ANSWERS_MAX + 7
+        for n in range(1, many + 1):
+            self.carry(n, f"e{n}#1", f"msg_ans{n:07d}")
+        got, skip, calls = [], 0, 0
+        while True:
+            calls += 1
+            self.assertLess(calls, 10)
+            d, _ = self.mine(None, skip)
+            self.assertEqual(d["total"], many)
+            got += [a["item"] for a in d["answers"]]
+            if "more" not in d:
+                break
+            self.assertEqual((d["more"]["notShown"], d["more"]["next"]), (many - len(got), {"skip": len(got)}))
+            self.assertIn(f"my_answers(skip={len(got)})", d["more"]["nextSteps"])
+            skip = d["more"]["next"]["skip"]
+        self.assertEqual((calls, got), (2, list(range(many, 0, -1))))    # every line once, newest first
+        self.assertEqual(d["skipped"], server.MY_ANSWERS_MAX)
+        # lines too long for one result: whole lines are left out, counted, and come with the next call
+        with mock.patch.object(server, "OUTPUT_MAX", 6000):
+            d, _ = self.mine()
+            shown = len(d["answers"])
+            self.assertTrue(0 < shown < server.MY_ANSWERS_MAX)
+            self.assertEqual((d["more"]["notShown"], d["more"]["next"]["skip"]), (many - shown, shown))
+            d2, _ = self.mine(None, shown)
+            self.assertEqual(d2["answers"][0]["item"], many - shown)
+        for bad in (-1, True, "3", server.MY_ANSWERS_SKIP_MAX + 1):
+            self.orca(_by_bot({}))
+            self.assertTrue(_call("my_answers", server.do_my_answers, bad).startswith("Refused: "), bad)
+        d, _ = self.mine(None, many + 5)
+        self.assertEqual((d["answers"], d["total"]), ([], many))
 
     def test_an_answer_older_than_the_last_fifty_letters_still_finds_its_message(self):
         self.carry()
@@ -1794,7 +2244,8 @@ class MyAnswersTest(_Parts):
     def test_an_inbox_that_failed_is_not_zero_replies(self):
         self.carry()
         d, _ = self.mine(server.OrcaError("x", kind="unreadable"))
-        self.assertEqual(d["answers"][0]["replies"], server.INBOX_UNREAD)
+        self.assertEqual(d["answers"][0]["replies"], "inbox_unread")
+        self.assertEqual(d["meaning"]["replies"]["inbox_unread"], server.INBOX_UNREAD)
         self.assertTrue(d["errors"])
 
     def test_a_record_that_cannot_be_trusted_is_an_error_not_an_empty_list(self):
@@ -1809,6 +2260,135 @@ class MyAnswersTest(_Parts):
 
 
 # ---------------------------------------------------------------- the small records on their own
+
+class ReachTableAgainstCodeTest(_Parts):
+    """The table of what a tool reaches, returns and keeps, held against what the tools really return and
+    really write, with made-up subjects and bots. (That the three tables say the same is another test: three
+    tables that agree can still leave the same thing out.)"""
+
+    SUBJECT = "Look at C:/made-up/place/plan.txt"
+
+    def rows(self):
+        docs = AddedDocsTest("test_the_table_of_what_a_tool_reaches_is_the_same_in_the_three_documents")
+        out = {}
+        for name, head in (("README.md", docs.HEAD_EN), ("SECURITY.md", docs.HEAD_EN), ("README.ja.md", docs.HEAD_JA)):
+            out[name] = {tool: row for row in docs._reach_table(name, head)
+                         for tool in re.findall(r"`([a-z_]+)`", row[0])}
+        return out
+
+    def send(self, subject, bot):
+        ids = iter(f"msg_tbl{n:07d}" for n in range(len(server._load_sent(None)) + 1, 99))
+        calls = []
+
+        def orca(args):
+            calls.append(args[:2])
+            return {"messages": []} if args[:2] == ["orchestration", "inbox"] else {"messageId": next(ids)}
+        self.orca(orca)
+        server.DEDUP = server.Dedup()
+        out = _call("ask_orchestrator", server.do_ask_orchestrator, subject, "Body.", bot)
+        return (json.loads(out) if out.startswith("{") else out), calls
+
+    def test_a_held_request_returns_the_earlier_subject_and_the_table_says_so(self):
+        server.configure(config(check_pending_before_ask=True, bots=[ORCH, BOT_B], send_bots=[BOT_B]))
+        server._HELD.clear()
+        first, _ = self.send(self.SUBJECT, BOT_B)
+        self.assertEqual(first["status"], "accepted")
+        # what is kept: the fields the table names, and no other
+        (kept,) = _lines(server.CFG.sent_file)
+        self.assertEqual(sorted(kept), ["at", "handle", "id", "subject", "to", "tool"])
+        words = {"README.md": {"id": "id", "handle": "inbox", "at": "time", "tool": "tool", "to": "name of the bot",
+                               "subject": "subject"},
+                 "README.ja.md": {"id": "id", "handle": "受信箱", "at": "時刻", "tool": "道具", "to": "BOT の名前",
+                                  "subject": "題"}}
+        words["SECURITY.md"] = words["README.md"]
+        rows = self.rows()
+        for doc, names in words.items():
+            for field in kept:
+                self.assertIn(names[field], rows[doc]["ask_orchestrator"][4], (doc, field))
+        # what comes back when the next request is held: the subject of before, with its path, as it was
+        held, calls = self.send("Something else", BOT_B)
+        self.assertEqual((held["status"], calls), ("held", [["orchestration", "inbox"]]))
+        self.assertEqual(held["pending"], {"questionId": first["questionId"], "sentAt": kept["at"],
+                                           "subject": self.SUBJECT, "reply": "no reply yet"})
+        for doc, (returned, text) in {"README.md": ("the id, the time and the subject", "subject"),
+                                      "SECURITY.md": ("the id, the time and the subject", "subject"),
+                                      "README.ja.md": ("id・時刻・題", "題")}.items():
+            row = rows[doc]["ask_orchestrator"]
+            self.assertIn(returned, row[2], doc)
+            self.assertIn("check_pending_before_ask", row[2], doc)
+            self.assertIn("24", row[2], doc)
+            self.assertIn(text, row[3], doc)
+            self.assertNotIn(row[2], ("Nothing", "なし"), doc)
+            self.assertNotIn(row[3], ("Nothing", "なし"), doc)
+        # the bot left send_bots: the held result still names the request that went to it
+        server.configure(config(check_pending_before_ask=True, bots=[ORCH, BOT_B], send_bots=[]))
+        self.assertEqual([d["id"] for d in server._load_sent()], [first["questionId"]])
+        for doc, mark in (("README.md", "taken out of `send_bots`"), ("SECURITY.md", "taken out of `send_bots`"),
+                          ("README.ja.md", "`send_bots` から外した後でも")):
+            self.assertIn(mark, rows[doc]["ask_orchestrator"][2], doc)
+        # with the setting off no subject is kept and nothing of before is returned
+        server.CFG.sent_file.unlink()
+        server.configure(config(bots=[ORCH, BOT_B], send_bots=[BOT_B]))
+        self.send(self.SUBJECT, BOT_B)
+        again, calls = self.send("Something else", BOT_B)
+        self.assertEqual((again["status"], calls), ("accepted", [["orchestration", "send"]]))
+        self.assertNotIn("made-up", server.CFG.sent_file.read_text(encoding="utf-8"))
+        self.assertNotIn("pending", again)
+
+    def test_the_three_lists_of_bots_are_three_permissions_as_the_documents_say(self):
+        lists = {ORCH: [], BOT_B: [_item(11, "waiting", BOT_B)], BOT_C: []}
+        # in both lists: read and sent to
+        server.configure(config(bots=[ORCH, BOT_B], send_bots=[BOT_B]))
+        self.assertEqual(self.send("One", BOT_B)[0]["status"], "accepted")
+        # taken out of send_bots only: no request goes there, and it is still read
+        server.configure(config(bots=[ORCH, BOT_B], send_bots=[]))
+        out, calls = self.send("Two", BOT_B)
+        self.assertTrue(isinstance(out, str) and out.startswith("Refused: "), out)
+        self.assertEqual(calls, [])
+        m = self.orca(_by_bot(lists))
+        d = _loads(_call("list_needs_you", server.do_list_needs_you))
+        self.assertEqual([i["number"] for i in d["items"][BOT_B]], [11])
+        # taken out of bots only: it still gets requests, and nothing of it is read
+        server.configure(config(bots=[ORCH], send_bots=[BOT_B]))
+        self.assertEqual(self.send("Three", BOT_B)[0]["status"], "accepted")
+        m = self.orca(_by_bot(lists))
+        d = _loads(_call("list_needs_you", server.do_list_needs_you))
+        self.assertNotIn(BOT_B, d["items"])
+        self.assertFalse([c for c in m.call_args_list if BOT_B in c[0][0]])
+        self.assertTrue(_call("list_needs_you", server.do_list_needs_you, BOT_B).startswith("Refused: "))
+        docs = AddedDocsTest("_read")
+        for doc, parts in (("README.md", ("are three separate permissions", "Taking a bot out of one list leaves it in the other")),
+                           ("SECURITY.md", ("are three separate permissions", "Taking a bot out of one list leaves it in the other")),
+                           ("README.ja.md", ("3つの別々の許しです", "片方から外しても、もう片方には残ります"))):
+            for part in parts:
+                self.assertIn(part, docs._read(doc), (doc, part))
+
+    def test_the_other_cells_that_were_too_short_say_what_the_tools_do(self):
+        rows = self.rows()
+        # answer_ticket: the id of the ticket is kept in placed.jsonl
+        server.configure(config(enable_answer_ticket=True, ticket_answer_command=["tool", "--ticket={id}"]))
+        done = mock.Mock(returncode=0, stdout=b"", stderr=b"")
+        with mock.patch("subprocess.run", return_value=done):
+            out = json.loads(_call("answer_ticket", server.do_answer_ticket, "T-77", "Yes"))
+        self.assertEqual(out["status"], "done")
+        self.assertEqual([x["ids"] for x in _lines(server.CFG.placed_file)], [["T-77"]])
+        self.assertNotIn("Yes", server.CFG.placed_file.read_text(encoding="utf-8"))
+        # read_replies: the range; my_answers: not "all" in one result; progress: whose work
+        marks = {"README.md": {"answer_ticket": (4, "`placed.jsonl`: the id of the ticket"),
+                               "read_replies": (2, "also to the requests of the 24 hours before them, the newest 50"),
+                               "my_answers": (2, "50 in one result (the older ones with `skip`)"),
+                               "progress": (3, "all the work of that bot, not only what you asked for")},
+                 "README.ja.md": {"answer_ticket": (4, "`placed.jsonl`: 質問票の id"),
+                                  "read_replies": (2, "その前の24時間の頼みのうち新しい50通の分も"),
+                                  "my_answers": (2, "1回の結果に50件。古い分は `skip` で"),
+                                  "progress": (3, "その BOT の仕事の全部で、あなたの頼みの分とは限らない")}}
+        marks["SECURITY.md"] = marks["README.md"]
+        for doc, cells in marks.items():
+            for tool, (cell, text) in cells.items():
+                self.assertIn(text, rows[doc][tool][cell], (doc, tool))
+        self.assertEqual((server.SENT_KEEP, server.PENDING_KEEP, server.PENDING_HOURS, server.MY_ANSWERS_MAX),
+                         (50, 50, 24, 50))
+
 
 class AddedDocsTest(unittest.TestCase):
     """What the documents say about the parts added later, held against the code."""

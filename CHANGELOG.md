@@ -87,12 +87,37 @@ details under "Added to 0.3.0: by voice, progress, catching up".
   (`configured`, `possible`) and for the writes of the gate (`writeToolsOn`, `writesOpen`).
 - **`confirm_new=true`** lets through only the request that was held, and the check before a new request
   looks at every request of the last 24 hours.
+- **After the third review** (2026-12-13):
+  - `errors.log` and the exceptions of a failed command hold an error code only when it is one this server
+    knows, and no failure of a started command (not only a time-out) carries its arguments or its output.
+  - `catch_up` reads its mark before the lists and moves it only when it is still that mark; a long result
+    moves the mark only past what it lists (`moreChanges`), and `list_needs_you(only_new=true)` keeps what
+    it did not return as new (`moreNew`). An item that waits again when read by itself is not called gone.
+  - `read_replies(from_question, from_reply)` goes on where a result stopped, whether or not `heard.json`
+    could be written (`heardNotSaved`, `repliesWithoutId`).
+  - With `check_pending_before_ask`, `read_replies`, `wait_reply` and `progress` also know the requests of
+    the last 24 hours that are older than the last 50 letters, so the request a hold names can be looked
+    up. The same request again within 10 seconds is neither held nor sent (`repeated`), a confirmation is
+    used once, and a request that goes out although earlier ones have a reply says so (`earlierRequests`).
+  - **Changed:** a `state_dir` that is not a full path is read from the folder of the config file (before:
+    from the folder the process ran in). The keeper tells the server which state folder it read
+    (`--expect-state`).
+  - **Changed:** `my_answers` returns short words for `delivery` and `replies`, with `meaning` once, and
+    `total`, `more` and `skip` for more than one result holds.
+  - The second `answer_item` for one question is refused in the words of what became of the first send.
+  - `wait_reply` past its limit says that it did not look; it no longer says "no reply yet".
+  - `health` tells apart the Orca at the start, the Orca now, and why the gate closed its writes.
+    **Changed:** `orcaChangedSinceStart` now compares those two versions (`null` when one is unknown);
+    what it said before is `writesClosedAfterStart`.
+  - `answer_item(choice)` sends the label as long as the list shows it (600 characters; before: 200).
+  - `autostart\windows-task.ps1 -Uninstall` holds everything it is given against the registered task and
+    removes nothing that differs. The tests of that script no longer touch the Task Scheduler.
 - The README and SECURITY.md have one table that says, for each tool, which bots it reaches, what it
   returns from the record, which text of bots it passes on and what it keeps. `.gitignore` names every
   state file.
 - New optional arguments, which leave the result as it was when left out (`read_replies` and `wait_reply`
   note in `heard.json` which replies they returned, whatever the arguments): `list_needs_you(bot, only_new, limit, order)`,
-  `show_item(compare_a, compare_b, decision)`, `read_replies(only_unheard)`, `answer_item(choice)`,
+  `show_item(compare_a, compare_b, decision)`, `read_replies(only_unheard, from_question, from_reply)`, `answer_item(choice)`,
   `ask_orchestrator(preset, confirm_new)`.
 - **`answer_item(choice)`** adds one line to the message, `Choice: #<n> <label>`, between `Question:` and
   `Owner's words (as carried):`. Only when the call names a choice. A bot that reads the lines by their

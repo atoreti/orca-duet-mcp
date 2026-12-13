@@ -1466,6 +1466,38 @@ class WaitTest(_Base):
         self.assertIn("stopped waiting", out)
         self.assertEqual(ro.call_count, before)
 
+    def test_the_last_call_that_looks_and_the_first_that_does_not_say_different_things(self):
+        with mock.patch.object(server, "run_orca", return_value={"messages": []}) as ro:
+            for _ in range(server.WAIT_CALLS_MAX - 1):
+                self._run()
+            at_the_limit = json.loads(self._run())
+            looked = ro.call_count
+            past_it = json.loads(self._run())
+            self.assertEqual(ro.call_count, looked)                     # nothing was read
+        # the call at the limit looked, so it may say "no reply yet"
+        self.assertEqual(at_the_limit["status"], "not yet")
+        self.assertIn("No reply yet", at_the_limit["nextSteps"])
+        self.assertIn("This was the last call", at_the_limit["nextSteps"])
+        # the call past it did not look, and says that; it never says that there is no reply
+        self.assertEqual((past_it["status"], past_it["checked"]), ("stopped waiting", False))
+        self.assertIn("this call did not look for a reply: do not say that there is no reply", past_it["nextSteps"])
+        self.assertNotIn("No reply yet", past_it["nextSteps"])
+        self.assertIn("call read_replies", past_it["nextSteps"])
+
+    def test_past_the_limit_a_reply_that_cannot_be_followed_is_sent_to_orca_not_to_later(self):
+        qid = "msg_untracked01"
+        server._remember_sent(qid, H1, {"tool": "ask_orchestrator", "to": "Orchestrator", "untracked": "binding"})
+        server._wait_calls[qid] = server.WAIT_CALLS_MAX
+        with mock.patch.object(server, "run_orca", return_value={"messages": []}) as ro:
+            past_it = json.loads(self._run(qid))
+            ro.assert_not_called()
+        self.assertEqual((past_it["status"], past_it["checked"]), ("stopped waiting", False))
+        for part in ("cannot be followed from here", "Please look in Orca on your computer",
+                     "Do not call wait_reply again", "Do not send it again"):
+            self.assertIn(part, past_it["nextSteps"])
+        self.assertNotIn("No reply yet", past_it["nextSteps"])
+        self.assertNotIn("read_replies", past_it["nextSteps"])
+
     def test_ask_tells_next_steps(self):
         with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": H1}), \
                 mock.patch.object(server, "run_orca", return_value={"messageId": "msg_ask0000001"}):

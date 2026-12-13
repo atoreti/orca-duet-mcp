@@ -615,7 +615,18 @@ def load_config(path: str | os.PathLike | None = None, env: dict | None = None) 
     for name in _NAME_LIST_FIELDS:
         if name in values and not isinstance(values[name], list):
             raise ConfigError(f"{name} must be a list of names")
+    if isinstance(values.get("state_dir"), str) and values["state_dir"]:
+        values["state_dir"] = state_dir_of(values["state_dir"], cfg_path)
     return Config(**values)
+
+
+def state_dir_of(named: str, cfg_path) -> str:
+    """The state folder as a full path. A state_dir that is not a full path (in the config file or in
+    ORCA_DUET_STATE_DIR) is read from the folder of the config file, never from the folder the process
+    happens to run in: the server, `--check` and the keeper (autostart/keep_running.py, which holds the
+    same rule) are started in different folders and must use the same key and the same records."""
+    p = Path(named).expanduser()
+    return os.path.abspath(p if p.is_absolute() else Path(os.path.abspath(cfg_path)).parent / p)
 
 
 def settings_source(path: str | os.PathLike | None = None, env: dict | None = None) -> str:
@@ -924,6 +935,17 @@ class Dedup:
                 with self._lock:
                     self._leave(key, mine)
 
+    def recent(self, tool: str, args):
+        """The result of the same call when it ran less than `window` seconds ago, or None. Runs nothing."""
+        key = self.key(tool, args)
+        with self._lock:
+            seen = self._done.get(key)
+            if seen is None or self._clock() - seen[0] >= self.window:
+                return None
+        again = _Out(str(seen[1]))
+        again.ok, again.note = getattr(seen[1], "ok", True), "repeat_not_run"
+        return again
+
     def _leave(self, key: str, mine: list) -> None:
         """(under self._lock) One call less holds or waits for the lock; the last one takes it off the list."""
         mine[1] -= 1
@@ -1223,21 +1245,25 @@ ORCA_ERROR_TEXT = {
 UNKNOWN_ORCA_ERROR = "orca returned an error (the code is not one this server passes on)"
 
 
-_PLAIN_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,60}")
+# The codes this server knows. A code is a word orca chose, and a command could build one from what it was
+# given, so every other code is treated as "a code not known here": it is not shown, not written to
+# errors.log and not kept in the exception.
+KNOWN_CODES = frozenset(ORCA_ERROR_TEXT) | NOT_DONE_CODES | RUN_GONE_CODES
 
 
-def _orca_said_no(err) -> "OrcaError":
-    """orca answered {"ok": false}. Only a code from ORCA_ERROR_TEXT is shown; the rest stays local."""
+def _orca_said_no(err, carried: bool = False) -> "OrcaError":
+    """orca answered {"ok": false}. Only a code from ORCA_ERROR_TEXT is shown. With `carried` (the call
+    held a text of the caller) the exception holds nothing orca printed: its detail is its facts."""
     if not isinstance(err, dict):
         return OrcaError("orca returned an error (without an error object)", f"error is {type(err).__name__}",
                          facts="orca said it failed, without an error object")
     code = err.get("code")
-    public = ORCA_ERROR_TEXT.get(code) if isinstance(code, str) else None
-    plain = code if isinstance(code, str) and _PLAIN_CODE_RE.fullmatch(code) else "(not a plain word)"
-    return OrcaError(public or UNKNOWN_ORCA_ERROR,
-                     f"code: {str(code)[:200]!r}; message: {str(err.get('message'))[:800]!r}",
-                     code=code if isinstance(code, str) else "",
-                     facts=f"orca said it failed; code: {plain}; message: {len(str(err.get('message')))} characters")
+    known = code if isinstance(code, str) and code in KNOWN_CODES else ""
+    facts = (f"orca said it failed; code: {known or '(not one this server knows)'}; "
+             f"message: {len(str(err.get('message')))} characters")
+    return OrcaError(ORCA_ERROR_TEXT.get(known) or UNKNOWN_ORCA_ERROR,
+                     facts if carried else f"code: {str(code)[:200]!r}; message: {str(err.get('message'))[:800]!r}",
+                     code=known, facts=facts)
 
 
 def _redact(s: str) -> str:
@@ -1265,8 +1291,8 @@ def _log_error(tool: str, eid: str, detail: str) -> None:
 
 
 # The tools whose call carries a text of the caller to a command: a body, the owner's words, the values of
-# a line for the gate. When one of them fails, errors.log gets the kind of the failure, a code that is a
-# plain word, an exit code and lengths; never a text of the exception or of what the command printed.
+# a line for the gate. When one of them fails, errors.log gets the kind of the failure, a code only when
+# it is one this server knows (KNOWN_CODES), an exit code and lengths; never a text of the exception or of what the command printed.
 TEXT_TOOLS = frozenset({"ask_orchestrator", "answer_item", "answer_ticket", "orca_help", "orca_read",
                         "orca_write", "orca_write_confirm"})
 
@@ -1281,15 +1307,40 @@ def _error_detail(tool: str, e: BaseException) -> str:
             return f"{type(e).__name__}: {e.facts}"
         if isinstance(e, OSError):
             return f"{type(e).__name__}: errno {e.errno}"
-        return type(e).__name__
+        return getattr(e, "was", None) or type(e).__name__
     return getattr(e, "detail", None) or f"{type(e).__name__}: {e}"
 
 
-def _no_arguments(e: subprocess.TimeoutExpired, what: str) -> subprocess.TimeoutExpired:
-    """The same time-out without the argument list and without what the command had printed (Python keeps
-    both in the exception). `what` is a fixed phrase. The callers raise it after their handler has ended:
-    raised inside the handler, it would carry the first exception along as its __context__."""
-    return subprocess.TimeoutExpired(what, e.timeout)
+class CommandFailed(RuntimeError):
+    """Starting or waiting for a command raised something that is neither a time-out nor an error of the
+    operating system. `was` is the name of that exception's type; nothing else of it is kept."""
+
+    def __init__(self, was: str, what: str):
+        super().__init__(f"{was} while running {what}")
+        self.was = was
+
+
+_START_ERRORS = (FileNotFoundError, PermissionError, NotADirectoryError)
+
+
+def _no_arguments(e: Exception, what: str) -> Exception:
+    """The same failure without the argument list, without what the command had printed and without the
+    text of the exception (Python keeps the arguments in a time-out, the operating system puts paths into
+    its errors, and any other text may repeat what the command was given). `what` is a fixed phrase. A
+    time-out stays a time-out with its seconds, an error of the operating system keeps its type and its
+    number, anything else becomes CommandFailed with the name of its type. The callers raise the result
+    after their handler has ended: raised inside the handler, it would carry the first exception along as
+    its __context__."""
+    if isinstance(e, subprocess.TimeoutExpired):
+        return subprocess.TimeoutExpired(what, e.timeout)
+    if isinstance(e, OSError):
+        kind = next((c for c in _START_ERRORS if isinstance(e, c)), OSError)
+        number = e.errno if isinstance(e.errno, int) else 0
+        made = kind(number, f"the operating system refused ({what})")
+        # (OSError(number, text) picks a subclass by the number; the type of the first one is what counts)
+        return made if isinstance(made, kind) and (kind is not OSError or not isinstance(made, _START_ERRORS)) \
+            else kind(0, f"the operating system refused ({what})")
+    return CommandFailed(type(e).__name__, what)
 
 
 def public_error(tool: str, e: BaseException) -> str:
@@ -1304,7 +1355,7 @@ def public_error(tool: str, e: BaseException) -> str:
     elif isinstance(e, FileNotFoundError):
         public = "the orca command could not be started (check orca_exe)"
     else:
-        public = f"unexpected error ({type(e).__name__})"
+        public = f"unexpected error ({getattr(e, 'was', None) or type(e).__name__})"
     return _redact(f"{public} [error id {eid}; details in errors.log on the server's computer]")
 
 
@@ -1376,7 +1427,9 @@ CARD_READ_LIMIT = "5"
 _EVENT_ID_RE = re.compile(r"e[0-9]{1,12}")
 # One question of an item: the event that asked, and which question of that event (from 1).
 _QUESTION_KEY_RE = re.compile(r"e[0-9]{1,12}#[1-9][0-9]?")
-ANSWER_BODY_MAX = len(CARRIED_ITEM_LINE) + 300 + 30 + 600 + 230 + 40 + WORDS_MAX
+CHOICE_LABEL_MAX = 600      # as long as the label of a choice is passed on (see _summ_reply): what is sent as
+#                             the name of the choice is then the very label that was shown and read back
+ANSWER_BODY_MAX = len(CARRIED_ITEM_LINE) + 300 + 30 + 600 + (CHOICE_LABEL_MAX + 30) + 40 + WORDS_MAX
 
 
 def ai_head() -> str:
@@ -1444,7 +1497,7 @@ def build_answer(bot: str, number: int, title, question, words: str, question_ke
         if has_carried_mark(label):
             raise Refused("the choice of that item holds the mark of a carried answer, so the answer is not "
                           "carried from here. Nothing was sent. Tell the user to answer in Orca")
-        lines.append(f"Choice: #{int(n)} {one_line(label, 200)}")
+        lines.append(f"Choice: #{int(n)} {one_line(label, CHOICE_LABEL_MAX)}")
     body = "\n".join(lines + ["Owner's words (as carried):", words])
     return ["orchestration", "send", "--to", f"bot:{bot}", "--type", "question", "--item", str(number),
             "--subject", answer_subject(number), "--body", body, "--json"]
@@ -1596,11 +1649,14 @@ def run_orca(args: list[str]) -> dict:
             timeout=TIMEOUT_SEC, shell=False, env=_clean_env(),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except subprocess.TimeoutExpired as e:
+    except Exception as e:  # noqa: BLE001
         # (the first two arguments of every allowed shape are fixed command words)
         late = _no_arguments(e, "orca " + " ".join(args[:2]))
     if late is not None:
         raise late
+    # A send holds a text of the caller (a body, the owner's words), and what orca prints may repeat it:
+    # then the exception holds lengths and fixed words only, also in `detail`.
+    carried = args[:2] == ["orchestration", "send"]
     try:
         data = json.loads(p.stdout)
     except (ValueError, RecursionError):
@@ -1608,25 +1664,28 @@ def run_orca(args: list[str]) -> dict:
         # orca has run by now, so this must end as "unreadable", never as an error that looks like "not run".
         data = None
     if not isinstance(data, dict):
+        facts = (f"unreadable output; exit {p.returncode}; stdout: {len(p.stdout)} characters; "
+                 f"stderr: {len(p.stderr)} characters")
         raise OrcaError(f"could not read orca's output (exit code {p.returncode})",
+                        facts if carried else
                         f"exit {p.returncode}; stdout: {p.stdout[:500]!r}; stderr: {p.stderr[:500]!r}",
-                        kind="unreadable",
-                        facts=f"unreadable output; exit {p.returncode}; stdout: {len(p.stdout)} characters; "
-                              f"stderr: {len(p.stderr)} characters")
+                        kind="unreadable", facts=facts)
     ok = data.get("ok")
     if ok is not True and ok is not False:
         # Only a plain true or false counts. Anything else (no "ok" at all, a word, a number) does not say
         # whether orca did what it was asked, so it is neither treated as a success nor as a failure.
+        facts = (f"the answer did not say whether it worked; exit {p.returncode}; ok is "
+                 f"{type(ok).__name__}; {len(data)} keys")
         raise OrcaError("orca's answer did not say whether it worked",
+                        facts if carried else
                         f"exit {p.returncode}; ok is {type(ok).__name__}; keys of the answer: {sorted(data)}",
-                        kind="unreadable",
-                        facts=f"the answer did not say whether it worked; exit {p.returncode}; ok is "
-                              f"{type(ok).__name__}; {len(data)} keys")
+                        kind="unreadable", facts=facts)
     if ok is False:
-        raise _orca_said_no(data.get("error"))
+        raise _orca_said_no(data.get("error"), carried)
     result = data.get("result")
     if not isinstance(result, dict):
-        raise _shape("no result", f"result is {type(result).__name__}; keys of the answer: {sorted(data)}")
+        raise _shape("no result", f"result is {type(result).__name__}; {len(data)} keys" if carried else
+                     f"result is {type(result).__name__}; keys of the answer: {sorted(data)}")
     return result
 
 
@@ -1986,26 +2045,39 @@ def _cards() -> tuple[list, list, bool, list]:
     return cards, other, bool(rest) or cut, errors
 
 
-def _new_since(now: str, ids: dict, only_bot: str = "") -> dict | None:
+def _new_since(now: str, ids: dict, only_bot: str = "", save: bool = True) -> dict | None:
     """What is in this list and was not in the list before it (kept in seen.json), by id. None for the first
     list, and when the file of the list before cannot be read. The file is replaced with this list.
     With `only_bot` the list holds the items of that bot alone: what the list before knew of the other bots,
     and of cards and tickets, is kept as it was, and a first list of this kind is not written at all (the
     next full list is then still the first one)."""
-    before = None
-    try:
-        data = json.loads(CFG.seen_file.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("ids"), dict) and isinstance(data.get("at"), str):
-            before = data
-    except (OSError, ValueError):
-        pass
-    keep = ids
+    before = _seen_before()
+    if before is None:
+        if not only_bot and save:
+            _seen_save(now, ids)
+        return None
+    out = {"since": before["at"]}
+    for kind, now_ids in ids.items():
+        old = before["ids"].get(kind)
+        old = set(x for x in old if isinstance(x, str)) if isinstance(old, list) else set()
+        out[kind] = [i for i in now_ids if i not in old]
+    if save:
+        _seen_save(now, ids, only_bot, before)
+    return out
+
+
+def _seen_save(now: str, ids: dict, only_bot: str = "", before=None, not_shown=()) -> None:
+    """Replace the list before (seen.json) with this one. `not_shown`: items that are new and were not
+    returned (only_new with a result that was cut): they are left out, so they are new again next time."""
+    keep = {k: list(v) for k, v in ids.items()}
     if only_bot:
         if before is None:
-            return None
+            return
         keep = {k: [x for x in v if isinstance(x, str)] for k, v in before["ids"].items() if isinstance(v, list)}
         keep["items"] = ([x for x in keep.get("items", []) if x.rsplit("#", 1)[0] != only_bot]
                          + list(ids.get("items", [])))
+    drop = set(not_shown)
+    keep["items"] = [x for x in keep.get("items", []) if x not in drop]
     try:
         CFG.state_path.mkdir(parents=True, exist_ok=True)
         tmp = CFG.seen_file.with_name(f"{CFG.seen_file.name}.{secrets.token_hex(4)}.tmp")
@@ -2013,14 +2085,20 @@ def _new_since(now: str, ids: dict, only_bot: str = "") -> dict | None:
         os.replace(tmp, CFG.seen_file)
     except OSError:
         pass
-    if before is None:
-        return None
-    out = {"since": before["at"]}
-    for kind, now_ids in ids.items():
-        old = before["ids"].get(kind)
-        old = set(x for x in old if isinstance(x, str)) if isinstance(old, list) else set()
-        out[kind] = [i for i in now_ids if i not in old]
-    return out
+
+
+def _seen_before():
+    try:
+        data = json.loads(CFG.seen_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("ids"), dict) and isinstance(data.get("at"), str):
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+MORE_NEW = ("Not every new item fitted into this result. The ones that are not here stay new: call "
+            "list_needs_you(only_new=true) again to get them, until \"moreNew\" is gone.")
 
 
 LIST_ORDERS = ("", "newest", "oldest")
@@ -2101,7 +2179,10 @@ def do_list_needs_you(bot: str = "", only_new: bool = False, limit: int = 0, ord
         except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
             out["tickets"] = {"error": public_error("list_needs_you", e)}
             failed += 1
-    out["newSince"] = _new_since(now, ids, bot)
+    # With only_new the list before is replaced after the result was fitted (see the end): an item that is
+    # new and did not get into the result must stay new.
+    seen_before = _seen_before()
+    out["newSince"] = _new_since(now, ids, bot, save=not only_new)
     new_ids = None if out["newSince"] is None else set(out["newSince"].get("items", []))
     marks = extras.snooze_load(CFG.snoozed_file, _local_now()) if CFG.enable_snooze else {}
     snoozed: dict = {}
@@ -2146,7 +2227,19 @@ def do_list_needs_you(bot: str = "", only_new: bool = False, limit: int = 0, ord
     parts = {f"items of {b}": found for b, found in items.items() if isinstance(found, list)}
     parts.update({f"snoozed of {b}": found for b, found in snoozed.items()})
     parts.update({name: out[name] for name in ("cards", "waitingOther", "tickets") if isinstance(out.get(name), list)})
+    if only_new:
+        out["moreNew"] = {"count": 10 ** 6, "nextSteps": MORE_NEW}      # (room for it is kept while fitting)
     _shrink(out, parts)
+    if only_new:
+        returned = {f"{b}#{one['number']}" for found in (items, snoozed) for b, rows in found.items()
+                    if isinstance(rows, list) for one in rows}
+        left = [i for i in ids["items"] if (new_ids is None or i in new_ids) and i not in returned]
+        if left:
+            out["moreNew"]["count"] = len(left)
+        else:
+            del out["moreNew"]
+        if seen_before is not None or not bot:
+            _seen_save(now, ids, bot, seen_before, left)
     return _out(out, ok=not failed, note="list_failed" if failed else "")
 
 
@@ -2198,10 +2291,19 @@ def do_show_item(bot: str, number, compare_a: int = 0, compare_b: int = 0, decis
     return _fit(shown)
 
 
+PENDING_HOURS = 24
+PENDING_KEEP = 50       # requests older than the last SENT_KEEP letters that are still looked at (see _load_sent)
+
+
 def _load_sent(keep: "int | None" = SENT_KEEP) -> list[dict]:
     """What was sent, oldest first: the last `keep` of them, or all with keep=None. A line of the file ends
     with "\n" and with nothing else: a subject may hold a character that str.splitlines() takes for the end
-    of a line (U+2028, U+2029, U+0085), and json.dumps(ensure_ascii=False) writes those as they are."""
+    of a line (U+2028, U+2029, U+0085), and json.dumps(ensure_ascii=False) writes those as they are.
+
+    With check_pending_before_ask, the list also holds the requests of ask_orchestrator of the last
+    PENDING_HOURS hours that are older than the last `keep` letters (the newest PENDING_KEEP of them): a
+    request that a held result names can then be looked up with read_replies, wait_reply and progress. The
+    hold itself looks at this very list, so it never names a request those tools do not know."""
     sf = CFG.sent_file
     if not sf.exists():
         return []
@@ -2214,7 +2316,16 @@ def _load_sent(keep: "int | None" = SENT_KEEP) -> list[dict]:
         if (isinstance(d, dict) and _MSG_ID_RE.fullmatch(str(d.get("id", "")))
                 and _is_inbox(str(d.get("handle", "")))):
             out.append(d)
-    return out if keep is None else out[-keep:]
+    if keep is None:
+        return out
+    older = []
+    if CFG.check_pending_before_ask and len(out) > keep:
+        now, limit = _local_now(), _dt.timedelta(hours=PENDING_HOURS)
+        for d in out[:-keep]:
+            at = extras.parse_time(d.get("at"))
+            if d.get("tool") == "ask_orchestrator" and at is not None and now - at <= limit:
+                older.append(d)
+    return older[-PENDING_KEEP:] + out[-keep:]
 
 
 NOT_FOLLOWED = ("cannot be followed: right after this was sent, the terminal of this server was not bound to "
@@ -2330,42 +2441,77 @@ def _collect_replies(sent: list[dict], handles=None) -> tuple[dict, list, set]:
 INBOX_UNREAD = "could not check: reading the Orca inbox failed (this does not mean there is no reply)"
 
 
-def _mark_heard(replies) -> None:
+def _mark_heard(replies) -> bool:
     """Remember that these replies were returned to Claude (heard.json; ids only). Orca's own "read" mark is
-    not touched. A record that cannot be written never stops a call."""
+    not touched. A record that cannot be written never stops a call: False says that it was not written."""
     try:
         with _STATE_FILES_LOCK:
             extras.heard_add(CFG.heard_file, [r.get("replyId") for r in replies if isinstance(r, dict)])
     except OSError:
-        pass
+        return False
+    return True
 
 
 MORE_REPLIES = ("Not every reply fitted into this result. The replies that are not here were not marked as "
-                "returned: call read_replies(only_unheard=true) again to get them, until \"more\" is gone.")
+                "returned. To get them, call read_replies again with from_question and from_reply as \"next\" "
+                "says and with only_unheard as in this call, until \"more\" is gone.")
+HEARD_NOT_SAVED = ("The record of the replies that were returned (heard.json) could not be written. "
+                   "read_replies(only_unheard=true) will therefore return these replies again. To go on after "
+                   "them, use from_question and from_reply as \"more\" says, not only_unheard alone. Tell "
+                   "the user that the state folder of the server could not be written.")
+REPLIES_WITHOUT_ID = ("Orca gave these replies no id, so this server cannot remember that it returned them: "
+                      "read_replies(only_unheard=true) lists them every time.")
+FROM_REPLY_MAX = 100000
 
 
-def _take_replies(res: dict, rows: list, key: str = "questions") -> list:
+def _return_replies(res: dict, rows: list, key: str = "questions", only_unheard: bool = False) -> None:
+    """_take_replies, then the mark for what was returned. When the mark could not be written, or a reply
+    has no id to mark, the result says so (room for both is kept while filling)."""
+    res["heardNotSaved"] = HEARD_NOT_SAVED
+    res["repliesWithoutId"] = {"count": 10 ** 6, "note": REPLIES_WITHOUT_ID}
+    taken = _take_replies(res, rows, key, only_unheard)
+    saved = _mark_heard(taken)
+    without = sum(1 for r in taken if not r.get("replyId"))
+    if saved:
+        del res["heardNotSaved"]
+    if without:
+        res["repliesWithoutId"]["count"] = without
+    else:
+        del res["repliesWithoutId"]
+
+
+def _take_replies(res: dict, rows: list, key: str = "questions", only_unheard: bool = False) -> list:
     """Fill res[key] with as many of `rows` as fit, in their order, and return the replies that were put in:
     only those are marked as returned. A row is (the head of a question, its replies or a text that says
-    why there are none). What did not fit is counted under res["more"]; nothing is cut in the middle,
-    except a single reply that is too long for a result by itself (its body is shortened, "bodyCut")."""
+    why there are none[, where each of these replies stands among all replies of its question]). What did
+    not fit is counted under res["more"], and "next" there names the first reply that is not here: the
+    question, and the place of the reply among the replies of that question. That place does not depend on
+    what was marked as returned. Nothing is cut in the middle, except a single reply that is too long for a
+    result by itself (its body is shortened, "bodyCut")."""
     out: list = []
     res[key] = out
-    more = {"questions": 10 ** 6, "replies": 10 ** 6, "nextSteps": MORE_REPLIES}
+    more = {"questions": 10 ** 6, "replies": 10 ** 6,
+            "next": {"from_question": "x" * 64, "from_reply": FROM_REPLY_MAX}, "nextSteps": MORE_REPLIES}
     res["more"] = more                          # (room for it is kept while filling)
     taken: list = []
     left_q = left_r = 0
     full = False
-    for head, found in rows:
+    first_left = None                           # (the question, the place) of the first reply that is not here
+    for row in rows:
+        head, found = row[0], row[1]
+        places = row[2] if len(row) > 2 else list(range(len(found))) if isinstance(found, list) else []
         if full:
             left_q += 1
             left_r += len(found) if isinstance(found, list) else 0
+            if first_left is None:
+                first_left = (head.get("questionId"), places[0] if places else 0)
             continue
         if not isinstance(found, list):
             out.append({**head, "replies": found})
             if not _fits(res):
                 out.pop()
                 full, left_q = True, left_q + 1
+                first_left = (head.get("questionId"), 0)
             continue
         entry = {**head, "replies": [], "moreReplies": 10 ** 6}
         out.append(entry)
@@ -2384,6 +2530,8 @@ def _take_replies(res: dict, rows: list, key: str = "questions") -> list:
                 taken.append(r)
                 n += 1
             full, left_r = True, left_r + len(found) - n
+            if n < len(found):
+                first_left = (head.get("questionId"), places[n])
             break
         rest = len(found) - len(entry["replies"])
         if not entry["replies"]:
@@ -2393,30 +2541,58 @@ def _take_replies(res: dict, rows: list, key: str = "questions") -> list:
             entry["moreReplies"] = rest
         else:
             del entry["moreReplies"]
-    if left_q or left_r:
+    if (left_q or left_r) and first_left is not None and first_left[0]:
         more["questions"], more["replies"] = left_q, left_r
+        more["next"] = {"from_question": first_left[0], "from_reply": first_left[1]}
+        more["nextSteps"] = (MORE_REPLIES + f" The next call: read_replies(only_unheard="
+                             f"{'true' if only_unheard else 'false'}, from_question=\"{first_left[0]}\", "
+                             f"from_reply={first_left[1]}).")
+    elif left_q or left_r:
+        more["questions"], more["replies"] = left_q, left_r
+        del more["next"]
     else:
         del res["more"]
     return taken
 
 
-def do_read_replies(only_unheard: bool = False) -> str:
+def do_read_replies(only_unheard: bool = False, from_question: str = "", from_reply: int = 0) -> str:
     """The replies to what was sent. With only_unheard, only the replies no earlier read_replies or
     wait_reply returned (and the questions that have such a reply). A result holds what fits; only the
-    replies that are in it are marked as returned."""
+    replies that are in it are marked as returned. `from_question` and `from_reply` go on where a result
+    that did not hold everything stopped ("more" names them): the list starts at that question, and at
+    that reply of it. They do not depend on the record of what was returned."""
     if not isinstance(only_unheard, bool):
         raise Refused("only_unheard must be true or false")
+    if not isinstance(from_question, str) or (from_question and not _MSG_ID_RE.fullmatch(from_question)):
+        raise Refused("from_question must be empty or a question id (take it from \"more\" of the result before)")
+    if isinstance(from_reply, bool) or not isinstance(from_reply, int) or not 0 <= from_reply <= FROM_REPLY_MAX:
+        raise Refused(f"from_reply must be a number from 0 to {FROM_REPLY_MAX}")
+    if from_reply and not from_question:
+        raise Refused("from_reply needs from_question (take both from \"more\" of the result before)")
     sent = _load_sent()
     if not sent:
         return _fit({"questions": [], "note": "no questions have been sent from this server yet"})
+    order = list(reversed(sent))
+    if from_question:
+        at = next((n for n, d in enumerate(order) if d["id"] == from_question), None)
+        if at is None:
+            raise Refused("from_question is not one of the questions this list holds (take it from \"more\" "
+                          "of the result before, or call read_replies without it)")
+        order = order[at:]
     replies, errors, unread = _collect_replies(sent)
+
+    def start(d) -> int:
+        return from_reply if d["id"] == from_question else 0
+
     if only_unheard:
         heard = set(extras.heard_load(CFG.heard_file))
         rows = []
-        for d in reversed(sent):
-            fresh = [r for r in replies[d["id"]] if r.get("replyId") not in heard]
+        for d in order:
+            fresh = [(n, r) for n, r in enumerate(replies[d["id"]])
+                     if n >= start(d) and not (r.get("replyId") and r.get("replyId") in heard)]
             if fresh:
-                rows.append(({"questionId": d["id"], "sentAt": d.get("at")}, fresh))
+                rows.append(({"questionId": d["id"], "sentAt": d.get("at")}, [r for _, r in fresh],
+                             [n for n, _ in fresh]))
         res = {"questions": [], "onlyUnheard": True,
                "withoutReply": sum(1 for d in sent if not replies[d["id"]] and d["handle"] not in unread
                                    and not _not_followed(d)),
@@ -2424,14 +2600,21 @@ def do_read_replies(only_unheard: bool = False) -> str:
                "cannotFollow": sum(1 for d in sent if not replies[d["id"]] and d["handle"] not in unread
                                    and _not_followed(d))}
     else:
-        rows = [({"questionId": d["id"], "sentAt": d.get("at")},
-                 replies[d["id"]] or (INBOX_UNREAD if d["handle"] in unread else
-                                      NOT_FOLLOWED if _not_followed(d) else "no reply yet"))
-                for d in reversed(sent)]
+        rows = []
+        for d in order:
+            found = replies[d["id"]]
+            if found and start(d) >= len(found):
+                continue                        # every reply of the question the call goes on from was returned
+            rows.append(({"questionId": d["id"], "sentAt": d.get("at")},
+                         found[start(d):] or (INBOX_UNREAD if d["handle"] in unread else
+                                              NOT_FOLLOWED if _not_followed(d) else "no reply yet"),
+                         list(range(start(d), len(found)))))
         res = {"questions": []}
+    if from_question:
+        res["from"] = {"question": from_question, "reply": from_reply}
     if errors:
         res["errors"] = errors
-    _mark_heard(_take_replies(res, rows))
+    _return_replies(res, rows, only_unheard=only_unheard)
     return _out(res, ok=not unread, note="inbox_failed" if unread else "")
 
 
@@ -2584,7 +2767,8 @@ def _flag_names(args: list) -> list:
     return [a for a in args if a.startswith("--")]
 
 
-def _send(tool: str, to: str, args: list, inbox: str, more: dict | None = None) -> "_Out | str":
+def _send(tool: str, to: str, args: list, inbox: str, more: dict | None = None,
+          said: dict | None = None) -> "_Out | str":
     """Run one `orca orchestration send` and say what happened. Three outcomes once orca has been started:
     accepted and the reply can be followed ("accepted"), accepted but the reply cannot be followed
     ("accepted_untracked"), or not known ("unknown"). The send is counted before orca is started and the
@@ -2640,36 +2824,41 @@ def _send(tool: str, to: str, args: list, inbox: str, more: dict | None = None) 
         return _send_untracked(to, qid, "the terminal of this server was not bound to its Run right after "
                                "the send, so the reply may arrive somewhere else", "untracked_binding")
     return _fit({
-        "sent": True, "status": "accepted", "to": f"bot:{to}", "questionId": qid,
+        "sent": True, "status": "accepted", "to": f"bot:{to}", "questionId": qid, **(said or {}),
         "nextSteps": (f"1) Tell the user in one sentence: \"Sent to {to} (question id {qid}). "
                       f"Waiting for the reply.\" "
                       f"2) Right after that, call wait_reply(question_id=\"{qid}\"). Do not wait for the user."),
     })
 
 
-PENDING_HOURS = 24
+EARLIER_REPLIED = ("Earlier requests to this bot in the last 24 hours have a reply, so this one was not held. "
+                   "A reply is not the end of the work: a bot may answer that it has started. Whether the "
+                   "earlier work is finished cannot be told from here; say so if the user asks, and do not "
+                   "say that it is done.")
 
 
-def _pending_ask(to: str):
-    """With check_pending_before_ask: the result that holds a new request back, when a request this server
-    sent to the same bot in the last PENDING_HOURS hours has no reply yet (or its inbox could not be read).
-    None when there is no such request. Reads the inbox only; sends, withdraws and merges nothing."""
+def _pending_ask(to: str) -> tuple:
+    """With check_pending_before_ask: (the result that holds a new request back, 0) when a request this
+    server sent to the same bot in the last PENDING_HOURS hours has no reply yet (or its inbox could not be
+    read). (None, how many such requests have a reply) when none is open: a reply says that the bot
+    answered, not that the work is done, and a request of ask_orchestrator belongs to no item whose state
+    could be looked at. Reads the inbox only; sends, withdraws and merges nothing."""
     now = _local_now()
-    everything = _load_sent(None)       # the whole list: the last SENT_KEEP lines may all be for other bots
+    # (the list the other tools look at: the last SENT_KEEP lines may all be for other bots, and the
+    # requests of the last PENDING_HOURS hours before them are in it too)
+    sent = _load_sent()
     mine = []
-    for d in everything:
+    for d in sent:
         at = extras.parse_time(d.get("at"))
         if (d.get("tool") == "ask_orchestrator" and d.get("to") == to and at is not None
                 and now - at <= _dt.timedelta(hours=PENDING_HOURS)):
             mine.append(d)
     if not mine:
-        return None
-    ids = {d["id"] for d in mine}
-    sent = [d for n, d in enumerate(everything) if n >= len(everything) - SENT_KEEP or d["id"] in ids]
+        return None, 0
     replies, _errors, unread = _collect_replies(sent, {d["handle"] for d in mine})
     open_ones = [d for d in mine if d["handle"] in unread or not replies[d["id"]]]
     if not open_ones:
-        return None
+        return None, len(mine)
     newest = open_ones[-1]
     unknown = newest["handle"] in unread
     lost = not unknown and _not_followed(newest)
@@ -2692,7 +2881,7 @@ def _pending_ask(to: str):
                       f"arguments and confirm_new=true (confirm_new passes only the very request that was "
                       f"held: other words or another bot are held again). Do not withdraw, merge or send "
                       f"anything by yourself."),
-    }, ok=True, note="held")
+    }, ok=True, note="held"), 0
 
 
 # The requests that were held back (a digest of the arguments -> when), so that confirm_new=true lets through
@@ -2746,21 +2935,51 @@ def do_ask_orchestrator(subject: str = "", body: str = "", bot: str = "", chat: 
     args = build_send(subject, body, bot, chat, kind)       # refuses bad input before anything else
     to = args[3][4:]
     more = {}
+    said = None
     if CFG.check_pending_before_ask:
         more["subject"] = args[args.index("--subject") + 1]
         digest = Dedup.key("held", args)
-        if not (confirm_new and _was_held(digest)):
-            held = _pending_ask(to)
+        # The order is the same for every call: 1) the same call that ran a moment ago gets that result,
+        # whatever confirm_new says: it is not a new request, so it is neither held nor does it use up a
+        # confirmation; 2) a confirmation is used up the moment it lets a request through; 3) otherwise
+        # the earlier requests are looked at.
+        earlier = DEDUP.recent("ask_orchestrator", args)
+        if earlier is not None:
+            _was_held(digest, forget=True)
+            return _repeated(earlier)
+        if not (confirm_new and _was_held(digest, forget=True)):
+            held, replied = _pending_ask(to)
             if held is not None:
                 _note_held(digest)
                 return held
+            if replied:
+                said = {"earlierRequests": {"withReply": replied, "note": EARLIER_REPLIED}}
+    ran = []
 
     def go():
-        out = _send("ask_orchestrator", to, args, reply_inbox(), more)
-        if CFG.check_pending_before_ask:
-            _was_held(digest, forget=True)      # it went out (or may have): the next one is looked at afresh
+        ran.append(True)
+        return _send("ask_orchestrator", to, args, reply_inbox(), more, said)
+    out = DEDUP.run("ask_orchestrator", args, go)
+    return out if ran else _repeated(out)
+
+
+REPEATED = (f"The same request was sent from here less than {int(DEDUP_SEC)} seconds ago. This is the result "
+            f"of that send: no second letter went out, and nothing was held.")
+
+
+def _repeated(out) -> "_Out":
+    """The result of an earlier, equal call, with a line that says so."""
+    try:
+        d = json.loads(str(out))
+    except ValueError:
         return out
-    return DEDUP.run("ask_orchestrator", args, go)
+    if not isinstance(d, dict):
+        return out
+    steps = d.pop("nextSteps", None)
+    d["repeated"] = REPEATED
+    if steps is not None:
+        d["nextSteps"] = steps
+    return _out(d, ok=getattr(out, "ok", True), note="repeat_not_run")
 
 
 def _open_question(bot: str, number) -> tuple[dict, dict]:
@@ -2903,10 +3122,7 @@ class Answered:
                               "the server (README, \"The record of carried answers\"). "
                               + public_error("answer_item", e)) from e
             if before is not None:
-                raise Refused(f"an answer to this question of item {number} (question {key}) was "
-                              f"already carried from here at {before.get('at')}. A question gets one carried "
-                              f"answer. Nothing was sent. Do not try again; tell the user, and if the answer "
-                              f"must change, they answer in Orca")
+                raise Refused(_already_taken(before, key, number))
             try:
                 self._write("carried", key, bot, number)
             except OSError as e:
@@ -2938,6 +3154,51 @@ DELIVERY_SAYS = {
     None: ("not recorded: this line only says that the question was reserved for one answer, so that it is "
            "not sent twice; whether the message arrived was not written down"),
 }
+NOT_RECORDED = "not_recorded"       # the word my_answers uses for a reservation without an outcome (None above)
+
+
+def _answer_letter(key, number, sent=None):
+    """The line of the sent list for the answer to that question, or None."""
+    for d in reversed(_load_sent(None) if sent is None else sent):
+        if d.get("tool") == "answer_item" and d.get("key") == key and d.get("item") == number:
+            return d
+    return None
+
+
+def _delivery_of(line: dict, letter) -> "str | None":
+    """What became of the send of a reserved question: the outcome written with the reservation, or, for a
+    line without one, what the sent list says (it holds the id of a message orca accepted). None: nothing
+    says it."""
+    delivery = line.get("delivery")
+    if delivery is None and letter is not None:
+        delivery = "accepted_untracked" if _not_followed(letter) else "accepted"
+    return delivery
+
+
+def _already_taken(line: dict, key: str, number) -> str:
+    """Why a question that is reserved gets no second answer, in the words of what the record says became
+    of the first one. A send that may not have arrived is never called "carried"."""
+    try:
+        letter = _answer_letter(line.get("key"), line.get("item"))
+    except OSError:
+        letter = None
+    at, what = line.get("at"), f"this question of item {number} (question {key})"
+    said = {
+        "accepted": (f"an answer to {what} was already carried from here at {at}: orca accepted it",
+                     "that their answer was carried before"),
+        "accepted_untracked": (f"an answer to {what} was already carried from here at {at}: orca accepted it, "
+                               f"but the reply cannot be followed from here",
+                               "that their answer was carried before and that the reply is to be read in Orca"),
+        "unknown": (f"an answer to {what} was handed to orca from here at {at}, and it is not known whether "
+                    f"it arrived: orca gave no clear answer then. It is not sent a second time from here, "
+                    f"because the first one may have arrived",
+                    "that it is not known whether their earlier answer arrived, and to look in Orca"),
+        None: (f"{what} was reserved for a carried answer from here at {at}, and what became of that send was "
+               f"not written down: it may or may not have arrived. It is not sent a second time from here",
+               "that it is not recorded whether their earlier answer arrived, and to look in Orca"),
+    }[_delivery_of(line, letter)]
+    return (f"{said[0]}. A question gets one carried answer. Nothing was sent. Do not try again; tell the user "
+            f"{said[1]}. If the answer must change, or did not arrive, they answer in Orca")
 
 ANSWERED = Answered()
 
@@ -3014,7 +3275,14 @@ PROGRESS_NOTE = ("\"replies\" says whether the bot wrote back. The events after 
                  "the user what is seen here and do not conclude more.")
 CATCH_LIST_MAX = 10
 CATCH_CHECK_MAX = 20        # how many items that left a full page catch_up reads one by one, per call
-CATCH_TRIES = 3             # how often catch_up makes its result again when another call moved the mark
+MARK_LEFT = ("another call moved the mark while this one worked: the mark stays where that call put it, and "
+             "this result compares with the point under \"since\". What is listed here may be listed again "
+             "by the next call")
+MARK_NOT_WRITTEN = ("the mark could not be written, so the next call compares with the same point again: ")
+MORE_CHANGES = ("Not every change fitted into this result. The mark was moved only past what is listed here: "
+                "call catch_up again to get the rest, until \"moreChanges\" is gone.")
+MORE_CHANGES_PEEK = ("Not every change fitted into this result, and peek moves nothing: call catch_up without "
+                     "peek, again and again until \"moreChanges\" is gone, to go through all of them.")
 MY_ANSWERS_MAX = 50
 
 
@@ -3146,6 +3414,10 @@ def do_catch_up(peek: bool = False, stopped_at_bot: str = "", stopped_at_number=
         place = extras.item_id(stopped_at_bot, int(build_show(stopped_at_number)[3]))
     now_dt = _local_now()
     now = now_dt.isoformat(timespec="seconds")
+    # The mark is read first: what this call compares with is then older than every list it reads. (Read
+    # after the lists, a mark that another call moved in between would hold items this call never saw, and
+    # they would be reported as gone.)
+    before = extras.caught_load(CFG.caught_file)
     current, summaries, failed_bots, base_errors = {}, {}, [], []
     base_cut: dict = {}
     for bot in CFG.bot_list:
@@ -3183,7 +3455,8 @@ def do_catch_up(peek: bool = False, stopped_at_bot: str = "", stopped_at_number=
         return waits, _item_event(item) if waits else "", item["status"], title
 
     def build(before):
-        """The result against `before` (what the mark holds), and the record that moves the mark."""
+        """The result against `before` (what the mark holds), and what the record of the new mark is made
+        of (the record itself is made after the result was fitted: see below)."""
         nonlocal reply_part
         errors = list(base_errors)
         cut = {k: list(v) for k, v in base_cut.items()}
@@ -3200,19 +3473,30 @@ def do_catch_up(peek: bool = False, stopped_at_bot: str = "", stopped_at_number=
             new = [k for k in current if k not in old]
             changed = [k for k in current
                        if k in old and current[k]["event"] and current[k]["event"] != old[k]["event"]]
-            checked = 0
+            checked = singles = 0
             for k in old:
                 if k in current or bot_of(k) not in CFG.bot_list or bot_of(k) in failed_bots:
                     continue
                 bot, _, num = k.rpartition("#")
                 row = {"bot": bot, "number": int(num) if num.isdigit() else num}
                 if bot not in full:
-                    gone.append(k)                      # the whole list was read, and it is not in it
-                    if len(gone_rows) < CATCH_LIST_MAX:
-                        waits, _event, state, title = beyond(bot, num, errors)
-                        if title is not None:
-                            row["title"] = title
-                        row["now"] = state
+                    # The whole list was read, and it is not in it. The first ones are read by themselves,
+                    # to say what became of them; one that waits again by then is not called gone.
+                    if singles >= CATCH_LIST_MAX:
+                        gone.append(k)
+                        continue
+                    singles += 1
+                    waits, event, state, title = beyond(bot, num, errors)
+                    if title is not None:
+                        row["title"] = title
+                    row["now"] = state
+                    if waits:
+                        still[k] = {"event": event, "status": state}
+                        row["question"] = ("same question" if event == old[k]["event"] else
+                                           "the question changed: read it again from the start")
+                        beyond_rows.append(row)
+                    else:
+                        gone.append(k)
                         gone_rows.append(row)
                     continue
                 if checked >= CATCH_CHECK_MAX:
@@ -3246,8 +3530,9 @@ def do_catch_up(peek: bool = False, stopped_at_bot: str = "", stopped_at_number=
         out["gone"] = gone_rows
         if len(gone) > len(gone_rows):
             cut["gone"] = f"{len(gone) - len(gone_rows)} more not shown"
-        if full:
-            # (only when a list came back full) the items of before that are not in that page
+        if full or beyond_rows:
+            # the items of before that are not in the list that was read (a full page, or an item that
+            # came back between two reads) and still wait when read by themselves
             out["beyondList"] = beyond_rows[:CATCH_LIST_MAX]
             if len(beyond_rows) > CATCH_LIST_MAX:
                 cut["beyondList"] = f"{len(beyond_rows) - CATCH_LIST_MAX} more not shown"
@@ -3276,7 +3561,7 @@ def do_catch_up(peek: bool = False, stopped_at_bot: str = "", stopped_at_number=
         out["counts"] = {"new": len(new), "questionChanged": len(changed), "gone": len(gone),
                          "unheardReplies": unheard["count"], "waitingNow": len(current),
                          "couldNotRead": len(failed_bots) + (1 if "couldNotCheck" in unheard else 0)}
-        if full:
+        if full or still:
             out["counts"]["stillWaitingBeyondList"] = len(still)
             out["counts"]["couldNotTell"] = len(untold)
         if CFG.enable_snooze:
@@ -3316,54 +3601,60 @@ def do_catch_up(peek: bool = False, stopped_at_bot: str = "", stopped_at_number=
                              "stoppedAt": mark["at"]}
         out["truncated"] = cut or False
         out["errors"] = errors
-        keep = dict(current)
-        if before:
-            keep.update({k: v for k, v in before["items"].items() if bot_of(k) in failed_bots})
-        keep.update(untold)
-        keep.update(still)
-        # "readAt": when the lists of this record were read, to the microsecond ("at" has seconds only)
-        record = {"at": now, "readAt": now_dt.isoformat(timespec="microseconds"), "items": keep}
-        if mark is not None and extras.bookmark_alive(mark, now_dt):
-            record["bookmark"] = mark
-        return out, record
+        return out, {"new": new, "questionChanged": changed, "gone": gone, "still": still, "untold": untold,
+                     "beyondList": [extras.item_id(r["bot"], r["number"]) for r in beyond_rows], "mark": mark}
 
-    # The mark is compared and moved in one step. When another call moved it while this one worked, the
-    # result is made again against the newer mark; a mark that is newer than what this call read is left
-    # alone, so a slow call never puts an older state over a newer one.
-    before = extras.caught_load(CFG.caught_file)
-    out, record = build(before)
-    moved = False
-    if not peek:
-        for _ in range(CATCH_TRIES):
-            try:
-                with _STATE_FILES_LOCK:
-                    latest = extras.caught_load(CFG.caught_file)
-                    if latest == before:
-                        extras.write_json(CFG.caught_file, record)
-                        moved = True
-            except OSError as e:
-                out["errors"].append("the mark could not be written, so the next call compares with the same "
-                                     "point again: " + public_error("catch_up", e))
-                break
-            if moved:
-                break
-            raw = extras.read_json(CFG.caught_file) or {}
-            at = extras.parse_time(raw.get("readAt")) or (extras.parse_time(latest["at"]) if latest else None)
-            if at is not None and at > now_dt:
-                out["markNote"] = ("another call moved the mark after this one had read the lists: the mark "
-                                   "stays where that call put it, and this result compares with the point "
-                                   "under \"since\"")
-                break
-            before = latest
-            out, record = build(before)
-        else:
-            out["markNote"] = ("other calls kept moving the mark while this one worked: the mark was not "
-                               "moved by this call")
-    out["markMoved"] = moved
+    out, parts = build(before)
+    # The result is fitted first, with room for what is added below, and the mark is moved only past what
+    # is in it: a change that is not listed here is left for the next call.
     lists = {name: out[name] for name in ("new", "questionChanged", "gone", "beyondList", "longestWaiting")
              if isinstance(out.get(name), list)}
     lists["unheardReplies"] = out["unheardReplies"]["list"]
+    names = ("new", "questionChanged", "gone", "beyondList")
+    out["moreChanges"] = {**{name: 10 ** 6 for name in names}, "nextSteps": MORE_CHANGES_PEEK}
+    out["markNote"], out["markMoved"] = MARK_LEFT, False
+    out["errors"].append(MARK_NOT_WRITTEN + "x" * 200)
     _shrink(out, lists)
+    out["errors"].pop()
+    del out["markNote"], out["markMoved"]
+    held = {}
+    for name in names:
+        listed_now = {extras.item_id(row["bot"], row["number"]) for row in out.get(name) or []}
+        held[name] = [k for k in parts[name] if k not in listed_now]
+    old = before["items"] if before else {}
+    keep = {k: v for k, v in current.items() if k not in held["new"]}
+    keep.update({k: old[k] for k in held["questionChanged"]})      # still the question of before: told next time
+    keep.update({k: v for k, v in old.items() if bot_of(k) in failed_bots})
+    keep.update(parts["untold"])
+    keep.update(parts["still"])
+    keep.update({k: old[k] for k in held["beyondList"] + held["gone"]})
+    if any(held.values()):
+        out["moreChanges"] = {**{name: len(keys) for name, keys in held.items() if keys},
+                              "nextSteps": MORE_CHANGES_PEEK if peek else MORE_CHANGES}
+    else:
+        del out["moreChanges"]
+    # "readAt": when this call began, to the microsecond ("at" has seconds only). It tells this mark from
+    # every other one.
+    record = {"at": now, "readAt": now_dt.isoformat(timespec="microseconds"), "items": keep}
+    mark = parts["mark"]
+    if mark is not None and extras.bookmark_alive(mark, now_dt):
+        record["bookmark"] = mark
+    # The mark is compared and moved in one step, and only when it is still the mark this call read before
+    # its lists. When another call moved it in between, the mark is left alone: that call may have seen
+    # something newer, and nothing is lost by listing a change twice.
+    moved = False
+    if not peek:
+        try:
+            with _STATE_FILES_LOCK:
+                if extras.caught_load(CFG.caught_file) == before:
+                    extras.write_json(CFG.caught_file, record)
+                    moved = True
+        except OSError as e:
+            out["errors"].append(MARK_NOT_WRITTEN + public_error("catch_up", e))
+        else:
+            if not moved:
+                out["markNote"] = MARK_LEFT
+    out["markMoved"] = moved
     bad = bool(out["errors"])
     return _out(out, ok=not bad, note="catch_up_failed" if bad else "")
 
@@ -3434,10 +3725,24 @@ def do_health() -> str:
                       "the table was not checked for the Orca that runs" if not GATE.writes_checked else
                       "the write limit of this hour is used up" if writes_left <= 0 else
                       "Orca does not answer right now" if not version else "")
+            # Four things that are not the same: the version when this server started ("orcaAtStart"),
+            # the version read just now ("orcaNow"), whether that one is the one the table was checked for
+            # ("tableMatchesOrcaNow"), and whether the gate closed its writes after the start and why
+            # ("writesClosedAfterStart", "whyClosedAfterStart"). Writes that closed stay closed until the
+            # server is started again, also when the first Orca is back: "tableMatchesOrca" says whether
+            # the gate would run a write. None means "could not be seen", never "no".
             out["gate"] = {"ready": True, "tableCheckedForOrca": GATE.policy.orca_version,
+                           "orcaAtStart": GATE.at_start or None, "orcaNow": version or None,
                            "orcaSeenByGate": GATE.installed or None, "tableMatchesOrca": GATE.writes_checked,
+                           "tableMatchesOrcaNow": (version == GATE.policy.orca_version) if version else None,
                            "writeToolsOn": write_tools, "writesOpen": not closed, "whyWritesClosed": closed or None,
-                           "orcaChangedSinceStart": GATE.closed_after_start,
+                           "orcaChangedSinceStart": (version != GATE.at_start) if version and GATE.at_start
+                           else None,
+                           "writesClosedAfterStart": GATE.closed_after_start,
+                           "whyClosedAfterStart": {
+                               "changed": "another Orca than at the start was seen",
+                               "unreadable": "the version of Orca could not be read just before a write",
+                           }.get(GATE.closed_why),
                            "writesLeftThisHour": writes_left,
                            "writeLimitPerHour": CFG.write_limit_per_hour}
     out["lastErrorAt"] = _last_error_at()
@@ -3445,18 +3750,33 @@ def do_health() -> str:
     return _out(out, ok=ok, note="" if ok else "orca_silent")
 
 
-def do_my_answers() -> str:
+MY_ANSWERS_SKIP_MAX = 100000
+MY_ANSWERS_MEANING = {
+    "delivery": {**{k: v for k, v in DELIVERY_SAYS.items() if k is not None}, NOT_RECORDED: DELIVERY_SAYS[None]},
+    "replies": {"a number": "how many replies were found",
+                "no_letter": "not known: the sent list does not say which message carried this answer",
+                "inbox_unread": INBOX_UNREAD,
+                "not_followed": NOT_FOLLOWED},
+}
+
+
+def do_my_answers(skip: int = 0) -> str:
     """Which questions were reserved for a carried answer from here, what became of the send ("delivery"),
-    and whether a reply came. The words are not kept anywhere by this server, so they are not here either."""
+    and whether a reply came. The words are not kept anywhere by this server, so they are not here either.
+    A line holds short words; "meaning" says once what each of them means. `skip` leaves out that many of
+    the newest lines: "more" names it when not every line fitted."""
     if not CFG.enable_my_answers:
         raise Refused("my_answers is turned off on this server (enable_my_answers)")
+    if isinstance(skip, bool) or not isinstance(skip, int) or not 0 <= skip <= MY_ANSWERS_SKIP_MAX:
+        raise Refused(f"skip must be a number from 0 to {MY_ANSWERS_SKIP_MAX}")
     try:
         carried = ANSWERED.carried()
     except (OSError, ValueError, RecursionError) as e:
         return _out({"answers": None,
                      "error": "the record of carried answers (answered.jsonl) could not be read; "
                               + public_error("my_answers", e)}, ok=False, note="record_failed")
-    carried = carried[-MY_ANSWERS_MAX:]
+    total = len(carried)
+    carried = list(reversed(list(reversed(carried))[skip:skip + MY_ANSWERS_MAX]))
     everything = _load_sent(None)       # (an answer may be older than the last SENT_KEEP letters)
     by_key = {(d.get("key"), d.get("item")): d for d in everything if d.get("tool") == "answer_item"}
     linked = [by_key[(c.get("key"), c.get("item"))] for c in carried if (c.get("key"), c.get("item")) in by_key]
@@ -3470,27 +3790,37 @@ def do_my_answers() -> str:
                "bot": c.get("bot") if isinstance(c.get("bot"), str) else None,
                "item": c.get("item") if isinstance(c.get("item"), int) and not isinstance(c.get("item"), bool) else None,
                "questionKey": c.get("key"), "questionId": d["id"] if d else None}
-        delivery = c.get("delivery")
-        if delivery is None and d is not None:
-            delivery = "accepted_untracked" if _not_followed(d) else "accepted"    # (the sent list holds its id)
-        one["delivery"] = DELIVERY_SAYS[delivery]
+        one["delivery"] = _delivery_of(c, d) or NOT_RECORDED
         if d is None:
-            one["replies"] = "not known: the sent list does not say which message carried this answer"
+            one["replies"] = "no_letter"
         elif d["handle"] in unread:
-            one["replies"] = INBOX_UNREAD
+            one["replies"] = "inbox_unread"
         elif not replies.get(d["id"]) and _not_followed(d):
-            one["replies"] = NOT_FOLLOWED
+            one["replies"] = "not_followed"
         else:
             one["replies"] = len(replies.get(d["id"]) or [])
         answers.append(one)
-    res = {"answers": answers,
-           "note": ("One line per question this server reserved for a carried answer (a question gets one). "
-                    "\"delivery\" says what became of the send: only \"accepted by orca\" means that the "
-                    "message arrived. For the others say what is written there, and do not say that the "
-                    "answer was carried. The words are not kept, so they cannot be shown; read_replies "
-                    "shows what the bot wrote back.")}
+    res = {"answers": answers, "total": total,
+           "meaning": MY_ANSWERS_MEANING,
+           "note": ("One line per question this server reserved for a carried answer (a question gets one), "
+                    "newest first. \"delivery\" and \"replies\" hold short words: \"meaning\" says what each "
+                    "means. Only the delivery \"accepted\" means that the message arrived. For the others say "
+                    "what \"meaning\" says, and do not say that the answer was carried. The words are not "
+                    "kept, so they cannot be shown; read_replies shows what the bot wrote back.")}
+    if skip:
+        res["skipped"] = skip
     if errors:
         res["errors"] = errors
+    res["more"] = {"notShown": 10 ** 6, "next": {"skip": MY_ANSWERS_SKIP_MAX},
+                   "nextSteps": f"call my_answers(skip={MY_ANSWERS_SKIP_MAX}) for the lines that are not here"}
+    _shrink(res, {"answers": answers})
+    left = total - skip - len(answers)
+    if left > 0:
+        at = skip + len(answers)
+        res["more"] = {"notShown": left, "next": {"skip": at},
+                       "nextSteps": f"call my_answers(skip={at}) for the lines that are not here"}
+    else:
+        del res["more"]
     return _out(res, ok=not unread, note="inbox_failed" if unread else "")
 
 
@@ -3548,8 +3878,8 @@ class TicketError(RuntimeError):
 
     def __init__(self, public: str, detail: str = "", facts: str = ""):
         super().__init__(public)
-        self.public, self.detail = public, detail or public
         self.facts = facts or "the ticket command"      # see OrcaError.facts
+        self.public, self.detail = public, detail or facts or public
 
 
 def _run_ticket(argv: list, text: str | None = None) -> subprocess.CompletedProcess:
@@ -3560,7 +3890,7 @@ def _run_ticket(argv: list, text: str | None = None) -> subprocess.CompletedProc
             argv, input=(text or "").encode("utf-8"), capture_output=True, timeout=TIMEOUT_SEC, shell=False,
             env=_clean_env(), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except subprocess.TimeoutExpired as e:
+    except Exception as e:  # noqa: BLE001
         late = _no_arguments(e, "the ticket command")
     raise late
 
@@ -3573,13 +3903,16 @@ def _said(p: subprocess.CompletedProcess) -> str:
 def list_tickets() -> list:
     """The open tickets of the owner's ticket tool, as ticket_list_command prints them: a JSON list of
     {"id", "title", "question"}. A list in another form is an error, never "no tickets"."""
+    failed = p = None
     try:
         p = _run_ticket(list(CFG.ticket_list_command))
-    except subprocess.TimeoutExpired as e:
-        raise TicketError("the ticket list command did not finish in time") from e
+    except subprocess.TimeoutExpired:
+        failed = TicketError("the ticket list command did not finish in time")
     except OSError as e:
-        raise TicketError("the ticket list command could not be started (check ticket_list_command)",
-                          f"{type(e).__name__}: {e}") from e
+        failed = TicketError("the ticket list command could not be started (check ticket_list_command)",
+                             f"{type(e).__name__}: errno {e.errno}")
+    if failed is not None:
+        raise failed                    # (after the handler, so that it carries no other exception along)
     if p.returncode != 0:
         raise TicketError("the ticket list command ended with an error", _said(p))
     try:
@@ -3633,13 +3966,11 @@ def do_answer_ticket(ticket_id: str, words: str) -> str:
 
     def go():
         place = SEND_LIMITER.reserve()
+        not_started = None
         try:
             p = _run_ticket(argv, None if by_arg else text)
         except NOT_STARTED as e:
-            SEND_LIMITER.release(place)         # the program could not be started at all: nothing was handed over
-            log_write("answer_ticket", command, [], "not_started")
-            raise TicketError("the ticket tool could not be started (check ticket_answer_command). Nothing "
-                              "was sent", f"{type(e).__name__}: {e}") from e
+            not_started = f"{type(e).__name__}: errno {e.errno}"
         except Exception as e:  # noqa: BLE001  (a timeout, or anything after the program was started)
             if isinstance(e, subprocess.TimeoutExpired):
                 e = TicketError("the ticket tool did not finish in time")
@@ -3649,6 +3980,12 @@ def do_answer_ticket(ticket_id: str, words: str) -> str:
                                "send it again. Tell the user: \"I could not confirm whether the answer reached "
                                "the ticket. Please look at the ticket before I send it again.\"",
                                ok=False, reason=public_error("answer_ticket", e))
+        if not_started is not None:
+            # (raised here, after the handler: the error of the operating system is not carried along)
+            SEND_LIMITER.release(place)         # the program could not be started at all: nothing was handed over
+            log_write("answer_ticket", command, [], "not_started")
+            raise TicketError("the ticket tool could not be started (check ticket_answer_command). Nothing "
+                              "was sent", not_started, facts=not_started)
         if p.returncode != 0:
             # The tool said no with its exit code. Whether it wrote anything before that is its own matter,
             # so the place stays counted and Claude is told not to try again by itself.
@@ -3659,7 +3996,7 @@ def do_answer_ticket(ticket_id: str, words: str) -> str:
                                "errors.log on their computer; what the tool printed is not kept, because "
                                "it may repeat the answer.",
                                ok=False, reason=public_error("answer_ticket", TicketError(
-                                   "the ticket tool ended with an error", _said(p),
+                                   "the ticket tool ended with an error",
                                    facts=f"exit {p.returncode}; stdout: {len(p.stdout)} bytes; "
                                          f"stderr: {len(p.stderr)} bytes")))
         log_write("answer_ticket", command, [], "done", [ticket_id])
@@ -3694,9 +4031,21 @@ async def do_wait_reply(question_id: str) -> str:
     n = _wait_calls.get(qid, 0) + 1
     _wait_calls[qid] = n
     if n > WAIT_CALLS_MAX:
-        return _fit({"questionId": qid, "status": "stopped waiting",
-                     "nextSteps": ("The wait limit is used up. Tell the user: \"No reply yet. "
-                                   "You can check later with read_replies.\" Do not call wait_reply again.")})
+        # Nothing is read here, so this must not say "no reply yet": a reply may have come since the last
+        # call that looked, and for a question whose reply cannot be followed "no reply" says nothing.
+        if _not_followed(d):
+            steps = ("The wait limit is used up, and this call did not look for a reply. The reply to this "
+                     "question cannot be followed from here: right after it was sent, the terminal of this "
+                     "server was not bound to its Run, so the reply may have arrived somewhere else. Do not "
+                     "send it again. Do not call wait_reply again. Tell the user: \"I have stopped waiting, "
+                     "and I cannot follow the reply to this question from here. Please look in Orca on your "
+                     "computer.\"")
+        else:
+            steps = ("The wait limit is used up, and this call did not look for a reply: do not say that "
+                     "there is no reply. Do not call wait_reply again. Tell the user: \"I have stopped "
+                     "waiting and did not check again just now. Ask me to check later.\" When they ask, "
+                     "call read_replies.")
+        return _fit({"questionId": qid, "status": "stopped waiting", "checked": False, "nextSteps": steps})
     loop = asyncio.get_running_loop()
     deadline = loop.time() + WAIT_SEC
     while True:
@@ -3704,15 +4053,20 @@ async def do_wait_reply(question_id: str) -> str:
         if replies.get(qid):
             res = {"questionId": qid, "status": "replied", "replies": [],
                    "nextSteps": "Tell the user what the reply says."}
-            box: dict = {"nextSteps": res["nextSteps"]}
-            taken = _take_replies(box, [({}, replies[qid])], "q")
+            rest = (" Not every reply fitted: call read_replies(from_question=\"" + qid + "\", from_reply="
+                    + str(FROM_REPLY_MAX) + ") for the rest, which was not marked as returned.")
+            box: dict = {"questionId": qid, "status": "replied", "moreReplies": 10 ** 6,
+                         "nextSteps": res["nextSteps"] + rest}
+            _return_replies(box, [({"questionId": qid}, replies[qid])], "q")
             got = box["q"][0] if box["q"] else {"replies": []}
             res["replies"] = got["replies"]
             if "more" in box:
                 res["moreReplies"] = box["more"]["replies"]
-                res["nextSteps"] += (" Not every reply fitted: call read_replies(only_unheard=true) for the "
-                                     "rest, which was not marked as returned.")
-            _mark_heard(taken)
+                res["nextSteps"] += rest.replace(f"from_reply={FROM_REPLY_MAX}",
+                                                 f"from_reply={box['more']['next']['from_reply']}")
+            for name in ("heardNotSaved", "repliesWithoutId"):
+                if name in box:
+                    res[name] = box[name]
             return _fit(res)
         if unread:
             # The inbox could not be read. That is not "no reply yet": stop and say so, instead of
@@ -3769,7 +4123,7 @@ def _orca_plain(argv: list) -> subprocess.CompletedProcess:
             timeout=TIMEOUT_SEC, shell=False, env=_clean_env(),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except subprocess.TimeoutExpired as e:
+    except Exception as e:  # noqa: BLE001
         late = _no_arguments(e, "orca (a command of the gate)")
     raise late
 
@@ -3798,7 +4152,8 @@ def orca_version() -> str:
     try:
         data = json.loads(_orca_plain(VERSION_ARGS).stdout)
         text = data["result"]["runtime"]["appVersion"] if data.get("ok") is True else ""
-    except (OSError, subprocess.SubprocessError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
+    except (OSError, subprocess.SubprocessError, CommandFailed, ValueError, RecursionError, KeyError, TypeError,
+            AttributeError):
         return ""
     return text if isinstance(text, str) and _VERSION_RE.fullmatch(text) else ""
 
@@ -3817,7 +4172,7 @@ def load_commands(save: bool = True, installed: str = "") -> tuple[dict, list, s
     try:
         p = _orca_plain(SCHEMA_ARGS)
         now = gate.commands_from_schema(json.loads(p.stdout))
-    except (OSError, subprocess.SubprocessError, ValueError, RecursionError) as e:
+    except (OSError, subprocess.SubprocessError, CommandFailed, ValueError, RecursionError) as e:
         if before is None or not installed or before_version != installed:
             raise OrcaError("the list of commands of the installed Orca could not be read",
                             f"agent-context: {type(e).__name__}: {e}; kept list: "
@@ -4145,7 +4500,8 @@ _OWN_WORDS = frozenset({"list_needs_you", "show_item", "read_replies", "wait_rep
                         "words", "question_key", "args", "command", "ticket_id",
                         "progress", "catch_up", "health", "my_answers", "snooze", "only_new", "limit", "order",
                         "compare_a", "compare_b", "decision", "only_unheard", "preset", "confirm_new", "choice",
-                        "peek", "stopped_at_bot", "stopped_at_number", "hours"})
+                        "peek", "stopped_at_bot", "stopped_at_number", "hours", "from_question", "from_reply",
+                        "skip"})
 _MCP_METHODS = frozenset({
     "initialize", "ping", "server/discover", "tools/list", "tools/call", "resources/list", "resources/read",
     "resources/templates/list", "resources/subscribe", "resources/unsubscribe", "prompts/list", "prompts/get",
@@ -4395,11 +4751,17 @@ def build_mcp():
                  f"an answer: the first time ask again in a few words; the second time say how to answer (a "
                  f"number, or the name of a choice); the third time stop asking, say that the item stays "
                  f"open, and go on to the next. Never guess a choice, and when two choices fit what you "
-                 f"heard, name both and ask. A choice with \"nameCut\" or \"sameNameAs\" has a label "
-                 f"that is longer than its spoken name: before the user chooses, read its full label in "
-                 f"the item's \"question\" and say the part in which it differs from the other choices; "
-                 f"before answer_item, read the full label back. When two choices cannot be told apart by "
-                 f"what you can say, pick neither: the item stays open and the user answers in the Orca "
+                 f"heard, name both and ask. Two marks of a choice mean two different things. "
+                 f"\"nameCut\": its spoken name is only the beginning of a longer label. \"sameNameAs\": "
+                 f"its spoken name is the same as that of the choices numbered there; their labels may "
+                 f"begin alike, or be the same from end to end (then no label is longer than its name). "
+                 f"For a choice with either mark, before the user chooses, read its full label in the "
+                 f"item's \"question\" and say its number and the part in which it differs from the other "
+                 f"choices; before answer_item, read the full label back with its number. The message "
+                 f"carries the number and the full label of the choice (up to {CHOICE_LABEL_MAX} "
+                 f"characters, as you read it). When two choices cannot be told apart by what you can say "
+                 f"(their full labels are the same, or differ only after what is shown), pick neither: the "
+                 f"item stays open and the user answers in the Orca "
                  f"window. \"notShown\" in a spoken question: there are more choices than are listed; say so.")
         if "answer_item" in on:
             voice += (" By voice the user may also answer a question whose answer lets something be sent, "
@@ -4497,9 +4859,10 @@ def build_mcp():
                           f"returns other messages. To wait right after sending, use wait_reply. With "
                           f"only_unheard=true: only the replies that no earlier read_replies or wait_reply "
                           f"returned (this server remembers which it returned; Orca's own read mark is not "
-                          f"touched). {data_note}")
-    def read_replies(only_unheard: bool = False) -> str:
-        return _wrap("read_replies", do_read_replies, only_unheard)
+                          f"touched). When a result says \"more\", not everything fitted: call again with "
+                          f"from_question and from_reply as \"more\" names them. {data_note}")
+    def read_replies(only_unheard: bool = False, from_question: str = "", from_reply: int = 0) -> str:
+        return _wrap("read_replies", do_read_replies, only_unheard, from_question, from_reply)
 
     @mcp.tool(annotations=hints("wait_reply"),
               description=f"Wait for the reply to a question sent with ask_orchestrator. Read only; does not "
@@ -4659,14 +5022,16 @@ def register_added_tools(mcp, hints, on, bots: str, data_note: str) -> None:
         @mcp.tool(annotations=hints("my_answers"),
                   description=f"The questions answer_item took an answer for on this server: when, to "
                               f"which bot and item, for which question (its questionKey), what became of "
-                              f"the send (\"delivery\": accepted by orca; accepted, but the reply cannot be "
-                              f"followed; not known; not recorded) and how many replies came (at most the "
-                              f"newest {MY_ANSWERS_MAX}). Only \"accepted by orca\" means the answer "
-                              f"arrived: for the others tell the user what \"delivery\" says. The words of an answer "
-                              f"are not kept by this server, so they are not returned; never fill them in "
-                              f"from memory as if the server had returned them. Read only.")
-        def my_answers() -> str:
-            return _wrap("my_answers", do_my_answers)
+                              f"the send (\"delivery\": accepted; accepted_untracked: accepted, but the reply "
+                              f"cannot be followed; unknown; not_recorded) and how many replies came, newest "
+                              f"first, at most {MY_ANSWERS_MAX} in one result (\"total\" says how many there "
+                              f"are; when \"more\" is there, call again with skip as it says). \"meaning\" "
+                              f"says what each short word means. Only the delivery \"accepted\" means the "
+                              f"answer arrived: for the others tell the user what \"meaning\" says. The words "
+                              f"of an answer are not kept by this server, so they are not returned; never "
+                              f"fill them in from memory as if the server had returned them. Read only.")
+        def my_answers(skip: int = 0) -> str:
+            return _wrap("my_answers", do_my_answers, skip)
 
     if "snooze" in on:
         @mcp.tool(annotations=hints("snooze"),
@@ -5155,6 +5520,14 @@ def run_check(source: str) -> int:
     return 1 if bad else 0
 
 
+def same_folder(a, b) -> bool:
+    """True when two paths name the same folder, as text (no file is opened): full paths, with the case and
+    the slashes of this system."""
+    def plain(p):
+        return os.path.normcase(os.path.abspath(str(Path(str(p)).expanduser())))
+    return plain(a) == plain(b)
+
+
 def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):
         if hasattr(s, "reconfigure"):
@@ -5167,6 +5540,10 @@ def main(argv=None) -> int:
                     help="for a keeper that starts the server (autostart/keep_running.py): the address the "
                          "keeper watches. When the settings name another address, the server says so and "
                          "does not start")
+    ap.add_argument("--expect-state", default="", metavar="FOLDER",
+                    help="for a keeper that starts the server: the state folder the keeper read from the "
+                         "settings, as a full path. When the settings read here name another folder, the "
+                         "server says so and does not start")
     # Each of the three does one thing and exits, so only one of them can be given. Two together are a usage
     # error (exit code 2) before the settings are read and before the key file is touched.
     one = ap.add_mutually_exclusive_group()
@@ -5212,6 +5589,13 @@ def main(argv=None) -> int:
         print(f"Not started: the keeper that started this server watches {one_line(ns.expect_listen, 80)!r}, and "
               f"the settings read here ({source}) name {CFG.host}:{CFG.port}. A server on another address would "
               f"be started again and again. Give the keeper and the server the same config file.", file=sys.stderr)
+        return 1
+    if ns.expect_state and not same_folder(ns.expect_state, CFG.state_path):
+        # (the folder of the settings is not printed; the keeper's value is its own argument)
+        print(f"Not started: the keeper that started this server read another state folder from the settings "
+              f"than this server does ({source}). The two would use different keys and different records. "
+              f"Give the keeper and the server the same config file and the same {ENV_PREFIX}* variables.",
+              file=sys.stderr)
         return 1
     problem = packages_problem()
     if problem:

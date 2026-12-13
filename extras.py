@@ -346,8 +346,10 @@ BOOKMARK_DAYS = 7
 
 
 def caught_load(path: Path):
-    """What catch_up saw the last time it moved its mark: {"at", "items": {"<bot>#<n>": {"event", "status"}},
-    "bookmark"?}, or None for the first time and for a file in another form."""
+    """What catch_up saw the last time it moved its mark: {"at", "readAt"?, "items": {"<bot>#<n>": {"event",
+    "status"}}, "bookmark"?}, or None for the first time and for a file in another form. "readAt" (the time
+    to the microsecond) tells two marks apart that hold the same items: catch_up moves the mark only when
+    it is still the very mark it compared with."""
     data = read_json(path)
     if not data or parse_time(data.get("at")) is None or not isinstance(data.get("items"), dict):
         return None
@@ -357,6 +359,8 @@ def caught_load(path: Path):
                 and isinstance(rec.get("status"), str)):
             items[key] = {"event": rec["event"], "status": rec["status"]}
     out = {"at": data["at"], "items": items}
+    if parse_time(data.get("readAt")) is not None:
+        out["readAt"] = data["readAt"]
     mark = data.get("bookmark")
     if (isinstance(mark, dict) and isinstance(mark.get("bot"), str) and isinstance(mark.get("number"), int)
             and not isinstance(mark.get("number"), bool) and isinstance(mark.get("event"), str)

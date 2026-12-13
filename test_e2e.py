@@ -1968,7 +1968,10 @@ class NewPartsTest(_Live):
     def test_the_same_call_again_is_not_sent_twice(self):
         before = len(self.sent())
         outs = [self.srv.call("ask_orchestrator", subject="Once", body="the very same text") for _ in range(2)]
-        self.assertEqual(outs[0], outs[1])
+        first, again = _loads(outs[0]), _loads(outs[1])
+        self.assertNotIn("repeated", first)
+        self.assertIn("no second letter went out", again.pop("repeated"))    # the second result says what it is
+        self.assertEqual(first, again)
         self.assertEqual(len(self.sent()), before + 1)
         self.assertEqual(self.srv.call_lines()[-1]["note"], "repeat_not_run")
 

@@ -36,6 +36,103 @@ ROOT = Path(__file__).resolve().parent
 AUTO = ROOT / "autostart"
 KEEPER = AUTO / "keep_running.py"
 PS1 = AUTO / "windows-task.ps1"
+
+
+# A stand-in for every command of the Task Scheduler that windows-task.ps1 calls. Its second line keeps
+# PowerShell from loading a module by itself, so in a process that loaded this file the commands of Windows
+# for the Task Scheduler do not exist at all: only the functions below do. (Functions with the same names
+# would not be enough: when the script calls a command of the real module, PowerShell loads that module,
+# and its commands then come before these functions. A test run found that out: it registered a real task.)
+# The script, run after this file was loaded, lists, registers and removes "tasks" in a file of the test
+# (one JSON object per line) and nowhere else. Every call is written to <file>.log. When <file>.then is
+# there, it takes the place of the file right after the first list was read: a task that changes while the
+# script looks at it.
+FAKE_SCHEDULER = r"""
+Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility    # (Split-Path, ConvertFrom-Json, ...)
+$PSModuleAutoLoadingPreference = "None"
+$ErrorActionPreference = "Stop"
+$FakeStore = $env:ORCA_DUET_TEST_TASKS
+if (-not $FakeStore) { throw "no file for the stand-in of the Task Scheduler" }
+
+function Read-FakeTasks {
+    $out = @()
+    if (Test-Path -LiteralPath $FakeStore) {
+        foreach ($line in [System.IO.File]::ReadAllLines($FakeStore)) {
+            if ($line.Trim()) { $out += ($line | ConvertFrom-Json) }
+        }
+    }
+    return ,$out
+}
+
+function Write-FakeLog([string]$line) {
+    [System.IO.File]::AppendAllText($FakeStore + ".log", $line + "`n")
+}
+
+function Get-ScheduledTask {
+    param([string]$TaskPath = "", [string]$TaskName = "", $ErrorAction = $null)
+    Write-FakeLog "get|$TaskPath|$TaskName"
+    $found = @()
+    foreach ($t in (Read-FakeTasks)) {
+        if ($TaskPath -and ($t.TaskPath -ne $TaskPath)) { continue }
+        if ($TaskName -and ($t.TaskName -ne $TaskName)) { continue }
+        $found += $t
+    }
+    $then = $FakeStore + ".then"
+    if ((-not $TaskName) -and (Test-Path -LiteralPath $then)) {
+        Move-Item -LiteralPath $then -Destination $FakeStore -Force
+    }
+    foreach ($t in $found) { $t }
+}
+
+function New-ScheduledTaskAction {
+    param([string]$Execute, [string]$Argument = "", [string]$WorkingDirectory = "")
+    [pscustomobject]@{ Execute = $Execute; Arguments = $Argument; WorkingDirectory = $WorkingDirectory }
+}
+
+function New-ScheduledTaskTrigger {
+    param([switch]$AtLogOn, [string]$User = "", [switch]$Once, $At = $null, $RepetitionInterval = $null)
+    [pscustomobject]@{ AtLogOn = [bool]$AtLogOn; Once = [bool]$Once; Every = [string]$RepetitionInterval }
+}
+
+function New-ScheduledTaskSettingsSet {
+    param($MultipleInstances = $null, [switch]$StartWhenAvailable, [switch]$AllowStartIfOnBatteries,
+          [switch]$DontStopIfGoingOnBatteries, $ExecutionTimeLimit = $null)
+    [pscustomobject]@{ MultipleInstances = [string]$MultipleInstances }
+}
+
+function New-ScheduledTaskPrincipal {
+    param([string]$UserId = "", $LogonType = $null, $RunLevel = $null)
+    [pscustomobject]@{ UserId = $UserId; LogonType = [string]$LogonType; RunLevel = [string]$RunLevel }
+}
+
+function Register-ScheduledTask {
+    param([string]$TaskPath, [string]$TaskName, $Action, $Trigger, $Settings, $Principal, [string]$Description = "")
+    Write-FakeLog "register|$TaskPath|$TaskName"
+    $task = [ordered]@{
+        TaskPath = $TaskPath; TaskName = $TaskName; Description = $Description
+        Actions = @(@{ Execute = [string]$Action.Execute; Arguments = [string]$Action.Arguments })
+        RunLevel = [string]$Principal.RunLevel; LogonType = [string]$Principal.LogonType
+        Triggers = @($Trigger | ForEach-Object { if ($_.AtLogOn) { "logon" } else { "every " + $_.Every } })
+    }
+    [System.IO.File]::AppendAllText($FakeStore, (ConvertTo-Json -InputObject $task -Depth 4 -Compress) + "`n")
+}
+
+function Unregister-ScheduledTask {
+    param([string]$TaskPath, [string]$TaskName, $Confirm = $null)
+    Write-FakeLog "unregister|$TaskPath|$TaskName"
+    $keep = @()
+    foreach ($line in [System.IO.File]::ReadAllLines($FakeStore)) {
+        if (-not $line.Trim()) { continue }
+        $t = $line | ConvertFrom-Json
+        if (-not (($t.TaskPath -eq $TaskPath) -and ($t.TaskName -eq $TaskName))) { $keep += $line }
+    }
+    [System.IO.File]::WriteAllLines($FakeStore, [string[]]$keep)
+}
+"""
+PS1_PARAMS = ("Install", "Uninstall", "DryRun", "Port", "Python", "Config", "Worktree", "StartIn")
+SCHEDULER_COMMANDS = ("Get-ScheduledTask", "Register-ScheduledTask", "Unregister-ScheduledTask",
+                      "New-ScheduledTaskAction", "New-ScheduledTaskTrigger", "New-ScheduledTaskSettingsSet",
+                      "New-ScheduledTaskPrincipal")
 PLIST = AUTO / "com.orca-duet-mcp.keep-running.plist"
 
 _spec = importlib.util.spec_from_file_location("keep_running", KEEPER)
@@ -238,7 +335,8 @@ class KeeperTest(unittest.TestCase):
             self.assertEqual(self.run_keeper(keeper.parse(args)), 0)
         cmd = json.loads(self.said[1])
         line = cmd[cmd.index("--command") + 1]
-        self.assertEqual(line, keeper.shell_line(["PY", "SERVER.py", "--expect-listen", f"127.0.0.1:{port}"],
+        self.assertEqual(line, keeper.shell_line(["PY", "SERVER.py", "--expect-listen", f"127.0.0.1:{port}",
+                                                  "--expect-state", os.path.abspath(folder)],
                                                  os.name == "nt",
                                                  {"ORCA_DUET_HOST": "127.0.0.1", "ORCA_DUET_PORT": str(port),
                                                   "ORCA_DUET_STATE_DIR": str(folder)}))
@@ -278,6 +376,105 @@ class KeeperTest(unittest.TestCase):
                             "--expect-listen", f"127.0.0.1:{port}", "--show-config"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    # ---- one state folder for the keeper and the server it starts
+
+    def in_folder(self, folder):
+        folder.mkdir(parents=True, exist_ok=True)
+        before_it = os.getcwd()
+        os.chdir(folder)
+        self.addCleanup(os.chdir, before_it)
+
+    def test_a_state_dir_that_is_no_full_path_is_the_same_folder_wherever_the_two_are_started(self):
+        """The keeper runs where the task scheduler puts it, the server in a terminal of Orca: a state_dir
+        like "state" must be one folder for both. It is read from the folder of the config file."""
+        import server
+        cfg_folder = self.state / "settings here"
+        cfg_folder.mkdir()
+        cfg = cfg_folder / "my.toml"
+        want = os.path.abspath(cfg_folder / "state")
+        cases = (("in the file", 'state_dir = "state"\n', {}),
+                 ("in the file, with a dot", 'state_dir = "./state"\n', {}),
+                 ("in the environment", "", {"ORCA_DUET_STATE_DIR": "state"}),
+                 ("the environment over the file", 'state_dir = "other"\n', {"ORCA_DUET_STATE_DIR": "state"}))
+        for name, text, env in cases:
+            cfg.write_text(f"port = 8123\n{text}", encoding="utf-8", newline="\n")
+            got = []
+            for n, how in enumerate(("--config", "ORCA_DUET_CONFIG")):
+                self.in_folder(self.state / f"started in {n}")              # two different working folders
+                arg, env2 = (str(cfg), dict(env)) if how == "--config" else ("", dict(env, ORCA_DUET_CONFIG=str(cfg)))
+                with self.subTest(case=name, how=how):
+                    read = keeper.server_settings(arg, env2)
+                    loaded = server.load_config(arg or None, env=env2)
+                    self.assertEqual((read["state_dir"], str(loaded.state_path), read["state_named"]),
+                                     (want, want, True))
+                    self.assertEqual(loaded.answered_file, Path(want) / "answered.jsonl")
+                    self.assertEqual(loaded.key_file, Path(want) / "key")
+                    got.append(read["state_dir"])
+            self.assertEqual(len(set(got)), 1, name)
+        # a config file named without its folder: the folder it was found in counts, not the one of the state
+        self.in_folder(cfg_folder)
+        cfg.write_text('state_dir = "state"\n', encoding="utf-8", newline="\n")
+        self.assertEqual((keeper.server_settings("my.toml", {})["state_dir"],
+                          str(server.load_config("my.toml", env={}).state_path)), (want, want))
+        # a full path, and a path from the home folder, stay what they are
+        full = self.state / "full"
+        for named, where in ((full.as_posix(), os.path.abspath(full)),
+                             ("~/st", os.path.abspath(os.path.expanduser("~/st")))):
+            cfg.write_text(f'state_dir = "{named}"\n', encoding="utf-8", newline="\n")
+            self.assertEqual((keeper.server_settings(str(cfg), {})["state_dir"],
+                              str(server.load_config(str(cfg), env={}).state_path)), (where, where))
+        # no state_dir at all: the default folder, and nothing for the server to hold against
+        cfg.write_text("port = 8123\n", encoding="utf-8", newline="\n")
+        read = keeper.server_settings(str(cfg), {})
+        self.assertEqual((Path(read["state_dir"]), read["state_named"]),
+                         (server.load_config(str(cfg), env={}).state_path, False))
+
+    def test_the_keeper_tells_the_server_which_state_folder_it_read(self):
+        port = _free_port()
+        cfg = self.state / "named.toml"
+        cfg.write_text(f'port = {port}\nstate_dir = "state"\n', encoding="utf-8", newline="\n")
+        want = os.path.abspath(self.state / "state")
+        ns = keeper.parse(["--config", str(cfg), "--state-dir", str(self.state / "st"), "--python", "PY",
+                           "--server", "SERVER.py", "--orca", "ORCA", "--start-in", "plain"])
+        with mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen") as popen:
+            self.assertEqual(self.run_keeper(ns), 0)
+        run.assert_not_called()
+        self.assertEqual(popen.call_args.args[0], ["PY", "SERVER.py", "--config", str(cfg), "--expect-listen",
+                                                   f"127.0.0.1:{port}", "--expect-state", want])
+        self.assertEqual(keeper.server_argv("PY", "S.py", "", "h:1"), ["PY", "S.py", "--expect-listen", "h:1"])
+        with self.assertRaises(ValueError):
+            keeper.server_argv("PY", "S.py", "", "h:1", "a\nb")
+
+    def test_a_server_that_would_use_another_state_folder_than_its_keeper_read_does_not_start(self):
+        port = _free_port()
+        cfg = self.state / "srv2.toml"
+        cfg.write_text(f'port = {port}\nstate_dir = "srvstate2"\n', encoding="utf-8", newline="\n")
+        mine = os.path.abspath(self.state / "srvstate2")
+        env = child_env(self.state / "home3")
+        (self.state / "cwd3").mkdir()
+
+        def start(*more, **env_more):
+            return subprocess.run([sys.executable, str(AUTO.parent / "server.py"), "--config", str(cfg), *more],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                                  env=dict(env, **env_more), cwd=str(self.state / "cwd3"))
+        # the environment of the server names another folder than the keeper read from the file
+        r = start("--expect-state", mine, ORCA_DUET_STATE_DIR="somewhere else")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Not started: the keeper that started this server read another state folder", r.stderr)
+        self.assertNotIn("somewhere else", r.stderr + r.stdout)
+        self.assertFalse(keeper.listening("127.0.0.1", port, 0.2))
+        for folder in (mine, self.state / "somewhere else", self.state / "cwd3" / "somewhere else",
+                       self.state / "cwd3" / "srvstate2"):
+            self.assertFalse(Path(folder).exists(), folder)             # nothing was written anywhere
+        # the same folder passes that check, however it is spelled
+        import server
+        self.assertTrue(server.same_folder(mine, Path(mine)))
+        self.assertTrue(server.same_folder(mine + os.sep, mine))
+        self.assertFalse(server.same_folder(mine, mine + "x"))
+        r = start("--expect-state", mine, "--show-config")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout)["state_dir (in use)"], mine)   # from the folder of the config file, not cwd3
 
     def test_a_path_with_a_control_character_starts_nothing(self):
         port = _free_port()
@@ -490,7 +687,7 @@ class WindowsTaskScriptTest(unittest.TestCase):
             self.assertNotIn(word, self.text)
 
     def test_the_task_has_a_folder_and_a_name_of_its_own_that_cannot_be_given(self):
-        """-Uninstall can only reach \orca-duet-mcp\keep-running-<port>: there is no parameter that names
+        r"""-Uninstall can only reach \orca-duet-mcp\keep-running-<port>: there is no parameter that names
         another task, and a task is removed only when it runs this keeper."""
         self.assertIn('$TaskPath = "\\orca-duet-mcp\\"', self.text)
         self.assertIn('$TaskName = "keep-running-$watched"', self.text)
@@ -498,63 +695,135 @@ class WindowsTaskScriptTest(unittest.TestCase):
         self.assertEqual(re.findall(r"\$([A-Za-z]+)(?: = [^,\n]+)?,?\n", params),
                          ["Install", "Uninstall", "DryRun", "Port", "Python", "Config", "Worktree", "StartIn"])
         removal = self.text.index("Unregister-ScheduledTask ")
-        check = self.text.index("if (-not $mine) {")
+        check = self.text.index("if (-not $same) {")
         self.assertLess(check, removal)
         self.assertLess(self.text.index("exit 1", check), removal)
         self.assertIn("-TaskPath $TaskPath -TaskName $TaskName", self.text[removal:removal + 120])
 
+    # ---- The script is run for real, but never against the Task Scheduler of this computer. ----
+    # Listing, registering and removing are stand-ins (functions of the same names, which PowerShell finds
+    # before the commands of Windows). They keep their "tasks" in a file of the test and write down every
+    # call. A task of the person who runs the tests cannot be listed, and so cannot be removed.
+
     def _shell(self):
+        if os.name != "nt":
+            self.skipTest("the script is for Windows")
         shell = shutil.which("powershell") or shutil.which("pwsh")
         if not shell:
             self.skipTest("no PowerShell found")
         return shell
 
+    def _folder(self):
+        if not getattr(self, "tmp", None):
+            self.tmp = Path(tempfile.mkdtemp(prefix="orca-duet-test-ps1-"))
+            self.addCleanup(shutil.rmtree, self.tmp, True)
+            self.store = self.tmp / "tasks.jsonl"
+            (self.tmp / "fake-scheduler.ps1").write_text(FAKE_SCHEDULER, encoding="ascii", newline="\n")
+        return self.tmp
+
     def _run(self, *more, port=None, config=True, python=sys.executable):
-        """The script as a person would run it, in a process that has a home folder of the test. The port is
-        named in a config file of the test (never the one of the person who runs the tests)."""
-        tmp = Path(tempfile.mkdtemp(prefix="orca-duet-test-ps1-"))
-        self.addCleanup(shutil.rmtree, tmp, True)
+        """The script as a person would run it, in a process that has a home folder of the test and the
+        stand-in for the Task Scheduler. The port is named in a config file of the test (never the one of
+        the person who runs the tests)."""
+        tmp = self._folder()
         self.port = port or _free_port()
-        if not getattr(self, "_made", None):
-            self._made = []
-            self.addCleanup(self._leave_no_task)
-        self._made.append((self.port, str(tmp)))
         cfg = tmp / "config.toml"
         cfg.write_text(f"port = {self.port}\n", encoding="utf-8", newline="\n")
         self.cfg = str(cfg)
-        args = [self._shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PS1), *more,
-                "-Python", python]
+        words = [*more]
+        if python is not None:
+            words += ["-Python", python]
         if config:
-            args += ["-Config", self.cfg]
-        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=120, env=child_env(tmp / "home"), cwd=str(tmp))
+            words += ["-Config", self.cfg]
+        line = " ".join(w if re.fullmatch(r"-[A-Za-z]+", w) and w[1:] in PS1_PARAMS else "'" + w.replace("'", "''") + "'"
+                        for w in words)
+        run = tmp / "run.ps1"
+        run.write_text(
+            '$ErrorActionPreference = "Stop"\n'
+            f". '{tmp / 'fake-scheduler.ps1'}'\n"
+            'if ($PSModuleAutoLoadingPreference -ne "None") { Write-Output "NO STAND-IN"; exit 97 }\n'
+            'if (Get-Module ScheduledTasks) { Write-Output "NO STAND-IN"; exit 97 }\n'
+            f'foreach ($name in @({", ".join(chr(34) + n + chr(34) for n in SCHEDULER_COMMANDS)})) {{\n'
+            '    if ((Get-Command $name).CommandType -ne "Function") { Write-Output "NO STAND-IN"; exit 97 }\n'
+            '}\n'
+            f"& '{PS1}' {line}\n"
+            "$code = $LASTEXITCODE\n"
+            'if (Get-Module ScheduledTasks) { Write-Output "THE REAL MODULE WAS LOADED"; exit 98 }\n'
+            "exit $code\n", encoding="utf-8-sig", newline="\n")
+        env = child_env(tmp / "home")
+        env["ORCA_DUET_TEST_TASKS"] = str(self.store)
+        r = subprocess.run([self._shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(run)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                           env=env, cwd=str(tmp))
+        self.assertNotIn(r.returncode, (97, 98), r.stdout + r.stderr)
+        self.assertNotIn("NO STAND-IN", r.stdout)
+        self.assertNotIn("THE REAL MODULE WAS LOADED", r.stdout)
+        return r
 
-    def _leave_no_task(self):
-        """No test registers a task. Should a changed script do it all the same, the task is taken out again
-        here (only one that names the folder of this very test) and the test fails: a task left behind would
-        run every minute on the computer of the person who runs the tests."""
-        if os.name != "nt":
-            return
-        checks = "; ".join(
-            f"$t = Get-ScheduledTask -TaskPath '\\orca-duet-mcp\\' -TaskName 'keep-running-{port}' "
-            f"-ErrorAction SilentlyContinue; if ($t -and ([string]$t.Actions[0].Arguments).Contains('{folder}')) "
-            f"{{ Unregister-ScheduledTask -TaskPath '\\orca-duet-mcp\\' -TaskName 'keep-running-{port}' "
-            f"-Confirm:$false; 'REMOVED keep-running-{port}' }}" for port, folder in self._made) + "; exit 0"
-        r = subprocess.run([self._shell(), "-NoProfile", "-Command", checks], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=120)
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, ""), r.stdout + r.stderr)
+    def _put(self, port, *, python=None, config=None, script=None, folder="\\orca-duet-mcp\\", name=None,
+             described=True, actions=None):
+        """Put a task into the stand-in, as this script (or something else) would have registered it."""
+        self._folder()
+        python = python or sys.executable
+        runner = str(Path(python).with_name("pythonw.exe"))
+        script = script or str(PS1.parent / "keep_running.py")
+        arguments = f'"{script}" --python "{python}" --start-in orca'
+        if config:
+            arguments += f' --config "{config}"'
+        task = {"TaskPath": folder, "TaskName": name or f"keep-running-{port}",
+                "Description": (f"Starts the orca-duet MCP server when nothing listens on 127.0.0.1:{port}."
+                                if described else "Something else."),
+                "Actions": actions if actions is not None else [{"Execute": runner, "Arguments": arguments}]}
+        with open(self.store, "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(task) + "\n")
+        return task
 
     def _tasks(self):
-        r = subprocess.run([self._shell(), "-NoProfile", "-Command",
-                            "(Get-ScheduledTask -TaskPath '\\orca-duet-mcp\\' -ErrorAction SilentlyContinue | "
-                            "ForEach-Object { $_.TaskName }) -join ','"],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return r.stdout.strip()
+        self._folder()
+        if not self.store.exists():
+            return []
+        return [json.loads(x) for x in self.store.read_text(encoding="utf-8-sig").split("\n") if x.strip()]
 
-    @unittest.skipUnless(os.name == "nt", "the Task Scheduler is a part of Windows")
-    def test_a_real_dry_run_registers_nothing_and_says_so(self):
-        before = self._tasks()
+    def _names(self):
+        return [t["TaskPath"] + t["TaskName"] for t in self._tasks()]
+
+    def _calls(self):
+        log = Path(str(self.store) + ".log")
+        return [x.split("|") for x in log.read_text(encoding="utf-8-sig").split("\n") if x] if log.exists() else []
+
+    def test_no_test_reaches_the_task_scheduler_of_this_computer(self):
+        """Every run of PowerShell in this file goes through _run, which puts the stand-in in place and
+        stops when it is not there. The script names the three commands plainly (a name with its module in
+        front would pass the stand-in by)."""
+        src = Path(__file__).read_text(encoding="utf-8")
+        tests = src[src.index("class WindowsTaskScriptTest"):src.index("class LaunchdFileTest")]
+        self.assertEqual(tests.count("subprocess.run([self." + "_shell()"), 1)
+        self.assertEqual(src.count("self." + "_shell()"), 1)
+        self.assertEqual(len(re.findall(r"[\"'](powershell|pwsh)[\"']", src)), 2)         # the two names in _shell
+        self.assertNotIn("ScheduledTasks\\", self.text)
+        self.assertNotIn("schtasks", self.text)
+        self.assertNotIn("Schedule.Service", self.text)
+        for name in SCHEDULER_COMMANDS:
+            self.assertIn(f"function {name} {{", FAKE_SCHEDULER)
+        head = FAKE_SCHEDULER.strip().split("\n")
+        self.assertEqual(head[1], '$PSModuleAutoLoadingPreference = "None"')
+        self.assertTrue(head[0].startswith("Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility "))
+        self.assertNotIn("ScheduledTasks", FAKE_SCHEDULER)
+        # every command of the scheduler the script calls has a stand-in, and the script loads no module itself
+        called = set(re.findall(r"\b([A-Z][a-z]+-ScheduledTask[A-Za-z]*)\b", self.text))
+        self.assertEqual(called, set(SCHEDULER_COMMANDS))
+        for word in ("Import-Module", "using module", "#Requires", "Get-CimInstance", "New-Object -ComObject"):
+            self.assertNotIn(word, self.text)
+
+    def test_the_stand_in_serves_the_calls_of_the_script(self):
+        mine = self._put(40001, config="C:\\x\\c.toml")
+        r = self._run("-Uninstall", "-DryRun", "-Port", "40001", config=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Dry run: -Uninstall would remove the task named above.", r.stdout)
+        self.assertIn(mine["Actions"][0]["Arguments"], r.stdout)
+        self.assertEqual(self._calls(), [["get", "\\orca-duet-mcp\\", ""]])
+
+    def test_a_dry_run_registers_nothing_and_says_so(self):
         r = self._run("-Uninstall", "-DryRun")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("There is no such task. Nothing was changed.", r.stdout)
@@ -569,12 +838,10 @@ class WindowsTaskScriptTest(unittest.TestCase):
                 self.assertIn(f'--config "{self.cfg}"', r.stdout)
                 self.assertIn('--worktree "path:C:/src/my app"', r.stdout)
                 self.assertNotIn("Registered.", r.stdout)
-                self.assertNotIn(f"keep-running-{self.port}", self._tasks())
-        self.assertEqual(self._tasks(), before)
+        self.assertEqual(self._tasks(), [])
+        self.assertNotIn("register", [c[0] for c in self._calls()])
 
-    @unittest.skipUnless(os.name == "nt", "the Task Scheduler is a part of Windows")
     def test_a_port_that_is_not_the_port_of_the_server_registers_nothing(self):
-        before = self._tasks()
         other = _free_port()
         for more in (["-Install"], []):
             with self.subTest(more):
@@ -583,37 +850,182 @@ class WindowsTaskScriptTest(unittest.TestCase):
                 self.assertIn("but the server will read", r.stdout)
                 self.assertIn("The port could not be settled. Nothing was changed.", r.stdout)
                 self.assertNotIn("Task      :", r.stdout)
-        self.assertEqual(self._tasks(), before)
+        self.assertEqual(self._tasks(), [])
         r = self._run("-Port", "0")                              # not given
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         port = _free_port()
         r = self._run("-Port", str(port), port=port)             # the same port: fine
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"keep-running-{port}\n", r.stdout)
+        self.assertEqual(self._calls(), [])
 
-    @unittest.skipUnless(os.name == "nt", "the Task Scheduler is a part of Windows")
+    def test_install_registers_one_task_and_uninstall_removes_that_one(self):
+        other = self._put(40002, script="C:\\elsewhere\\autostart\\keep_running.py")      # another copy's task
+        r = self._run("-Install", "-Worktree", "path:C:/src/app")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Registered.", r.stdout)
+        (made,) = [t for t in self._tasks() if t != other]
+        self.assertEqual((made["TaskPath"], made["TaskName"]), ("\\orca-duet-mcp\\", f"keep-running-{self.port}"))
+        self.assertEqual(made["Description"],
+                         f"Starts the orca-duet MCP server when nothing listens on 127.0.0.1:{self.port}.")
+        (action,) = made["Actions"]
+        self.assertEqual(action["Execute"], str(Path(sys.executable).with_name("pythonw.exe")))
+        self.assertEqual(action["Arguments"],
+                         f'"{PS1.parent / "keep_running.py"}" --python "{sys.executable}" --start-in orca '
+                         f'--config "{self.cfg}" --worktree "path:C:/src/app"')
+        self.assertEqual((made["RunLevel"], made["LogonType"], made["Triggers"]),
+                         ("Limited", "Interactive", ["logon", "every 00:01:00"]))
+        self.assertEqual([c[0] for c in self._calls()], ["register"])
+        port = self.port
+        r = self._run("-Uninstall", port=port)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Removed the task.", r.stdout)
+        self.assertEqual(self._tasks(), [other])
+        # the list, then that very task once more by its name, then the removal of that name
+        self.assertEqual(self._calls()[1:], [["get", "\\orca-duet-mcp\\", ""],
+                                             ["get", "\\orca-duet-mcp\\", f"keep-running-{port}"],
+                                             ["unregister", "\\orca-duet-mcp\\", f"keep-running-{port}"]])
+
     def test_removing_a_task_that_is_not_there_changes_nothing(self):
-        before = self._tasks()
         for more in ([], ["-Port", str(_free_port())], ["-DryRun"]):
             with self.subTest(more):
                 r = self._run("-Uninstall", *more)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("There is no such task. Nothing was changed.", r.stdout)
-        self.assertEqual(self._tasks(), before)
+        self.assertNotIn("unregister", [c[0] for c in self._calls()])
 
-    @unittest.skipUnless(os.name == "nt", "the Task Scheduler is a part of Windows")
+    def test_a_task_in_use_with_the_same_number_is_not_removed_by_the_settings_of_another(self):
+        """What the review found: a task of the same keeper, registered with another Python and another
+        config file, has the number that is asked for. Everything given must fit; the number alone does not."""
+        in_use = self._put(40003, python="C:\\in-use\\.venv\\Scripts\\python.exe", config="C:\\in-use\\config.toml")
+        for more, config, says in (
+                (["-Port", "40003"], True, "its program is C:\\in-use\\.venv\\Scripts\\pythonw.exe"),
+                (["-Port", "40003"], False, "its program is"),
+                ([], True, "its program is"),
+                ([], False, "its program is"),
+                (["-DryRun", "-Port", "40003"], True, "it was not registered with the config file")):
+            with self.subTest(more=more, config=config):
+                r = self._run("-Uninstall", *more, config=config)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("A task of this keeper is registered, but it is not the one asked for:", r.stdout)
+                self.assertIn(says, r.stdout)
+                self.assertIn("Nothing was changed.", r.stdout)
+                self.assertNotIn("Removed", r.stdout)
+                self.assertEqual(self._tasks(), [in_use])
+        # the same Python, another config file: the config that was given decides, with and without the number
+        same_python = self._put(40004, config="C:\\in-use\\config.toml")
+        for more in (["-Port", "40004"], []):
+            with self.subTest(more=more, what="config"):
+                r = self._run("-Uninstall", *more)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("it was not registered with the config file " + self.cfg, r.stdout)
+                self.assertEqual(self._tasks(), [in_use, same_python])
+        # a program that only has the file name of a Python is not this Python
+        r = self._run("-Uninstall", "-Port", "40004", config=False, python="C:\\other\\python.exe")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("not the Python given here (C:\\other\\python.exe)", r.stdout)
+        # the number of another task with the config of this one: both were given, they do not meet
+        mine = self._put(40005, config="C:\\mine\\config.toml")
+        r = self._run("-Uninstall", "-Port", "40004", "-Config", "C:\\mine\\config.toml", config=False)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        r = self._run("-Uninstall", "-Port", "40005", "-Config", "C:\\in-use\\config.toml", config=False)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self._tasks(), [in_use, same_python, mine])
+        self.assertNotIn("unregister", [c[0] for c in self._calls()])
+        # and when everything fits, that one goes and the others stay
+        r = self._run("-Uninstall", "-Port", "40005", "-Config", "C:\\mine\\config.toml", config=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self._tasks(), [in_use, same_python])
+        self.assertEqual(self._calls()[-1], ["unregister", "\\orca-duet-mcp\\", "keep-running-40005"])
+
+    def test_a_task_that_this_script_did_not_make_is_left_alone(self):
+        keeper_py = str(PS1.parent / "keep_running.py")
+        python = sys.executable
+        runner = str(Path(python).with_name("pythonw.exe"))
+        line = f'"{keeper_py}" --python "{python}" --start-in orca'
+        kept = [
+            self._put(40010, script="C:\\elsewhere\\keep_running.py"),                       # another script
+            self._put(40011, described=False),                                              # not our description
+            self._put(40012, actions=[{"Execute": runner, "Arguments": line},
+                                      {"Execute": "calc.exe", "Arguments": ""}]),             # two actions
+            self._put(40013, actions=[{"Execute": "cmd.exe", "Arguments": "/c " + line}]),   # the keeper is not first
+            self._put(40014, folder="\\"),                                                  # another task folder
+            self._put(40015, name="keep-running-40015-old"),                                # another name
+            self._put(40016, folder="\\Microsoft\\Windows\\Something\\"),
+        ]
+        for more in ([], ["-Port", "40010"], ["-Port", "40011"], ["-Port", "40012"], ["-Port", "40013"],
+                     ["-Port", "40014"], ["-Port", "40015"], ["-Port", "40016"]):
+            with self.subTest(more=more):
+                r = self._run("-Uninstall", *more, config=False)
+                self.assertIn("Nothing was changed.", r.stdout, r.stdout + r.stderr)
+                self.assertNotIn("Removed", r.stdout)
+                self.assertEqual(self._tasks(), kept)
+        r = self._run("-Uninstall", "-Port", "40010", config=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("It was not made by this script, so it is left alone.", r.stdout)
+        self.assertNotIn("unregister", [c[0] for c in self._calls()])
+        # the script never lists another folder than its own
+        self.assertEqual({c[1] for c in self._calls()}, {"\\orca-duet-mcp\\"})
+
+    def test_with_two_tasks_that_fit_it_asks_which_one(self):
+        a, b = self._put(40020), self._put(40021)
+        r = self._run("-Uninstall", config=False)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("More than one task of this keeper is registered:", r.stdout)
+        self.assertEqual(self._tasks(), [a, b])
+        r = self._run("-Uninstall", "-Port", "40021", config=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self._tasks(), [a])
+
+    def test_a_task_that_changed_between_the_look_and_the_removal_stays(self):
+        """Right after the list was read, the task of that name becomes another one (as if someone had
+        registered it anew). The script reads it again before it removes anything."""
+        python = sys.executable
+        runner = str(Path(python).with_name("pythonw.exe"))
+        for n, then in enumerate((
+                {"Actions": [{"Execute": runner, "Arguments": '"C:\\elsewhere\\keep_running.py" --python "x"'}]},
+                {"Description": "Something else."},
+                {"Actions": [{"Execute": "C:\\in-use\\pythonw.exe",
+                              "Arguments": f'"{PS1.parent / "keep_running.py"}" --python "C:\\in-use\\python.exe"'}]},
+                {"Actions": [{"Execute": runner, "Arguments": f'"{PS1.parent / "keep_running.py"}" --python "{python}" '
+                                                              f'--start-in orca --config "C:\\in-use\\c.toml"'}]},
+                None)):
+            with self.subTest(then=then):
+                self.store.unlink(missing_ok=True) if getattr(self, "store", None) else None
+                first = self._put(40030 + n)
+                later = Path(str(self.store) + ".then")
+                later.write_text("" if then is None else json.dumps({**first, **then}) + "\n",
+                                 encoding="utf-8", newline="\n")
+                r = self._run("-Uninstall", "-Port", str(40030 + n), config=False)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("The task changed or went away while this script looked at it. Nothing was changed.",
+                              r.stdout)
+                self.assertFalse(later.exists())                # (the change did happen)
+                self.assertEqual(self._tasks(), [] if then is None else [{**first, **then}])
+        self.assertNotIn("unregister", [c[0] for c in self._calls()])
+
     def test_uninstall_does_not_need_the_settings_of_the_server(self):
         """The config file the task was made with may be gone or name another port by now. -Uninstall looks
         at what is registered and never asks the keeper where the server listens."""
-        before = self._tasks()
-        r = self._run("-Uninstall", "-Config", str(Path(tempfile.gettempdir()) / "orca-duet-no-such-file.toml"),
-                      config=False)
+        gone = str(Path(tempfile.gettempdir()) / "orca-duet-no-such-file.toml")
+        r = self._run("-Uninstall", "-Config", gone, config=False)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("There is no such task. Nothing was changed.", r.stdout)
         self.assertNotIn("could not be settled", r.stdout)
-        r = self._run("-Uninstall", python=str(Path(tempfile.gettempdir()) / "no-such-python.exe"))
+        task = self._put(40040, config=gone)
+        r = self._run("-Uninstall", config=False)               # no hint at all: the one task of this keeper
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self._tasks(), before)
+        self.assertIn("Removed the task.", r.stdout)
+        self.assertEqual(self._tasks(), [])
+        # a Python that is gone does not keep its task in: it is named, and the task registered with it goes
+        no_python = str(Path(tempfile.gettempdir()) / "no-such-venv" / "python.exe")
+        task = self._put(40041, python=no_python, config=gone)
+        r = self._run("-Uninstall", config=False)               # the Python of the test is not that one
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self._tasks(), [task])
+        r = self._run("-Uninstall", "-Config", gone, config=False, python=no_python)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self._tasks(), [])
         # in the script: the whole -Uninstall branch ends before the keeper is asked
         branch = self.text.index("if ($Uninstall) {")
         asks = self.text.index('$ask = @($keeper, "--where")')
@@ -622,7 +1034,6 @@ class WindowsTaskScriptTest(unittest.TestCase):
         self.assertEqual(self.text[branch:asks].count("& $Python"), 0)
         self.assertEqual(self.text.count("if ($Uninstall) {"), 1)
 
-    @unittest.skipUnless(os.name == "nt", "a Windows command line")
     def test_a_relative_config_becomes_a_full_path_in_the_task(self):
         r = self._run("-Config", "config.toml", config=False)           # (the test runs the script in that folder)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -630,8 +1041,13 @@ class WindowsTaskScriptTest(unittest.TestCase):
         self.assertIn(f"keep-running-{self.port}\n", r.stdout)
         r = self._run("-Config", ".\\config.toml", config=False)
         self.assertIn(f'--config "{self.cfg}"', r.stdout)
+        # and -Uninstall holds the same full path against the task
+        task = self._put(self.port, config=self.cfg)
+        r = self._run("-Uninstall", "-DryRun", "-Config", "config.toml", config=False, port=self.port)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("would remove the task named above", r.stdout)
+        self.assertEqual(self._tasks(), [task])
 
-    @unittest.skipUnless(os.name == "nt", "a Windows command line")
     def test_the_arguments_of_the_task_come_back_as_they_were_given(self):
         """The line the scheduler will run is given to a real program as a Windows command line: every
         value arrives whole, also one that ends in backslashes (which would swallow the closing quote)."""
@@ -654,12 +1070,13 @@ class WindowsTaskScriptTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertNotIn("Arguments :", r.stdout)
 
-    @unittest.skipUnless(os.name == "nt", "the Task Scheduler is a part of Windows")
     def test_install_and_uninstall_together_change_nothing(self):
+        self._put(40050)
         r = self._run("-Install", "-Uninstall")
         self.assertEqual(r.returncode, 2)
         self.assertIn("Nothing was changed.", r.stdout + r.stderr)
         self.assertNotIn("Task      :", r.stdout)
+        self.assertEqual(self._calls(), [])
 
 
 class LaunchdFileTest(unittest.TestCase):
