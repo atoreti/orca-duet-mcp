@@ -30,7 +30,8 @@ port = 8791
 # This does not move the config file: it is still read from ~/.config/orca-duet-mcp/config.toml or --config.
 state_dir = ""
 
-# Line put at the top of every question, so the bot knows the message came from claude.ai.
+# The second line of every question. The first line is a fixed mark the code writes ("[AI-written via
+# orca-duet] ..."), which no setting changes. May be empty.
 body_prefix = "Request from Duet (claude.ai):"
 
 # Door lock: after auth_fail_limit failed attempts within auth_fail_window_sec seconds,
@@ -42,5 +43,85 @@ auth_fail_limit = 5
 auth_fail_window_sec = 60
 auth_lockout_sec = 300
 
-# At most this many questions sent per rolling hour. 0 turns sending off (read-only server).
+# At most this many sends per rolling hour, for ask_orchestrator, answer_item and answer_ticket together.
+# 0 turns sending off.
 send_limit_per_hour = 20
+
+# ---- New in 0.3.0. Every key below is optional; the values shown are the defaults.
+
+# Bots ask_orchestrator may send to besides the orchestrator (its argument "bot"). Empty = the orchestrator only.
+send_bots = []
+# Allow ask_orchestrator(kind="handoff"): the bot takes the work over.
+enable_handoff = false
+
+# list_needs_you also returns the chats that stopped at a question card ("cards") and the other chats that
+# wait for a person ("waitingOther"). These are chats of EVERY agent on this Orca, not only of your bots.
+# Off unless you turn it on: with false, list_needs_you reads no chat at all, as in 0.2.0.
+enable_cards = false
+
+# answer_item: carry your own words to the bot that asked a question in an item. Off unless you turn it on.
+# Read "Who wrote a message: the marks" in the README first, and keep the tool on "ask every time" in claude.ai.
+enable_answer_item = false
+
+# answer_ticket: carry your own words to a ticket tool of your own. Needs enable_answer_ticket = true AND a
+# command. A command is a list (program, then arguments); it is never run through a shell. "{id}" becomes
+# the ticket id. The words go to the command's standard input ("stdin"), or replace "{text}" in one
+# argument ("arg"). ticket_list_command prints the open tickets as JSON
+# ([{"id": "...", "title": "...", "question": "..."}]) and fills "tickets" in list_needs_you.
+enable_answer_ticket = false
+ticket_answer_command = []
+# ticket_answer_command = ["python", "C:/tools/ticket.py", "answer", "{id}"]
+ticket_list_command = []
+ticket_text_via = "stdin"
+
+# The command gate. Every tool of it is off unless you turn it on here; with all four false the server
+# lists the tools 0.2.0 listed. Read "The command gate" in the README first.
+# orca_help prints `orca ... --help`. orca_read can return the records of chats of every agent on this Orca.
+# orca_write runs the writes policy.toml calls undoable.
+enable_orca_help = false
+enable_orca_read = false
+enable_orca_write = false
+# orca_write_confirm runs writes that cannot be undone in Orca, reach outside it or run later. Off unless set.
+enable_orca_write_confirm = false
+# At most this many writes through the gate per rolling hour. 0 = none.
+write_limit_per_hour = 60
+# The table of the gate. Empty = policy.toml next to server.py.
+policy_file = ""
+
+# Where replies to sent questions arrive: "run" (an Orca Run of this server; a reply that comes while the
+# server is stopped is found after the next start) or "terminal" (the terminal the server runs in, as in 0.2.0).
+reply_inbox = "run"
+
+# What stands between the internet and this server: "none", "tailscale-funnel" or "other".
+# Only `python server.py --check` uses it; the server never opens or closes an entrance.
+entrance = "none"
+
+# ---- Added before 0.3.0 was finished. All off (or empty) by default; see "Added to 0.3.0" in the README.
+
+# The read tools add "spoken" to each item (its parts for a conversation by voice), and the server's
+# instructions tell Claude how to say them. Nothing is reworded by the server.
+enable_spoken = false
+# progress: how a sent question or an item stands. It returns the title and status of items of your bots in
+# EVERY state (also in progress, done), and the titles of the work those bots started.
+enable_progress = false
+# catch_up: what changed since the last time it was called (new, changed and gone items, unheard replies).
+enable_catch_up = false
+# health: whether Orca answers, whether sending is possible, what is left of the limits. No text of Orca.
+enable_health = false
+# my_answers: when which question got a carried answer. Never the words (they are not kept).
+enable_my_answers = false
+# snooze: put a waiting item aside for some hours. Written in state_dir only; Orca and the bot are not told.
+enable_snooze = false
+# ask_orchestrator holds a new request back once when it sent an earlier request to the same bot in the last
+# 24 hours, with or without a reply (a reply does not say that the work is done); Claude then asks you, and
+# sends it with confirm_new=true when you say so. With this on, the subject of each request is kept in
+# sent.jsonl (never the body).
+check_pending_before_ask = false
+
+# Requests you send often, sent by name: ask_orchestrator(preset="morning"). Config file only. Each is sent
+# with the same first line as every request (the one that says an AI sent it).
+# This table must stay at the end of the file: in TOML everything after a [table] line belongs to it.
+[presets]
+# [presets.morning]
+# subject = "Plan for today"
+# body = "Put together what is on for today and what waits for me."

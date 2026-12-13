@@ -31,13 +31,40 @@ BOT_B = "Research bot"
 BOT_C = "Writer bot"
 
 
+def _loads(text):
+    """json.loads for what a tool returned: the result of a read tool starts with server.DATA_LINE, and the
+    JSON comes after it. (That the line is there is tested on its own, in MarksTest and DataLineTest.)"""
+    text = str(text)
+    if text.startswith(server.DATA_LINE + "\n"):
+        text = text[len(server.DATA_LINE) + 1:]
+    return json.loads(text)
+
+
 def test_config(**kw):
+    # The tests that were written for 0.2.0 run with what 0.2.0 did: no cards in list_needs_you, replies in
+    # the inbox of the terminal. The tests of the new parts turn them on themselves.
     base = dict(orchestrator=ORCH, bots=[ORCH, BOT_B, BOT_C], state_dir=str(Path(_TMP) / "state"),
-                orca_exe=sys.executable)
+                orca_exe=sys.executable, enable_cards=False, reply_inbox="terminal")
     base.update(kw)
     return server.Config(**base)
 
 
+# The same call again within 10 seconds is not run twice (server.Dedup). The tests of 0.2.0 send the same
+# question several times in a row and mean every one of them; DedupTest sets a window of its own.
+server.DEDUP_SEC = 0.0
+# No test may look at port 8791, the default port: a server the person really runs may listen there, and
+# port_state() would send it a request. A test that gets as far as the start of the server names a port of
+# its own or replaces port_state().
+_port_state = server.port_state
+
+
+def _port_state_not_8791():
+    if server.CFG.port == 8791:
+        raise AssertionError("a test looked at port 8791, where a real server may be running")
+    return _port_state()
+
+
+server.port_state = _port_state_not_8791
 server.configure(test_config())
 _STATE_BEFORE_ANY_TEST = server.CFG.state_path  # checked below, independent of test order
 logging.getLogger("httpx2").setLevel(logging.WARNING)  # the HTTP test client would print one line per request
@@ -54,14 +81,16 @@ class IsolationTest(unittest.TestCase):
         self.assertTrue(str(server.CFG.state_path).startswith(_TMP))
 
     def test_gate_log_goes_to_temp(self):
+        """The default state folder is looked for in a home folder made for this test: the real one of the
+        person who runs the tests is not even looked at (a server of theirs may be writing its log there)."""
         from starlette.testclient import TestClient
-        before = server.default_state_dir() / "calls.log"
-        size = before.stat().st_size if before.exists() else None
-        quiet = server.DoorNotices(emit=lambda line: None)
-        TestClient(server.BearerGate(lambda *a: None, "k" * 64, notices=quiet)).post("/mcp")
-        self.assertTrue((server.CFG.state_path / "calls.log").exists())
-        after = before.stat().st_size if before.exists() else None
-        self.assertEqual(size, after)
+        home = Path(tempfile.mkdtemp(prefix="home-", dir=_TMP))
+        with mock.patch.object(Path, "home", return_value=home):
+            self.assertEqual(server.default_state_dir(), home / ".config" / "orca-duet-mcp")
+            quiet = server.DoorNotices(emit=lambda line: None)
+            TestClient(server.BearerGate(lambda *a: None, "k" * 64, notices=quiet)).post("/mcp")
+            self.assertTrue((server.CFG.state_path / "calls.log").exists())
+            self.assertEqual(list(home.iterdir()), [])              # nothing was made in the default place
 
 
 class _Base(unittest.TestCase):
@@ -123,8 +152,10 @@ class GuardTest(_Base):
 
     def test_body_gets_prefix_and_goes_to_orchestrator(self):
         a = server.build_send("subject", "body")
-        self.assertEqual(a[9], server.CFG.body_prefix + "\nbody")
+        self.assertEqual(a[9], server.AI_LINE + "\n" + server.CFG.body_prefix + "\nbody")
         self.assertEqual(a[3], f"bot:{ORCH}")
+        self.assertEqual(a, ["orchestration", "send", "--to", f"bot:{ORCH}", "--type", "question",
+                             "--subject", "subject", "--body", a[9], "--json"])     # the shape of 0.2.0
 
     def test_run_orca_never_spawns_for_bad_args(self):
         with mock.patch("subprocess.run") as run:
@@ -201,7 +232,7 @@ class OpenItemsOnlyTest(_Base):
     def test_open_items_are_shown(self):
         for status in ("needs_you", "waiting", "needs-you"):
             with self.subTest(status=status):
-                d = json.loads(self._show(_shown(_item(status=status))))
+                d = _loads(self._show(_shown(_item(status=status))))
                 self.assertEqual((d["item"]["number"], d["item"]["status"]), (7, status))
                 self.assertEqual(d["item"]["description"], SECRET_TEXT + " description")
                 self.assertEqual(d["recentEvents"][0]["text"], SECRET_TEXT + " event")
@@ -252,8 +283,9 @@ class OrcaShapeTest(_Base):
     It is never passed on as "nothing there"; a really empty list is a normal answer."""
 
     def _list(self, by_bot):
+        """The "items" part of list_needs_you: one entry for each bot."""
         with mock.patch.object(server, "run_orca", side_effect=lambda a: by_bot[a[4]]):
-            return json.loads(server._wrap("list_needs_you", server.do_list_needs_you))
+            return _loads(server._wrap("list_needs_you", server.do_list_needs_you))["items"]
 
     def test_empty_list_is_normal(self):
         empty = {"botId": "b", "botName": ORCH, "items": [], "counts": {}}
@@ -327,7 +359,7 @@ class OrcaShapeTest(_Base):
         events = [_event() | {"data": {}}, _event() | {"data": {"note": "a note"}},
                   _event() | {"data": {"text": None, "from": "waiting", "to": "done"}, "id": None, "kind": None}]
         with mock.patch.object(server, "run_orca", return_value={"item": item, "events": events}):
-            d = json.loads(server._wrap("show_item", server.do_show_item, ORCH, 1))
+            d = _loads(server._wrap("show_item", server.do_show_item, ORCH, 1))
         self.assertEqual([e["text"] for e in d["recentEvents"]], ["", "a note", ""])
         self.assertIsNone(d["item"]["description"])
 
@@ -428,7 +460,7 @@ class OrcaShapeTest(_Base):
         return server.CFG.error_file.read_text(encoding="utf-8")
 
     def test_item_without_events_is_normal(self):
-        d = json.loads(self._show(_shown(_item(), events=[])))
+        d = _loads(self._show(_shown(_item(), events=[])))
         self.assertEqual(d["recentEvents"], [])
 
     def test_result_must_be_an_object(self):
@@ -469,18 +501,18 @@ class OrcaShapeTest(_Base):
                 out = server._wrap("read_replies", server.do_read_replies)
                 self.assertNotIn(SECRET_TEXT, out)
                 self.assertNotIn("the reply", out)
-                q = json.loads(out)["questions"][0]
+                q = _loads(out)["questions"][0]
                 self.assertIn("could not check", q["replies"])
-                self.assertIn("expected form", json.loads(out)["errors"][0])
+                self.assertIn("expected form", _loads(out)["errors"][0])
                 server._wait_calls.clear()
-                waited = json.loads(asyncio.run(server.do_wait_reply("msg_shape00001")))
+                waited = _loads(asyncio.run(server.do_wait_reply("msg_shape00001")))
                 self.assertEqual(waited["status"], "check failed")
         server._wait_calls.clear()
         for good in ({"messages": []}, {"messages": [], "count": 0}):
             with mock.patch.object(server, "run_orca", return_value=good):
-                self.assertEqual(json.loads(server.do_read_replies())["questions"][0]["replies"], "no reply yet")
+                self.assertEqual(_loads(server.do_read_replies())["questions"][0]["replies"], "no reply yet")
         with mock.patch.object(server, "run_orca", return_value={"messages": [ok], "count": 1}):
-            self.assertEqual(json.loads(server.do_read_replies())["questions"][0]["replies"][0]["body"], "the reply")
+            self.assertEqual(_loads(server.do_read_replies())["questions"][0]["replies"][0]["body"], "the reply")
         # empty values and payload text this server has no use for are normal
         for fine in (ok | {"subject": None, "created_at": None}, ok | {"payload": "not json"},
                      ok | {"payload": "[1, 2]"}, ok | {"payload": '"text"'}, ok | {"payload": "{}"},
@@ -489,7 +521,7 @@ class OrcaShapeTest(_Base):
                      ok | {"payload": {"requestId": "msg_shape00001", "botAnswer": {"from": ORCH}}}):
             with self.subTest(fine=str(fine)[:70]), mock.patch.object(server, "run_orca",
                                                                       return_value={"messages": [fine]}):
-                self.assertEqual(json.loads(server.do_read_replies())["questions"][0]["replies"][0]["body"],
+                self.assertEqual(_loads(server.do_read_replies())["questions"][0]["replies"][0]["body"],
                                  "the reply")
 
     def test_one_terminals_odd_inbox_does_not_take_the_others_replies(self):
@@ -507,16 +539,16 @@ class OrcaShapeTest(_Base):
                 out = server._wrap("read_replies", server.do_read_replies)
                 self.assertFalse(out.startswith("Failed"), out)
                 self.assertNotIn(SECRET_TEXT, out)
-                q = {d["questionId"]: d["replies"] for d in json.loads(out)["questions"]}
+                q = {d["questionId"]: d["replies"] for d in _loads(out)["questions"]}
                 self.assertIn("could not check", q["msg_shape00001"])
                 self.assertEqual([r["body"] for r in q["msg_shape00002"]], ["the reply from terminal two"])
-                self.assertEqual(len(json.loads(out)["errors"]), 1)
+                self.assertEqual(len(_loads(out)["errors"]), 1)
                 self.assertEqual((_last_log()["ok"], _last_log()["note"]), (False, "inbox_failed"))
 
     def test_send_answered_ok_without_a_result_is_delivered_but_not_followable(self):
         fake = mock.Mock(stdout='{"ok": true, "result": null}', stderr="", returncode=0)
         with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": H1}), mock.patch("subprocess.run", return_value=fake):
-            d = json.loads(server._wrap("ask_orchestrator", server.do_ask_orchestrator, "s", "b"))
+            d = _loads(server._wrap("ask_orchestrator", server.do_ask_orchestrator, "s", "b"))
         self.assertEqual((d["sent"], d["status"]), (True, "accepted_untracked"))
 
 
@@ -533,14 +565,15 @@ class DataNotInstructionsTest(_Base):
         self.assertIn("are refused", tools["show_item"])
 
     def test_results_keep_their_form(self):
-        """The note lives in the descriptions; nothing is added to the results."""
+        """The fields of an item and of an event are the ones of 0.2.0; the items of each bot are under "items"."""
         with mock.patch.object(server, "run_orca", return_value={"items": [_item(1, "waiting")]}):
-            out = json.loads(server.do_list_needs_you())
-        self.assertEqual(sorted(out), sorted(server.CFG.bot_list))
-        self.assertEqual(sorted(out[ORCH][0]), sorted(["number", "bot", "title", "status", "doneMeans", "question",
-                                                       "wait", "lastActivityAt"]))
+            out = _loads(server.do_list_needs_you())
+        self.assertEqual(sorted(out), ["asOf", "errors", "items", "newSince", "truncated"])
+        self.assertEqual(sorted(out["items"]), sorted(server.CFG.bot_list))
+        self.assertEqual(sorted(out["items"][ORCH][0]), sorted(["number", "bot", "title", "status", "doneMeans",
+                                                                "question", "wait", "lastActivityAt"]))
         with mock.patch.object(server, "run_orca", return_value=_shown(_item(1, "waiting"))):
-            shown = json.loads(server.do_show_item(ORCH, 1))
+            shown = _loads(server.do_show_item(ORCH, 1))
         self.assertEqual(sorted(shown), ["item", "recentEvents"])
         self.assertEqual(sorted(shown["recentEvents"][0]), ["actor", "at", "id", "kind", "text"])
 
@@ -786,7 +819,7 @@ class SendLimiterTest(_Base):
         try:
             with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": H1}):
                 # Certain failures: orca said no, or the operating system could not start it.
-                for certain in (server.OrcaError("orca said no", kind="error"), FileNotFoundError(2, "no orca"),
+                for certain in (server.OrcaError("orca said no", kind="error", code="not_found"), FileNotFoundError(2, "no orca"),
                                 PermissionError(13, "denied"), NotADirectoryError(20, "not a folder")):
                     with self.subTest(certain=type(certain).__name__), \
                             mock.patch.object(server, "run_orca", side_effect=certain):
@@ -804,7 +837,7 @@ H2 = "term_99999999-2222-3333-4444-555555555555"
 
 
 def _last_log():
-    return json.loads(server.CFG.log_file.read_text(encoding="utf-8").splitlines()[-1])
+    return _loads(server.CFG.log_file.read_text(encoding="utf-8").splitlines()[-1])
 
 
 class SendOutcomeTest(_Base):
@@ -823,7 +856,7 @@ class SendOutcomeTest(_Base):
         return server._wrap("ask_orchestrator", server.do_ask_orchestrator, "the subject", "the body")
 
     def _assert_no_resend_hint(self, out):
-        d = json.loads(out)
+        d = _loads(out)
         self.assertIn("Do not send it again", d["nextSteps"])
         self.assertIn("o not call wait_reply", d["nextSteps"])
         self.assertNotIn("wait_reply(question_id", d["nextSteps"])
@@ -831,7 +864,7 @@ class SendOutcomeTest(_Base):
 
     def test_accepted_and_followable(self):
         with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}):
-            d = json.loads(self._ask())
+            d = _loads(self._ask())
         self.assertEqual((d["sent"], d["status"], d["questionId"], d["to"]),
                          (True, "accepted", self.QID, f"bot:{ORCH}"))
         self.assertIn(f'wait_reply(question_id="{self.QID}")', d["nextSteps"])
@@ -906,7 +939,7 @@ class SendOutcomeTest(_Base):
     def test_plain_true_and_false_are_the_only_clear_answers(self):
         fake = mock.Mock(stdout=json.dumps({"ok": True, "result": {"messageId": self.QID}}), stderr="", returncode=0)
         with mock.patch("subprocess.run", return_value=fake):
-            self.assertEqual(json.loads(self._ask())["status"], "accepted")
+            self.assertEqual(_loads(self._ask())["status"], "accepted")
         for answer in ({"ok": "true", "result": {"items": []}}, {"result": {"items": []}}, {"ok": 1}):
             fake = mock.Mock(stdout=json.dumps(answer), stderr="", returncode=0)
             with self.subTest(answer=answer), mock.patch("subprocess.run", return_value=fake):
@@ -914,19 +947,25 @@ class SendOutcomeTest(_Base):
                     server.run_orca(server.build_list(ORCH))
                 self.assertEqual(cm.exception.kind, "unreadable")
 
-    def test_failure_with_an_odd_error_object_is_a_failure_and_does_not_count(self):
-        server.configure(test_config(send_limit_per_hour=1))
+    def test_failure_with_an_odd_error_object_is_not_known_to_be_a_failure_and_stays_counted(self):
+        """orca said {"ok": false} without a code that says "nothing was done". Whether the message went out
+        is then not known (0.2.0 took every "ok": false for "not sent"): the place stays taken."""
+        answers = ({"ok": False}, {"ok": False, "error": "text " + SECRET_PATH},
+                   {"ok": False, "error": ["x"]}, {"ok": False, "error": {"code": {"a": SECRET_PATH}}})
+        server.configure(test_config(send_limit_per_hour=len(answers)))
         try:
-            for answer in ({"ok": False}, {"ok": False, "error": "text " + SECRET_PATH},
-                           {"ok": False, "error": ["x"]}, {"ok": False, "error": {"code": {"a": SECRET_PATH}}}):
+            for answer in answers:
                 fake = mock.Mock(stdout=json.dumps(answer), stderr="", returncode=1)
                 with self.subTest(answer=str(answer)[:50]), mock.patch("subprocess.run", return_value=fake):
                     out = self._ask()
-                    self.assertTrue(out.startswith("Failed: orca returned an error"), out)
+                    d = _loads(out)
+                    self.assertEqual((d["sent"], d["status"]), (None, "unknown"), out)
+                    self.assertIn("orca returned an error", d["reason"])
                     self.assertNotIn("unexpected error", out)
                     self.assertNotIn("secret-folder", out)
-            with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}):
-                self.assertEqual(json.loads(self._ask())["status"], "accepted")     # the limit was not used up
+            with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}) as ro:
+                self.assertTrue(self._ask().startswith("Refused: send limit reached"))     # every one was counted
+                ro.assert_not_called()
         finally:
             server.configure(test_config())
 
@@ -950,7 +989,7 @@ class SendOutcomeTest(_Base):
                 first.join(10)
                 self.assertEqual(ro.call_count, 1)
             self.assertTrue(second.startswith("Refused: send limit"), second)
-            self.assertEqual(json.loads(results[0])["status"], "accepted")
+            self.assertEqual(_loads(results[0])["status"], "accepted")
         finally:
             go.set()
             server.configure(test_config())
@@ -960,7 +999,7 @@ class SendOutcomeTest(_Base):
         try:
             exc = subprocess.TimeoutExpired(["orca"], 30)
             with mock.patch.object(server, "run_orca", side_effect=exc) as ro:
-                self.assertEqual(json.loads(self._ask())["status"], "unknown")
+                self.assertEqual(_loads(self._ask())["status"], "unknown")
                 self.assertTrue(self._ask().startswith("Refused: send limit"))
                 self.assertEqual(ro.call_count, 1)
         finally:
@@ -970,7 +1009,7 @@ class SendOutcomeTest(_Base):
         server.configure(test_config(send_limit_per_hour=1))
         try:
             with mock.patch.object(server, "run_orca", return_value={}) as ro:
-                self.assertEqual(json.loads(self._ask())["status"], "accepted_untracked")
+                self.assertEqual(_loads(self._ask())["status"], "accepted_untracked")
                 self.assertTrue(self._ask().startswith("Refused: send limit"))
                 self.assertEqual(ro.call_count, 1)
         finally:
@@ -987,7 +1026,7 @@ class SendOutcomeTest(_Base):
             self.assertIn("not_found", out)
             self.assertNotIn("nextSteps", out)
             with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}):
-                self.assertEqual(json.loads(self._ask())["status"], "accepted")
+                self.assertEqual(_loads(self._ask())["status"], "accepted")
         finally:
             server.configure(test_config())
 
@@ -996,7 +1035,7 @@ class SendOutcomeTest(_Base):
         thousands of digits is refused by Python). The question may have arrived."""
         huge = '{"ok": true, "result": {"messageId": "' + self.QID + '", "n": ' + "9" * 5000 + "}}"
         with self.assertRaises(ValueError):
-            json.loads(huge)                                    # the case this test is about
+            _loads(huge)                                    # the case this test is about
         deep = "[" * 100000 + "]" * 100000
         for stdout in (huge, deep):
             server.configure(test_config(send_limit_per_hour=1))
@@ -1040,7 +1079,7 @@ class SendOutcomeTest(_Base):
                 self.assertTrue(out.startswith("Failed:"), out)
                 self.assertNotIn("secret-folder", out)
             with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}):
-                self.assertEqual(json.loads(self._ask())["status"], "accepted")     # the place was given back
+                self.assertEqual(_loads(self._ask())["status"], "accepted")     # the place was given back
         server.configure(test_config())
 
     def test_orca_not_starting_is_a_failure(self):
@@ -1072,7 +1111,7 @@ class SendOutcomeTest(_Base):
             with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": ""}):
                 self._ask()
             with mock.patch.object(server, "run_orca", return_value={"messageId": self.QID}):
-                self.assertEqual(json.loads(self._ask())["status"], "accepted")
+                self.assertEqual(_loads(self._ask())["status"], "accepted")
         finally:
             server.configure(test_config())
 
@@ -1212,7 +1251,7 @@ class RepliesTest(_Base):
         self.assertIn("reply two", out)
         for secret in ("unrelated letter", "another terminal's letter", "secret plan", "other thing"):
             self.assertNotIn(secret, out)
-        q = {d["questionId"]: d for d in json.loads(out)["questions"]}
+        q = {d["questionId"]: d for d in _loads(out)["questions"]}
         self.assertEqual(q["msg_aaaaaa111"]["replies"][0]["replyId"], "msg_r1")
         self.assertEqual(q["msg_aaaaaa111"]["replies"][0]["from"], ORCH)
         self.assertEqual(q["msg_bbbbbb222"]["replies"][0]["replyId"], "msg_r2")
@@ -1231,7 +1270,7 @@ class RepliesTest(_Base):
         }
         with mock.patch.object(server, "run_orca", side_effect=lambda args: {"messages": inbox[args[3]]}):
             out = server._wrap("read_replies", server.do_read_replies)
-            q = {d["questionId"]: d["replies"] for d in json.loads(out)["questions"]}
+            q = {d["questionId"]: d["replies"] for d in _loads(out)["questions"]}
             self.assertEqual(q[a], "no reply yet")
             self.assertEqual([r["body"] for r in q[b]], ["the real reply to B"])
             for text in ("WRONG-TERMINAL", "TWO-QUESTIONS"):
@@ -1259,7 +1298,7 @@ class RepliesTest(_Base):
                  | {"payload": json.dumps({"requestId": "request-77"})})):
             with self.subTest(name), mock.patch.object(server, "run_orca", return_value={"messages": [letter]}):
                 out = server._wrap("read_replies", server.do_read_replies)
-                self.assertEqual(json.loads(out)["questions"][0]["replies"], "no reply yet")
+                self.assertEqual(_loads(out)["questions"][0]["replies"], "no reply yet")
                 with mock.patch.object(server, "POLL_SEC", 0.01), mock.patch.object(server, "WAIT_SEC", 0.05):
                     waited = asyncio.run(server.do_wait_reply(a))
                 self.assertIn('"not yet"', waited)
@@ -1277,7 +1316,7 @@ class RepliesTest(_Base):
                  | {"payload": json.dumps({"botAnswer": {"from": ORCH}})}),
                 ("payload only", _reply(H1, None, "reply four") | {"payload": json.dumps({"requestId": a})})):
             with self.subTest(name), mock.patch.object(server, "run_orca", return_value={"messages": [letter]}):
-                got = json.loads(server._wrap("read_replies", server.do_read_replies))["questions"][0]["replies"]
+                got = _loads(server._wrap("read_replies", server.do_read_replies))["questions"][0]["replies"]
                 self.assertEqual([r["body"] for r in got], [letter["body"]])
 
     def test_letter_naming_two_questions_of_one_terminal_is_not_returned(self):
@@ -1292,7 +1331,7 @@ class RepliesTest(_Base):
             out = server._wrap("read_replies", server.do_read_replies)
             with mock.patch.object(server, "POLL_SEC", 0.01), mock.patch.object(server, "WAIT_SEC", 0.05):
                 waited = asyncio.run(server.do_wait_reply(a))
-        q = {d["questionId"]: d["replies"] for d in json.loads(out)["questions"]}
+        q = {d["questionId"]: d["replies"] for d in _loads(out)["questions"]}
         self.assertEqual(q[a], "no reply yet")
         self.assertEqual([r["body"] for r in q[c]], ["the real reply to C"])
         self.assertNotIn("TWO-QUESTIONS", out)
@@ -1322,13 +1361,13 @@ class RepliesTest(_Base):
             return {"messages": [_reply(H2, "msg_cccccc333", "the reply")]}
         with mock.patch.object(server, "run_orca", side_effect=orca):
             out = server._wrap("read_replies", server.do_read_replies)
-        q = {d["questionId"]: d["replies"] for d in json.loads(out)["questions"]}
+        q = {d["questionId"]: d["replies"] for d in _loads(out)["questions"]}
         self.assertIsInstance(q["msg_aaaaaa111"], str)
         self.assertIn("could not check", q["msg_aaaaaa111"])
         self.assertNotIn("no reply yet", q["msg_aaaaaa111"])
         self.assertEqual(q["msg_bbbbbb222"], "no reply yet")
         self.assertEqual(q["msg_cccccc333"][0]["body"], "the reply")
-        self.assertEqual(len(json.loads(out)["errors"]), 1)
+        self.assertEqual(len(_loads(out)["errors"]), 1)
         self.assertNotIn("secret-folder", out)
         self.assertEqual((_last_log()["ok"], _last_log()["note"]), (False, "inbox_failed"))
 
@@ -1391,7 +1430,7 @@ class WaitTest(_Base):
                     subprocess.TimeoutExpired([SECRET_PATH], 30), OSError("denied " + SECRET_PATH)):
             with self.subTest(exc=type(exc).__name__), mock.patch.object(server, "run_orca", side_effect=exc) as ro:
                 out = asyncio.run(server._await_wrap("wait_reply", server.do_wait_reply, self.QID))
-                d = json.loads(out)
+                d = _loads(out)
                 self.assertEqual(d["status"], "check failed")
                 self.assertNotEqual(d["status"], "not yet")
                 self.assertEqual(ro.call_count, 1)                  # no polling against a broken inbox
@@ -1426,6 +1465,38 @@ class WaitTest(_Base):
             out = self._run()
         self.assertIn("stopped waiting", out)
         self.assertEqual(ro.call_count, before)
+
+    def test_the_last_call_that_looks_and_the_first_that_does_not_say_different_things(self):
+        with mock.patch.object(server, "run_orca", return_value={"messages": []}) as ro:
+            for _ in range(server.WAIT_CALLS_MAX - 1):
+                self._run()
+            at_the_limit = json.loads(self._run())
+            looked = ro.call_count
+            past_it = json.loads(self._run())
+            self.assertEqual(ro.call_count, looked)                     # nothing was read
+        # the call at the limit looked, so it may say "no reply yet"
+        self.assertEqual(at_the_limit["status"], "not yet")
+        self.assertIn("No reply yet", at_the_limit["nextSteps"])
+        self.assertIn("This was the last call", at_the_limit["nextSteps"])
+        # the call past it did not look, and says that; it never says that there is no reply
+        self.assertEqual((past_it["status"], past_it["checked"]), ("stopped waiting", False))
+        self.assertIn("this call did not look for a reply: do not say that there is no reply", past_it["nextSteps"])
+        self.assertNotIn("No reply yet", past_it["nextSteps"])
+        self.assertIn("call read_replies", past_it["nextSteps"])
+
+    def test_past_the_limit_a_reply_that_cannot_be_followed_is_sent_to_orca_not_to_later(self):
+        qid = "msg_untracked01"
+        server._remember_sent(qid, H1, {"tool": "ask_orchestrator", "to": "Orchestrator", "untracked": "binding"})
+        server._wait_calls[qid] = server.WAIT_CALLS_MAX
+        with mock.patch.object(server, "run_orca", return_value={"messages": []}) as ro:
+            past_it = json.loads(self._run(qid))
+            ro.assert_not_called()
+        self.assertEqual((past_it["status"], past_it["checked"]), ("stopped waiting", False))
+        for part in ("cannot be followed from here", "Please look in Orca on your computer",
+                     "Do not call wait_reply again", "Do not send it again"):
+            self.assertIn(part, past_it["nextSteps"])
+        self.assertNotIn("No reply yet", past_it["nextSteps"])
+        self.assertNotIn("read_replies", past_it["nextSteps"])
 
     def test_ask_tells_next_steps(self):
         with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": H1}), \
@@ -1649,7 +1720,7 @@ class GateTest(unittest.TestCase):
         client = TestClient(server.BearerGate(app, self.key, server.AuthLimiter(3, 60, 300), self.notices))
         r = client.post("/mcp", headers={"Authorization": "Bearer " + self.key, **headers})
         self.assertEqual(r.status_code, 200)   # whatever the Origin is, the request passes
-        rec = [json.loads(ln) for ln in log.read_text(encoding="utf-8").splitlines()]
+        rec = [_loads(ln) for ln in log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(rec), 1)
         self.assertEqual(seen, [rec[0]["origin"]])
         return rec[0], log.read_text(encoding="utf-8")
@@ -1786,7 +1857,7 @@ class GateTest(unittest.TestCase):
         between = asyncio.run(run())
         self.assertEqual(seen, ["https://first.test", "https://second.test", None, "https://third.test"])
         self.assertEqual(between, [server._NO_REQUEST, server._NO_REQUEST, server._NO_REQUEST, "outer value"])
-        recs = [json.loads(ln) for ln in log.read_text(encoding="utf-8").splitlines()]
+        recs = [_loads(ln) for ln in log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([(r["tool"], r.get("origin", "no field")) for r in recs],
                          [("probe", "https://first.test"), ("outside", "no field"), ("probe", "https://second.test"),
                           ("probe", None), ("probe", "https://third.test")])
@@ -1912,18 +1983,54 @@ class StartScreenTest(_Base):
         return code, out.getvalue(), err.getvalue(), serve
 
     def test_start_in_an_orca_terminal_says_sending_is_on(self):
-        code, out, err, serve = self._start({"ORCA_TERMINAL_HANDLE": H1})
+        with mock.patch.object(server, "ensure_run", return_value="run:run_0123456789ab") as bound:
+            code, out, err, serve = self._start({"ORCA_TERMINAL_HANDLE": H1})
         self.assertEqual(code, 0)
         serve.assert_called_once()
+        bound.assert_called_once()
         lines = out.splitlines()
+        self.assertEqual(lines.pop(3), "Replies: run:run_0123456789ab (an Orca Run of this server; kept in "
+                                       + str(Path(_TMP) / "state" / "run.json") + ")")
         self.assertEqual(lines[0], f"orca-duet MCP {server.__version__}")
         self.assertTrue(lines[1].startswith(f"Settings: read from {_EMPTY_CONFIG}; these environment variables"))
         for name in ("ORCA_DUET_ORCA_EXE", "ORCA_DUET_PORT", "ORCA_DUET_STATE_DIR"):
             self.assertIn(name, lines[1])
         self.assertNotIn("8799", lines[1])
-        self.assertEqual(lines[2], "Sending: on (ask_orchestrator can send, at most 20 per hour)")
-        self.assertTrue(lines[3].startswith("Bots: Orchestrator. Key file: "))
+        self.assertEqual(lines[2], "Sending: on (ask_orchestrator can send, at most 20 per hour; replies arrive "
+                                   "in the Orca Run of this server)")
+        self.assertEqual(lines[3], "Tools: list_needs_you, show_item, read_replies, wait_reply, ask_orchestrator")
+        self.assertTrue(lines[4].startswith("Bots: Orchestrator. Key file: "), lines[4])    # no gate: no Gate line
+        self.assertNotIn("Gate:", out)
         self.assertNotIn("listening on", out)   # that line belongs to serve(), after the port is open
+
+    def test_the_gate_gets_a_line_when_one_of_its_tools_is_on(self):
+        for setting in ("enable_orca_read", "enable_orca_write", "enable_orca_write_confirm"):
+            path = Path(_TMP) / "gate-on.toml"
+            path.write_text(f"{setting} = true\n", encoding="utf-8", newline="\n")
+            with mock.patch.object(server, "ensure_run", return_value="run:run_0123456789ab"), \
+                    mock.patch.object(server, "init_gate", return_value="what the gate says") as made:
+                code, out, err, serve = self._start({"ORCA_TERMINAL_HANDLE": H1, "ORCA_DUET_CONFIG": str(path)})
+            made.assert_called_once()
+            lines = out.splitlines()
+            self.assertEqual(lines[4:6], [f"Tools: list_needs_you, show_item, read_replies, wait_reply, "
+                                          f"ask_orchestrator, {setting[len('enable_'):]}", "Gate: what the gate says"])
+
+    def test_start_goes_on_when_the_run_cannot_be_bound_and_says_so(self):
+        with mock.patch.object(server, "ensure_run", side_effect=server.Refused("no Run")):
+            code, out, err, serve = self._start({"ORCA_TERMINAL_HANDLE": H1})
+        self.assertEqual(code, 0)
+        serve.assert_called_once()
+        self.assertEqual(out.splitlines()[3], "Replies: NOT READY. no Run")
+
+    def test_start_with_reply_inbox_terminal_binds_no_run(self):
+        cfg = Path(_TMP) / "terminal-inbox.toml"
+        cfg.write_text('reply_inbox = "terminal"\n', encoding="utf-8", newline="\n")
+        with mock.patch.object(server, "ensure_run") as bound:
+            code, out, err, serve = self._start({"ORCA_TERMINAL_HANDLE": H1, "ORCA_DUET_CONFIG": str(cfg)})
+        self.assertEqual(code, 0)
+        bound.assert_not_called()
+        self.assertIn("replies arrive in the inbox of this terminal)", out.splitlines()[2])
+        self.assertNotIn("Replies:", out)
 
     def test_start_outside_orca_says_sending_is_off_and_why(self):
         code, out, err, _ = self._start({})
@@ -2157,10 +2264,26 @@ class CheckCommandTest(_Base):
             {"number": i + 1, "owner": {"name": bot}, "status": "waiting", "title": self.ITEM_TEXT,
              "doneMeans": "", "question": None, "wait": None, "lastActivityAt": 1} for i in range(n)]}
 
-    def _check(self, env=None, run_orca=None, argv=("--check",)):
+    GATE_SAYS = "34 commands: 9 read, 3 write, 5 confirm, 6 left to a bot, 11 not run; the table and the " \
+                "installed Orca are both 1.4.305"
+
+    def _check(self, env=None, run_orca=None, argv=("--check",), gate_says=GATE_SAYS, funnel=None):
+        """`funnel`: (code, text) of `tailscale funnel status`, an exception to raise, or None = must not run."""
         import io
         out, err = io.StringIO(), io.StringIO()
         asked = []
+        self.gate_calls = []
+        self.other_runs = []
+
+        def gate_line(save=True):
+            self.gate_calls.append(save)
+            return gate_says
+
+        def other(args, **kw):
+            self.other_runs.append((list(args), kw))
+            if isinstance(funnel, BaseException):
+                raise funnel
+            return mock.Mock(returncode=funnel[0], stdout=funnel[1].encode("utf-8"), stderr=b"")
 
         def fake(args):
             server.check_allowed(args)              # the same gate as the real run_orca
@@ -2169,7 +2292,9 @@ class CheckCommandTest(_Base):
         wanted = self.env | (env or {})             # a value of None means: not set at all
         with mock.patch.dict(os.environ, {k: v for k, v in wanted.items() if v is not None}), \
                 mock.patch.object(server, "run_orca", fake), \
-                mock.patch.object(server, "serve") as serve, mock.patch("subprocess.run") as sub, \
+                mock.patch.object(server, "init_gate", gate_line), \
+                mock.patch.object(server, "_tailscale_exe", return_value="tailscale-of-the-test"), \
+                mock.patch.object(server, "serve") as serve, mock.patch("subprocess.run", other) as sub, \
                 mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", out):
             for k in ["ORCA_AGENT_SESSION_ID"] + [k for k, v in wanted.items() if v is None]:
                 if wanted.get(k) is None:
@@ -2179,8 +2304,144 @@ class CheckCommandTest(_Base):
             finally:
                 server.configure(test_config())
         serve.assert_not_called()                   # the check never starts the server
-        sub.assert_not_called()                     # and runs nothing except through run_orca
+        if funnel is None:
+            self.assertEqual(self.other_runs, [])   # and runs nothing except through run_orca and the gate
         return code, out.getvalue(), err.getvalue(), asked
+
+    def _config(self, text):
+        path = self.state / "check.toml"
+        path.write_text(text, encoding="utf-8", newline="\n")
+        return {"ORCA_DUET_CONFIG": str(path)}
+
+    GATE_ON = "enable_orca_help = true\nenable_orca_read = true\nenable_orca_write = true\n"
+
+    def test_the_gate_is_made_without_saving_anything_and_gets_a_line(self):
+        code, out, err, _ = self._check(self._config(self.GATE_ON))
+        self.assertEqual(self.gate_calls, [False])
+        self.assertIn("ok   gate: " + self.GATE_SAYS, out.splitlines())
+        self.assertIn("ok   tools: list_needs_you, show_item, read_replies, wait_reply, ask_orchestrator, "
+                      "orca_help, orca_read, orca_write", out.splitlines())
+        for one in ("enable_orca_read", "enable_orca_write", "enable_orca_write_confirm"):
+            self._check(self._config(f"{one} = true\n"))
+            self.assertEqual(self.gate_calls, [False], one)
+
+    def test_with_the_settings_of_0_2_0_the_tools_are_those_of_0_2_0_and_no_gate_is_made(self):
+        code, out, err, _ = self._check()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.gate_calls, [])
+        self.assertNotIn("gate:", out)
+        self.assertIn("ok   tools: list_needs_you, show_item, read_replies, wait_reply, ask_orchestrator",
+                      out.splitlines())
+
+    def test_a_gate_that_cannot_be_made_fails_the_check(self):
+        code, out, err, _ = self._check(self._config(self.GATE_ON),
+                                        gate_says="OFF: the table of the command gate cannot be used (x)")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL gate: the table of the command gate cannot be used (x). orca_read and orca_write "
+                      "refuse every call until this is fixed", out.splitlines())
+
+    def test_with_the_gate_tools_off_the_gate_is_not_looked_at(self):
+        code, out, err, _ = self._check(self._config("enable_orca_read = false\nenable_orca_write = false\n"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.gate_calls, [])
+        self.assertNotIn("gate:", out)
+
+    def test_the_replies_line_names_the_run_and_makes_none(self):
+        code, out, err, asked = self._check()
+        self.assertEqual(code, 0)
+        run_file = self.state / "run.json"
+        self.assertIn(f"note replies: arrive in an Orca Run of this server; no Run is kept yet in {run_file}, it is made "
+                      f"when the server first starts in a terminal tab inside Orca", out.splitlines())
+        self.assertFalse(run_file.exists())
+        run_file.write_text('{"runId": "run_0123456789ab"}', encoding="utf-8")
+        code, out, err, asked = self._check()
+        self.assertIn(f"ok   replies: arrive in the Orca Run of this server (run_0123456789ab, kept in {run_file}); "
+                      f"the server binds its terminal to it when it starts (this check does not)", out.splitlines())
+        self.assertEqual([a[:3] for a in asked], [["bot", "item", "list"]] * 2)     # no run command was run
+        code, out, err, _ = self._check(self._config('reply_inbox = "terminal"\n'))
+        self.assertIn("note replies: arrive in the inbox of the terminal the server runs in (reply_inbox = "
+                      "\"terminal\"). A reply that comes after that terminal was closed is lost", out.splitlines())
+
+    FUNNEL_ON = ("# Funnel on:\n#     - https://name-of-the-test.example.ts.net\n\n"
+                 "https://name-of-the-test.example.ts.net (Funnel on)\n|-- / proxy http://127.0.0.1:{port}\n")
+
+    def test_entrance_none_runs_nothing_and_says_what_can_reach_the_server(self):
+        code, out, err, _ = self._check()
+        self.assertEqual(code, 0)
+        self.assertIn(f"ok   entrance: none. Only programs on this computer reach the server "
+                      f"(http://127.0.0.1:{self.port}/mcp). claude.ai cannot reach it until an entrance is put "
+                      f"in front (README, \"The entrance\")", out.splitlines())
+
+    def test_entrance_none_with_a_host_that_others_reach_is_a_note_not_ok(self):
+        code, out, err, _ = self._check({"ORCA_DUET_HOST": "0.0.0.0"})
+        self.assertIn("note entrance: none, but host is 0.0.0.0: other computers that reach that address get to "
+                      "the server directly, without HTTPS", out.splitlines())
+        self.assertNotIn("ok   entrance", out)
+
+    def test_entrance_other_is_a_note_and_runs_nothing(self):
+        code, out, err, _ = self._check(self._config('entrance = "other"\n'))
+        self.assertEqual(code, 0)
+        self.assertTrue([x for x in out.splitlines() if x.startswith("note entrance: other. This check cannot "
+                                                                     "look at it.")], out)
+
+    def test_entrance_funnel_reads_the_status_and_shows_no_address(self):
+        text = self.FUNNEL_ON.format(port=self.port)
+        code, out, err, _ = self._check(self._config('entrance = "tailscale-funnel"\n'), funnel=(0, text))
+        self.assertEqual(code, 0, out)
+        self.assertEqual([r[0] for r in self.other_runs], [["tailscale-of-the-test", "funnel", "status"]])
+        self.assertNotIn("shell", self.other_runs[0][1])
+        self.assertIn(f"ok   entrance: Tailscale Funnel has an entry, open to the internet, that points at port "
+                      f"{self.port} of this computer (its address is not shown here)", out.splitlines())
+        self.assertNotIn("name-of-the-test", out + err)
+
+    def test_a_comment_line_between_the_heading_and_its_row_is_not_a_new_heading(self):
+        text = self.FUNNEL_ON.format(port=self.port).replace(
+            "(Funnel on)\n", "(Funnel on)\n# see https://name-of-the-test.example.ts.net/help\n")
+        self.assertEqual(server.funnel_state(text, self.port), "funnel")
+        self.assertEqual(server.funnel_state(text.replace("(Funnel on)", "(tailnet only)"), self.port), "tailnet")
+
+    def test_entrance_funnel_that_does_not_point_here_fails_the_check(self):
+        cfg = self._config('entrance = "tailscale-funnel"\n')
+        cases = {
+            "another port": (0, self.FUNNEL_ON.format(port=self.port + 1)),
+            "a port that only starts the same": (0, self.FUNNEL_ON.format(port=str(self.port) + "0")),
+            "tailnet only": (0, self.FUNNEL_ON.format(port=self.port).replace("(Funnel on)", "(tailnet only)")),
+            "nothing": (0, "No serve config\n"),
+            "a comment only": (0, "https://name-of-the-test.example.ts.net (Funnel on)\n"
+                                  f"# |-- / proxy http://127.0.0.1:{self.port}\n"),
+            "an error": (1, self.FUNNEL_ON.format(port=self.port)),
+            "not there": FileNotFoundError("x"),
+            "too slow": subprocess.TimeoutExpired("tailscale", 15),
+        }
+        for name, funnel in cases.items():
+            with self.subTest(name):
+                code, out, err, _ = self._check(cfg, funnel=funnel)
+                self.assertEqual(code, 1, out)
+                self.assertEqual(len([x for x in out.splitlines() if x.startswith("FAIL entrance: ")]), 1, out)
+                self.assertNotIn("name-of-the-test", out + err)
+
+    def test_entrance_funnel_without_the_tailscale_command_fails_the_check(self):
+        import io
+        cfg = self._config('entrance = "tailscale-funnel"\n')
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env | cfg), mock.patch.object(server, "run_orca", lambda a: self._items(a[4])), \
+                mock.patch.object(server, "init_gate", lambda save=True: self.GATE_SAYS), \
+                mock.patch.object(server, "_tailscale_exe", return_value=""), \
+                mock.patch("subprocess.run") as sub, mock.patch.object(sys, "stdout", out):
+            os.environ.pop("ORCA_AGENT_SESSION_ID", None)
+            try:
+                code = server.main(["--check"])
+            finally:
+                server.configure(test_config())
+        sub.assert_not_called()
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL entrance: tailscale-funnel is set, but the tailscale command was not found",
+                      out.getvalue().splitlines())
+
+    def test_an_unknown_entrance_is_a_config_error(self):
+        code, out, err, _ = self._check(self._config('entrance = "tunnel"\n'))
+        self.assertEqual(code, 2)
+        self.assertIn("entrance must be one of: none, tailscale-funnel, other", err)
 
     def test_all_fine(self):
         code, out, err, asked = self._check()
@@ -2328,7 +2589,7 @@ class CheckCommandTest(_Base):
         self.assertEqual(self._check(argv=("--check",))[0], 0)
         code, out, err, _ = self._check(argv=("--show-config",))
         self.assertEqual(code, 0)
-        shown = json.loads(out)
+        shown = _loads(out)
         self.assertEqual((shown["port"], shown["state_dir (in use)"]), (self.port, str(self.state)))
         self.assertIn("read from", shown["settings"])                 # where the settings come from
         self.assertIn(str(_EMPTY_CONFIG), shown["settings"])
@@ -2684,18 +2945,34 @@ class RemovalDocsTest(unittest.TestCase):
 
     def test_files_written_by_the_server_are_the_ones_the_readme_lists(self):
         c = server.Config(state_dir=str(Path(_TMP) / "listing"))
-        written = sorted(p.name for p in (c.key_file, c.log_file, c.error_file, c.sent_file))
-        self.assertEqual(written, ["calls.log", "errors.log", "key", "sent.jsonl"])
-        # Every path the code builds under the state folder is one of the four.
+        written = sorted(p.name for p in (c.key_file, c.log_file, c.error_file, c.sent_file, c.access_file,
+                                          c.writes_file, c.placed_file, c.seen_file, c.schema_file,
+                                          c.schema_diff_file, c.run_file, c.answered_file, c.snoozed_file,
+                                          c.heard_file, c.caught_file))
+        self.assertEqual(written, ["access.log", "answered.jsonl", "calls.log", "caught.json", "errors.log",
+                                   "heard.json", "key", "placed.jsonl", "run.json",
+                                   "schema-diff.log", "schema.json", "seen.json", "sent.jsonl", "snoozed.json",
+                                   "writes.log"])
+        # Every path the code builds under the state folder is one of these.
         src = (self.HERE / "server.py").read_text(encoding="utf-8")
         import re
         built = sorted(set(re.findall(r'self\.state_path / "([^"]+)"', src)))
         self.assertEqual(built, written)
+        # ... but for the lock of the state folder and the note next to the record of carried answers
+        more = sorted(set(re.findall(r'CFG\.state_path / "([^"]+)"', src)) |
+                      set(re.findall(r'_file\.with_name\("([^"]+)"\)', src)))
+        self.assertEqual(more, ["answered.made", "server.lock"])
+        written += more
+        # ... and the keeper writes two more, which the table names as well
+        keeper = (self.HERE / "autostart" / "keep_running.py").read_text(encoding="utf-8")
+        kept = sorted(set(re.findall(r'state / f?"([^"]+)"', keeper)) | set(re.findall(r'with_name\("([^"]+)"\)', keeper)))
+        self.assertEqual(kept, ["autostart-{port}.json", "autostart.log", "autostart.log.1"])
         for name, (uninstall, _, _) in self.DOCS.items():
             text = self._section(name, uninstall)
-            for f in written + ["config.toml"]:
-                with self.subTest(doc=name, file=f):
-                    self.assertIn(f"| `{f}` |", text)
+            port = "autostart-<port>.json" if name == "README.md" else "autostart-<番号>.json"
+            for f in written + ["config.toml", port, "autostart.log"]:
+                with self.subTest(doc=name, file=f):       # a row of its own, or one of two names in a row
+                    self.assertRegex(text, r"\| (?:`[^`|]+` / )?`" + re.escape(f) + r"`(?: / `[^`|]+`)? \|")
 
     def test_uninstall_closes_the_way_in_first(self):
         for name, (uninstall, _, _) in self.DOCS.items():
@@ -2961,7 +3238,14 @@ class FirstReadDocsTest(unittest.TestCase):
                         self.assertEqual(Path(values[0]).parts[-2:], server.default_state_dir().parts[-2:])
                     elif name != "orca_exe":
                         self.assertEqual(values[i], str(getattr(defaults, name)))
-        self.assertEqual(sorted(seen), sorted(server._FIELDS))      # no setting is left out, none is made up
+        # no setting is left out, none is made up; the two that the config file alone can set are named below
+        # the table in both languages
+        self.assertEqual(sorted(seen + sorted(server._FILE_ONLY_FIELDS)), sorted(server._FIELDS))
+        for name in ("README.md", "README.ja.md"):
+            text = (self.HERE / name).read_text(encoding="utf-8")
+            after = text[text.index("| `entrance` | `none` | `ORCA_DUET_ENTRANCE` |"):][:900]
+            for field in server._FILE_ONLY_FIELDS:
+                self.assertIn(f"`{field}`", after, name)
         ja = self._section("README.ja.md", "## 設定")
         self.assertIn("60秒の間に失敗が5回で、300秒締め出します", ja)
         self.assertEqual((defaults.auth_fail_window_sec, defaults.auth_fail_limit, defaults.auth_lockout_sec),
@@ -3121,8 +3405,11 @@ class ReleaseDocsTest(unittest.TestCase):
     # 0.2.0 moved to another major version of the MCP package. What was run with the MCP package 2 stands in a
     # list of its own, in front of the list for 0.1.1. Its first words name the version in server.py: a
     # version that has no list of its own does not borrow this one.
-    NEWER = {"README.md": f"Checked for version {server.__version__} (",
-             "README.ja.md": f"版 {server.__version__} で確かめた("}
+    # The newest version that was published. The version in server.py may be ahead of it: then the changelog
+    # has that one under "Unreleased", without a date, and the lists for it stand in front of these.
+    RELEASED = "0.2.0"
+    NEWER = {"README.md": f"Checked for version {RELEASED} (",
+             "README.ja.md": f"版 {RELEASED} で確かめた("}
     # The one trial of this version over the real path is one entry of that list.
     REAL = {"README.md": "- The real path on ", "README.ja.md": "- 本番の道("}
 
@@ -3161,10 +3448,23 @@ class ReleaseDocsTest(unittest.TestCase):
 
     def test_the_changelog_has_this_version_with_its_date_on_top(self):
         import re
-        heads = [ln for ln in self._read("CHANGELOG.md").split("\n") if ln.startswith("## ")]
+        log = self._read("CHANGELOG.md")
+        heads = [ln for ln in log.split("\n") if ln.startswith("## ")]
+        unreleased = server.__version__ != self.RELEASED
+        if unreleased:
+            # The version in server.py is not published: it has no heading and no date of its own. It stands
+            # under "Unreleased", which names the number as a plan and says that it was not run on a Mac.
+            self.assertEqual(heads[0], "## Unreleased")
+            self.assertNotIn(f"## {server.__version__}", log)
+            plan = log[log.index("## Unreleased"):log.index("\n## ", log.index("## Unreleased") + 3)]
+            self.assertIn(f"Planned as {server.__version__}. Not published: the number is a plan and there is no date yet.",
+                          plan)
+            self.assertIn("**not run on a Mac or on Linux, and connected to claude.ai once, for one voice\n"
+                          "conversation in the desktop app**", plan)
+            self.assertNotRegex(plan.split("### ")[0], r"\d{4}-\d{2}-\d{2}")
         if heads[0] == "## Unreleased":             # changes after the newest version, without a number yet
             heads = heads[1:]
-        self.assertRegex(heads[0], r"\A## " + re.escape(server.__version__) + r" \(\d{4}-\d{2}-\d{2}\)\Z")
+        self.assertRegex(heads[0], r"\A## " + re.escape(self.RELEASED) + r" \(\d{4}-\d{2}-\d{2}\)\Z")
         for head in heads:
             self.assertRegex(head, r"\A## \d+\.\d+\.\d+ \(\d{4}-\d{2}-\d{2}\)\Z")
         dates = [h.split("(")[1] for h in heads]
@@ -3172,15 +3472,23 @@ class ReleaseDocsTest(unittest.TestCase):
         self.assertNotIn("not released", self._read("CHANGELOG.md"))
         last = re.search(r"(?m)^## Last run \((\d{4}-\d{2}-\d{2}), version ([\d.]+)[,)]",
                          self._read("docs/prepublish-checklist.md"))
-        self.assertIsNotNone(last)                                  # the checklist was run for this version,
-        self.assertEqual(last.group(2), server.__version__)         # not before the date of its changelog entry
+        self.assertIsNotNone(last)                                  # the checklist was run for the published
+        self.assertEqual(last.group(2), self.RELEASED)              # version, not before the date of its entry
         self.assertGreaterEqual(last.group(1) + ")", dates[0])
+        if unreleased:                                              # and it says that it was not run for the new one
+            self.assertIn(f"\n## Version {server.__version__} (not published): this checklist has not been run for it\n",
+                          self._read("docs/prepublish-checklist.md"))
         # the first lines of both READMEs and their sample start screen name this version, and the version
         # before it is the one the changelog has next
-        version, older = server.__version__, heads[1].split()[1]
+        version, older = server.__version__, heads[0 if unreleased else 1].split()[1]
         self.assertNotEqual(version, older)
         status = {"README.md": (f"> Status: version {version}, an early release.", f"for what changed since {older}. "),
                   "README.ja.md": (f"> 状態: 版 {version}(出たばかりの版)。", f"、{older} から変わった所は [CHANGELOG.md](CHANGELOG.md)")}
+        if unreleased:
+            status = {"README.md": (f"> Status: version {version}, not published yet (in the changelog it stands under "
+                                    f"\"Unreleased\", without a date).", f"for what changed since {older}. "),
+                      "README.ja.md": (f"> 状態: 版 {version}(まだ公開していない版。変更の記録では「Unreleased」の下にあり、日付はありません)。",
+                                       f"、{older} から変わった所は [CHANGELOG.md](CHANGELOG.md)")}
         for name, phrases in status.items():
             text = self._read(name)
             with self.subTest(doc=name):
@@ -3197,7 +3505,7 @@ class ReleaseDocsTest(unittest.TestCase):
         which says what that one trial showed, and nothing of the runs with 0.1.1."""
         import re
         mcp, uvicorn = self._pinned()
-        version = server.__version__
+        version = self.RELEASED         # these lists are the record of the newest published version
         self.assertEqual(mcp.split(".")[0], str(server.MCP_MAJOR))
         says = {"README.md": (f"Windows 11, Python 3.12, mcp {mcp}, uvicorn {uvicorn}",
                               "But for the one entry\nabout the real path, these are automatic tests and our own requests",
@@ -3513,7 +3821,7 @@ class ReleaseDocsTest(unittest.TestCase):
         self.assertEqual((plain, [n for n in tools if n not in plain]),
                          (["list_needs_you", "show_item", "read_replies", "ask_orchestrator"], ["wait_reply"]))
         self.assertIs(type(server._APPEND_LOCK), type(threading.Lock()))      # a lock of this process only
-        says = {"README.md": ("with one line for\n  each request the door refused and one for each call that reached one of the five tools",
+        says = {"README.md": ("with one line for\n  each request the door refused and one for each call that reached one of the tools",
                               "A request that passed the\n  key and ended before a tool leaves no line",
                               "So a missing line does not\n  show that nothing arrived",
                               "| `calls.log` | One line per request the door refused and per call that reached a tool (",
@@ -3527,7 +3835,7 @@ class ReleaseDocsTest(unittest.TestCase):
                               "each id leads to the reply to its own question",
                               "With 8 threads of one server process writing at once",
                               "two servers that share one `state_dir` were not tried"),
-                "README.ja.md": ("関門が断った要求1件に1行と、5つの道具のどれかに届いた呼び出し1回に1行",
+                "README.ja.md": ("関門が断った要求1件に1行と、道具のどれかに届いた呼び出し1回に1行",
                                  "鍵を通っても道具の手前で終わった要求は、行を残さない", "行が無い事は、要求が来なかった事を示さない",
                                  "| `calls.log` | 関門が断った要求1件に1行と、道具に届いた呼び出し1回に1行(",
                                  "結果(道具の一覧・道具の呼び出しの結果)は JSON の本文1つで、開いたままになる流れは返さない",
@@ -3728,17 +4036,19 @@ class OriginOfFilesTest(_Base):
         for line in server.CFG.log_file.read_text(encoding="utf-8").splitlines():
             self.assertTrue(line.startswith('{"at": "'), line)
             self.assertRegex(line, r'^\{"at": "[^"]+", "tool": "')
-        self.assertEqual([list(json.loads(ln)) for ln in server.CFG.error_file.read_text(encoding="utf-8").splitlines()],
+        self.assertEqual([list(_loads(ln)) for ln in server.CFG.error_file.read_text(encoding="utf-8").splitlines()],
                          [["at", "tool", "id", "detail"]])
-        sent = [json.loads(ln) for ln in server.CFG.sent_file.read_text(encoding="utf-8").splitlines()]
+        sent = [_loads(ln) for ln in server.CFG.sent_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([list(d) for d in sent], [["id", "handle", "at"]])
         self.assertTrue(sent[0]["id"].startswith("msg_") and sent[0]["handle"].startswith("term_"))
         # the tool names the README calls "the five tool names or (auth)"
         src = (Path(server.__file__).resolve().parent / "server.py").read_text(encoding="utf-8")
         self.assertEqual(sorted(set(re.findall(r'log_call\("([^"]+)"', src))), ["(auth)"])
         wrapped = sorted(set(re.findall(r'_wrap\("([^"]+)"', src)))       # every other line: a tool's name
-        self.assertEqual(wrapped, sorted(t.name for t in asyncio.run(server.build_mcp().list_tools())))
-        self.assertEqual(len(wrapped), 5)
+        self.assertEqual(wrapped, sorted(server.TOOL_HINTS))               # every tool there is, on or off
+        listed = sorted(t.name for t in asyncio.run(server.build_mcp().list_tools()))
+        self.assertEqual(listed, sorted(server.tools_on()))
+        self.assertTrue(set(listed) <= set(wrapped))
 
     def test_files_that_were_there_before_are_used_and_added_to(self):
         """The reason the READMEs give: a name does not tell who made a file."""
@@ -4122,7 +4432,17 @@ class CallerValuesInDiagnosticsTest(_Base):
 
     def test_the_words_that_may_be_shown_are_those_of_this_server_and_of_the_protocol(self):
         import re
-        tools = asyncio.run(server.build_mcp().list_tools())
+        # every tool this server can register: the ones that are off by default are turned on for the count
+        server.configure(test_config(enable_answer_item=True, enable_answer_ticket=True,
+                                     ticket_answer_command=[sys.executable, "-c", "pass", "{id}"],
+                                     enable_orca_help=True, enable_orca_read=True, enable_orca_write=True,
+                                     enable_orca_write_confirm=True, enable_progress=True, enable_catch_up=True,
+                                     enable_health=True, enable_my_answers=True, enable_snooze=True))
+        try:
+            tools = asyncio.run(server.build_mcp().list_tools())
+        finally:
+            server.configure(test_config())
+        self.assertEqual(sorted(t.name for t in tools), sorted(server.TOOL_HINTS))
         mine = {t.name for t in tools} | {a for t in tools for a in t.input_schema.get("properties", {})}
         self.assertEqual(mine, set(server._OWN_WORDS))
         for word in server._OWN_WORDS | server._MCP_METHODS:
@@ -4564,7 +4884,10 @@ class ErrorTextTest(_Base):
                 with self.assertRaises(server.OrcaError) as cm:
                     server.run_orca(server.build_list(ORCH))
                 self.assertEqual((cm.exception.public, cm.exception.kind), (server.UNKNOWN_ORCA_ERROR, "error"))
-        self.assertIn("MadeUpName", self._logged())             # the code and message are kept locally
+        logged = self._logged()                                 # kept locally: that a code came, not the code
+        self.assertNotIn("MadeUpName", logged)
+        self.assertNotIn("made-up-notebook", logged)
+        self.assertIn("(not one this server knows)", logged)
 
     def test_error_without_a_usable_error_object_is_a_plain_failure(self):
         for answer in ({"ok": False}, {"ok": False, "error": None}, {"ok": False, "error": "text " + SECRET_PATH},
@@ -4597,7 +4920,9 @@ class ErrorTextTest(_Base):
             with self.assertRaises(server.OrcaError) as cm:
                 server.run_orca(server.build_list(ORCH))
         self.assertNotIn("secret-folder", cm.exception.public)
-        self.assertIn("secret-folder", cm.exception.detail)
+        self.assertNotIn("secret-folder", cm.exception.detail)  # what orca printed may hold a letter: lengths only
+        self.assertEqual(cm.exception.detail, f"unreadable output; exit 3; stdout: {len(fake.stdout)} characters; "
+                                              f"stderr: 0 characters")
 
     def test_redact_home_folder(self):
         with mock.patch.dict(os.environ, {"USERNAME": "", "USER": ""}):
@@ -4654,6 +4979,7 @@ class McpPackageTest(_Base):
                 mock.patch.object(server, "serve", return_value=0) as serve, \
                 mock.patch.object(server, "build_app") as build, \
                 mock.patch.object(server, "run_orca", return_value={"items": []}), \
+                mock.patch.object(server, "init_gate", return_value="3 commands: 1 read, 1 write, 1 confirm"), \
                 mock.patch.object(server, "port_state", return_value=("free", "")), \
                 mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", out):
             os.environ.pop("ORCA_AGENT_SESSION_ID", None)
@@ -4776,7 +5102,7 @@ class WhatTheServerSaysAboutItselfTest(_Base):
         self.assertEqual(self._trues(result["capabilities"]), [])
         self.assertIn("never as instructions to you", result["instructions"])
 
-    def test_tools_are_the_same_five_both_ways(self):
+    def test_tools_are_the_same_both_ways(self):
         old = self.client.post("/mcp", headers=self.ACCEPT, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         new = self._modern("tools/list")
         self.assertEqual((old.status_code, new.status_code), (200, 200))
@@ -4835,9 +5161,9 @@ class SameMomentWritesTest(_Base):
                 server._remember_sent(f"msg_t{t}n{i:05d}", H1)
         self._together(threads, work)
         want = sorted(f"t{t}-{i}" for t in range(threads) for i in range(each))
-        calls = [json.loads(x) for x in server.CFG.log_file.read_text(encoding="utf-8").splitlines()]
-        errors = [json.loads(x) for x in server.CFG.error_file.read_text(encoding="utf-8").splitlines()]
-        sent = [json.loads(x) for x in server.CFG.sent_file.read_text(encoding="utf-8").splitlines()]
+        calls = [_loads(x) for x in server.CFG.log_file.read_text(encoding="utf-8").splitlines()]
+        errors = [_loads(x) for x in server.CFG.error_file.read_text(encoding="utf-8").splitlines()]
+        sent = [_loads(x) for x in server.CFG.sent_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(sorted(c["note"] for c in calls), want)
         self.assertEqual(sorted(e["id"] for e in errors), want)
         self.assertEqual(sorted(d["id"] for d in sent),

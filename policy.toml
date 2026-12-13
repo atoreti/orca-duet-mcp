@@ -1,0 +1,546 @@
+# The table of the command gate (gate.py): which orca commands orca_read, orca_write and orca_write_confirm
+# may run. This is the only place where that is decided. gate.py explains the order in which a line is judged.
+#
+# It is a list of what was looked at. A command runs only when it is named under [run], and only with the
+# flags written there. A command or a flag this table does not name is not run ("unchecked"), also when the
+# installed Orca has it. So what a newer Orca adds stays closed until someone has looked at it.
+#
+# Made from `orca --help`, `orca <command> --help` and `orca agent-context --json` of the Orca version named
+# below, on Windows. Writes ("write" and "confirm") are run only when the installed Orca is exactly this
+# version: after an update of Orca, look at schema-diff.log in the state folder and at the help of the
+# commands you use, then write the new version here. The server reads the version of Orca when it starts
+# and again right before every write. When Orca was updated while the server kept running, or its version
+# cannot be read then, the writes close and stay closed until the server is started again.
+#
+# You can edit this file. A line you move to a more open kind is your decision: the server cannot tell
+# whether a command is safe, it only knows what this table says.
+orca_version = "1.4.305"
+
+# ---- 1. Flags that refuse the whole line, whatever the command. They cannot be let through under [run].
+[blocked]
+flags = [
+    # point orca at another computer or another Orca
+    "environment", "pairing-code", "on", "on-client", "host", "target-host", "pairing-address",
+    # say who is sending, or take over someone else's place
+    "from", "takeover-legacy", "dispatch-capability",
+    # go on although Orca would stop, or answer a confirmation in advance
+    "force", "yes", "approve", "allow-failed-archive-hook", "reclaim-stale-lock",
+    # name a file or folder of this computer
+    "file", "files", "path", "repo-path", "out", "dir", "destination", "data-root", "config",
+    # run code or a command line, now or later (--precheck: a command an automation runs before each
+    # scheduled run)
+    "command", "expression", "shell", "extra-agent-args", "run-hooks", "precheck", "precheck-timeout",
+    # raw data in the place of the checked fields
+    "payload", "source-context",
+    # open this computer to others
+    "allow-public", "grant-desktop-control", "bind",
+]
+# ... and every flag whose name ends like this (--body-file, --text-file, --spec-file, --text-stdin, ...).
+suffixes = ["-file", "-stdin"]
+
+# ---- 2. The first word of the command decides the group. A first word in neither list is out of scope.
+[groups]
+in_scope = [
+    "bot", "orchestration", "agent", "chat", "worktree", "terminal", "automations", "reference", "search",
+    "status", "ports", "repo", "project", "webhooks", "workspace", "mcp", "skills", "agent-context",
+    "claude-teams",
+]
+machine = [
+    "open", "serve", "host", "environment", "pair", "plugin", "auth", "terminal-daemon", "vm", "diagnostics",
+    "computer", "emulator", "speech", "account",
+]
+
+# ---- 3. Commands that are not run, with the reason. (A command of an in-scope group that stands neither
+# here nor under [run] is not run either: "unchecked".)
+[commands]
+# work of a bot: not run; the request goes through ask_orchestrator
+"orchestration send" = "ask_bot"
+"orchestration ask" = "ask_bot"
+"orchestration reply" = "ask_bot"
+"orchestration dispatch" = "ask_bot"
+"orchestration worker-start" = "ask_bot"
+"orchestration task-create" = "ask_bot"
+"orchestration task-update" = "ask_bot"
+"orchestration gate-create" = "ask_bot"
+"orchestration gate-resolve" = "ask_bot"
+"orchestration deny" = "ask_bot"
+"orchestration coordinator-start" = "ask_bot"
+"orchestration coordinator-stop" = "ask_bot"
+"bot create" = "ask_bot"
+"bot item add" = "ask_bot"
+"bot item set" = "ask_bot"
+"bot item comment" = "ask_bot"
+"bot item done" = "ask_bot"
+"bot item cancel" = "ask_bot"
+"bot item link" = "ask_bot"
+"bot item reassign" = "ask_bot"
+"bot work forget" = "ask_bot"
+
+# left out on purpose
+"agent send" = "excluded"                   # enters a chat as if the owner had typed it: no first line of this server
+"agent launch" = "excluded"                 # starts an agent with a prompt, the same way
+"terminal send" = "excluded"                # types into a terminal: that is running a command line
+"bot reply" = "excluded"                    # speaks as a bot
+"claude-teams" = "excluded"
+"orchestration check" = "excluded"          # marks mail as handled: it would take mail an agent never sees
+"orchestration run-create" = "excluded"     # would take this server's own Run binding away
+"orchestration run-use" = "excluded"
+"orchestration reset" = "excluded"          # deletes the tasks or messages of every agent
+"bot import read" = "excluded"              # reads files of this computer
+"bot import sources" = "excluded"
+"bot import plan" = "excluded"
+"bot import done" = "excluded"
+"skills share" = "excluded"                 # publishes outside this computer
+# An automation is work that runs later, when nobody looks: it hands a prompt to an agent (a request that
+# carries no first line of this server), can run on another host, and can run a command before each run
+# (--precheck). Making, changing and starting one is not done from here. Listing, showing, cancelling a run
+# and removing one are under [run].
+"automations create" = "excluded"
+"automations edit" = "excluded"
+"automations run" = "excluded"
+"automations watch-pr" = "excluded"
+"repo add" = "excluded"                     # needs a folder of this computer (--path, a blocked flag)
+
+# they change this computer or this Orca as a whole
+"skills install" = "machine"
+"skills update" = "machine"
+"agent hooks on" = "machine"
+"agent hooks off" = "machine"
+"agent hooks prepare-codex" = "machine"
+"project setup-clone" = "machine"
+"project setup-create" = "machine"
+"project setup-delete" = "machine"
+"project setup-existing-folder" = "machine"
+"project setup-update" = "machine"
+"bot google-setup answer" = "machine"
+"bot google-setup done" = "machine"
+"bot google-setup fail" = "machine"
+"bot google-setup need-user" = "machine"
+"bot google-setup set" = "machine"
+"bot google-setup show" = "machine"
+"bot google-setup start" = "machine"
+"bot google-setup step" = "machine"
+"bot composio events" = "machine"
+"bot composio setup" = "machine"
+"bot tools add" = "machine"                 # gives a bot an MCP server by a URL or a command line
+"bot tools connect" = "machine"
+
+# ---- 4. The commands that run, each with the flags it may get. "name=" is a flag that takes a value (written
+# --name=value, as one argument); "name" is a flag without one. A flag that is not listed refuses the line.
+# confirm_flags: with one of them a "write" becomes "confirm". fixed: these must be given, exactly so.
+#
+# What was looked at for each: that the command and its flags do what the kind says, that no flag runs code,
+# names a file of this computer, points at another computer, starts an agent or hands an agent a free text
+# as a request. Free texts that remain (a title, a display name, a comment, a URL of a reference) are stored
+# and shown in Orca; they are not delivered to an agent as a message.
+
+# ---- read: orca_read runs them
+
+[run."agent hooks status"]
+kind = "read"
+flags = ["json"]
+
+[run."agent installed"]
+kind = "read"
+flags = ["json", "worktree="]
+
+[run."agent list"]
+kind = "read"
+flags = ["json", "state=", "worktree="]
+
+[run."agent models"]
+kind = "read"
+flags = ["agent=", "json", "worktree="]
+
+[run."agent read"]
+kind = "read"
+flags = ["id=", "json", "limit="]
+
+[run."agent show"]
+kind = "read"
+flags = ["id=", "json"]
+
+[run."agent wait"]
+kind = "read"
+flags = ["json", "request-id=", "timeout="]
+
+[run."agent-context"]
+kind = "read"
+flags = ["json"]
+
+[run."automations list"]
+kind = "read"
+flags = ["json"]
+
+[run."automations runs"]
+kind = "read"
+flags = ["cursor=", "id=", "json", "limit="]
+
+[run."automations show"]
+kind = "read"
+flags = ["id=", "json"]
+
+[run."automations trigger-options"]
+kind = "read"
+flags = ["bot=", "json", "source="]
+
+[run."bot chats"]
+kind = "read"
+flags = ["all", "bot=", "json"]
+
+[run."bot connectors"]
+kind = "read"
+flags = ["json"]
+
+[run."bot item list"]
+kind = "read"
+flags = ["all", "bot=", "chat=", "cursor=", "everyone", "here", "json", "limit=", "link=", "status="]
+
+[run."bot item show"]
+kind = "read"
+flags = ["after=", "json"]
+
+[run."bot list"]
+kind = "read"
+flags = ["json"]
+
+[run."bot tools"]
+kind = "read"
+flags = ["bot=", "json"]
+
+[run."bot work list"]
+kind = "read"
+flags = ["bot=", "json"]
+
+[run."mcp list"]
+kind = "read"
+flags = ["json"]
+
+[run."orchestration brief"]
+kind = "read"
+flags = ["dispatch=", "full", "json"]
+
+[run."orchestration dispatch-show"]
+kind = "read"
+flags = ["full", "json", "preamble", "task="]
+
+[run."orchestration gate-list"]
+kind = "read"
+flags = ["full", "json", "run=", "status=", "task="]
+
+[run."orchestration inbox"]
+kind = "read"
+flags = ["full", "json", "limit=", "run=", "terminal="]
+
+[run."orchestration request-show"]
+kind = "read"
+flags = ["full", "json", "request="]
+
+[run."orchestration run-current"]
+kind = "read"
+flags = ["full", "json"]
+
+[run."orchestration run-list"]
+kind = "read"
+flags = ["cursor=", "full", "json", "limit="]
+
+[run."orchestration run-show"]
+kind = "read"
+flags = ["cursor=", "full", "id=", "json", "removed"]
+
+[run."orchestration task-list"]
+kind = "read"
+flags = ["brief", "full", "json", "ready", "run=", "status="]
+
+[run."orchestration worker-list"]
+kind = "read"
+flags = ["cursor=", "full", "include-remote", "json", "limit=", "run=", "terminal-state="]
+
+[run."orchestration worker-read"]
+kind = "read"
+flags = ["cursor=", "dispatch=", "full", "json", "limit=", "source="]
+
+[run."orchestration worker-show"]
+kind = "read"
+flags = ["dispatch=", "full", "json"]
+
+[run."ports"]
+kind = "read"
+flags = ["all", "json", "worktree="]
+
+[run."project list"]
+kind = "read"
+flags = ["json"]
+
+[run."project setups"]
+kind = "read"
+flags = ["json", "project="]
+
+[run."reference find"]
+kind = "read"
+flags = ["include-archived", "json", "limit=", "query=", "repo=", "worktree="]
+
+[run."reference list"]
+kind = "read"
+flags = ["json", "worktree="]
+
+[run."repo list"]
+kind = "read"
+flags = ["json"]
+
+[run."repo search-refs"]
+kind = "read"
+flags = ["json", "limit=", "query=", "repo="]
+
+[run."repo show"]
+kind = "read"
+flags = ["json", "repo="]
+
+[run."search"]
+kind = "read"
+flags = ["agent=", "cursor=", "fresh", "index-status", "json", "limit=", "query=", "scope=", "since=", "sort="]
+
+[run."skills get"]
+kind = "read"
+flags = ["full", "json", "reference=", "topic="]
+
+[run."skills installed"]
+kind = "read"
+flags = ["json"]
+
+[run."skills list"]
+kind = "read"
+flags = ["json"]
+
+[run."status"]
+kind = "read"
+flags = ["json"]
+
+[run."terminal list"]
+kind = "read"
+flags = ["include-visual-layouts", "json", "limit=", "worktree="]
+
+[run."terminal read"]
+kind = "read"
+flags = ["cursor=", "json", "limit=", "screen", "terminal="]
+
+[run."terminal show"]
+kind = "read"
+flags = ["json", "terminal="]
+
+[run."terminal wait"]
+kind = "read"
+flags = ["for=", "json", "terminal=", "timeout-ms="]
+
+[run."webhooks calls"]
+kind = "read"
+flags = ["call=", "hook=", "json"]
+
+[run."webhooks check"]
+kind = "read"
+flags = ["hook=", "json"]
+
+[run."webhooks list"]
+kind = "read"
+flags = ["bot=", "json"]
+
+[run."webhooks show"]
+kind = "read"
+flags = ["hook=", "json"]
+
+[run."workspace cleanup preview"]
+kind = "read"
+flags = ["json"]
+
+[run."workspace cleanup report"]
+kind = "read"
+flags = ["json"]
+
+[run."worktree current"]
+kind = "read"
+flags = ["json"]
+
+[run."worktree list"]
+kind = "read"
+flags = ["json", "limit=", "repo="]
+
+[run."worktree ps"]
+kind = "read"
+flags = ["agent-wait", "json", "limit=", "since="]
+
+[run."worktree show"]
+kind = "read"
+flags = ["json", "worktree="]
+
+# ---- write: orca_write runs them (inside Orca, can be undone there)
+
+[run."bot chats open"]
+kind = "write"
+flags = ["bot=", "chat=", "focus", "json"]
+
+[run."chat rename"]
+kind = "write"
+flags = ["json", "name=", "session="]
+
+[run."orchestration worker-keep-open"]
+kind = "write"
+flags = ["dispatch=", "full", "json", "retry-request="]
+
+[run."reference add"]
+kind = "write"
+flags = ["json", "reference-site=", "url=", "worktree="]
+
+[run."repo hide"]
+kind = "write"
+flags = ["json", "repo="]
+
+[run."repo unhide"]
+kind = "write"
+flags = ["json", "repo="]
+
+[run."terminal rename"]
+kind = "write"
+flags = ["json", "terminal=", "title="]
+
+[run."terminal set-pane-title"]
+kind = "write"
+flags = ["json", "terminal=", "title="]
+
+[run."terminal switch"]
+kind = "write"
+flags = ["json", "terminal="]
+
+[run."worktree activate"]
+kind = "write"
+flags = ["json", "worktree="]
+
+[run."worktree set"]
+kind = "write"
+flags = ["comment=", "display-name=", "gitlab-issue=", "gitlab-mr=", "issue=", "json", "linear-issue=", "no-parent", "parent-worktree=", "pr=", "read", "unread", "workspace-status=", "worktree="]
+confirm_flags = ["gitlab-issue", "gitlab-mr", "issue", "linear-issue", "no-parent", "parent-worktree", "pr"]
+
+# ---- confirm: orca_write_confirm runs them (cannot be undone in Orca, or reach further)
+# `worktree create` runs only with --setup=skip: without it the setup script of the repository
+# could run. No agent is started with it (--agent, --prompt, --model, --effort are not listed).
+# `terminal create` and `terminal split` make an empty terminal (--command is blocked).
+
+[run."automations cancel-run"]
+kind = "confirm"
+flags = ["id=", "json", "run="]
+
+[run."automations remove"]
+kind = "confirm"
+flags = ["id=", "json"]
+
+[run."bot set"]
+kind = "confirm"
+flags = ["bot=", "effort=", "json", "model="]
+
+[run."bot tools rm"]
+kind = "confirm"
+flags = ["bot=", "json", "name="]
+
+[run."orchestration worker-abandon"]
+kind = "confirm"
+flags = ["dispatch=", "full", "json", "retry-request="]
+
+[run."orchestration worker-release"]
+kind = "confirm"
+flags = ["dispatch=", "full", "json", "retry-request="]
+
+[run."orchestration worker-stop"]
+kind = "confirm"
+flags = ["dispatch=", "full", "json", "retry-request="]
+
+[run."reference remove"]
+kind = "confirm"
+flags = ["json", "key=", "url=", "worktree="]
+
+[run."repo set"]
+kind = "confirm"
+flags = ["browser-profile=", "external-worktree-visibility=", "json", "repo="]
+
+[run."repo set-base-ref"]
+kind = "confirm"
+flags = ["json", "ref=", "repo="]
+
+[run."terminal close"]
+kind = "confirm"
+flags = ["all", "json", "tab", "terminal=", "worktree="]
+
+[run."terminal create"]
+kind = "confirm"
+flags = ["focus", "json", "keep-open", "title=", "worktree="]
+
+[run."terminal split"]
+kind = "confirm"
+flags = ["direction=", "json", "keep-open", "retry-split=", "terminal="]
+
+[run."workspace cleanup run"]
+kind = "confirm"
+flags = ["json"]
+
+[run."worktree create"]
+kind = "confirm"
+flags = ["activate", "base-branch=", "branch=", "comment=", "gitlab-issue=", "gitlab-mr=", "issue=", "json", "linear-issue=", "name=", "no-parent", "parent-worktree=", "pr=", "reference=", "reference-site=", "repo=", "retry-request=", "setup="]
+fixed = ["setup=skip"]
+
+[run."worktree rm"]
+kind = "confirm"
+flags = ["delete-branch", "json", "worktree="]
+
+# ---- 5. Commands `orca agent-context --json` does not list (seen with `orca <command> --help`, Orca 1.4.305):
+# the flags they have and how many positional arguments they take, for the form check of gate.py.
+
+[extra."bot item list"]
+flags = ["help", "json", "bot", "status", "all", "chat", "here", "link", "everyone", "limit", "cursor"]
+
+[extra."bot item show"]
+flags = ["help", "json", "after"]
+positionals = 1
+
+[extra."bot item add"]
+flags = ["help", "json", "title", "description", "done-means", "status", "link", "for", "chat"]
+
+[extra."bot item set"]
+flags = ["help", "json", "expected-version", "title", "description", "done-means", "status", "comment", "ask", "option", "recommended", "multi", "note", "reason"]
+positionals = 1
+
+[extra."bot item comment"]
+flags = ["help", "json", "text"]
+positionals = 1
+
+[extra."bot item done"]
+flags = ["help", "json", "note", "reason"]
+positionals = 1
+
+[extra."bot item cancel"]
+flags = ["help", "json", "reason"]
+positionals = 1
+
+[extra."bot item link"]
+flags = ["help", "json"]
+positionals = 1
+variadic = true
+
+[extra."bot item reassign"]
+flags = ["help", "json", "to", "chat", "note", "expected-version"]
+positionals = 1
+
+[extra."bot work list"]
+flags = ["help", "json", "bot"]
+
+[extra."bot work forget"]
+flags = ["help", "json"]
+
+[extra."webhooks list"]
+flags = ["help", "json", "bot"]
+
+[extra."webhooks show"]
+flags = ["help", "json", "hook"]
+
+[extra."webhooks calls"]
+flags = ["help", "json", "hook", "call"]
+
+[extra."webhooks check"]
+flags = ["help", "json", "hook", "on"]

@@ -23,15 +23,30 @@ Answers use the envelope the real CLI prints with --json:
   {"id": ..., "ok": true, "result": {...}, "_meta": {...}}
   {"id": ..., "ok": false, "error": {"code": ..., "message": ...}, "_meta": {...}}
 
-The forms below follow what Orca 1.4.299 printed (field names and types only were looked at):
+The forms below follow what Orca 1.4.299 and 1.4.305 printed (field names and types only were looked at):
 - item statuses are spelled with an underscore in the output (needs_you, in_progress, waiting, planned, done),
   while --status takes a hyphen or an underscore;
 - `bot item list` answers {"botId", "botName", "items": [...], "counts": {...}}, with "items": [] when nothing matches;
 - `bot item show` answers {"item": {...}, "events": [...]};
 - `orchestration inbox` answers {"messages": [...], "count": n};
 - an unknown bot is {"code": "invalid_argument"}, an unknown item number {"code": "not_found"}.
-What `orchestration send` answers was not tried against a real Orca (the tests must not send); the server reads
-"messageId" from it.
+- `orchestration send` answers {"messageId": "msg_..."};
+- `orchestration run-create` and `run-use` answer {"runId": "run_...", "objective": ...}, `run-current` the same
+  or {"runId": null} for a terminal that is bound to no Run;
+- a reply to a question that was sent from a terminal bound to a Run has "to_handle": "run:<run id>";
+- `agent list --state <s>` answers {"agents": [{"orcaSessionId", "title", "workspace", "updatedAt", ...}],
+  "truncated": false}; `agent read <id>` answers {"orcaSessionId", "entries": [...]}, where a card that waits
+  for a person was seen as {"kind": "approval", "text": ..., "pending": true};
+- `agent-context --json` prints the list of commands itself, without the envelope:
+  {"schemaVersion": 1, "commandCount": n, "commands": [{"path": [...], "flags": [...], "positionalArgs": [...]}]}.
+
+What the scenario can say besides "bots", "events", "send" and "inbox":
+- "agents": {"waiting": [...], "blocked": [...]} and "chats": {<id>: [entries]} for `agent list` / `agent read`;
+- "run": {"current": <value>} makes run-current answer that value whatever is bound (another terminal took
+  the Run); {"use": "error"} / {"create": "error"} make those two fail;
+- "schema": what agent-context prints (default: SCHEMA below);
+- "gate": {"mode": "ok" | "error" | "garbage" | "plain"} is how every other command answers (the commands
+  the command gate lets through). Without "gate" such a command is an unknown command.
 """
 from __future__ import annotations
 
@@ -41,7 +56,43 @@ import sys
 import time
 from pathlib import Path
 
-LAUNCHERS = ("bot", "orchestration")
+# The first words the server may start the fake with. (`orca --help` and `orca --version` have no first word:
+# with the Python interpreter as orca they print the help and the version of Python.)
+LAUNCHERS = ("bot", "orchestration", "agent", "agent-context", "status", "chat", "worktree", "terminal",
+             "search", "automations", "slack", "serve", "reference")
+
+
+def _cmd(path: str, flags=(), positionals: int = 0, variadic: bool = False) -> dict:
+    c = {"command": path, "path": path.split(), "flags": ["help", "json", *flags],
+         "positionalArgs": [{"name": f"arg{n}"} for n in range(positionals)]}
+    if variadic:
+        c["variadicPositional"] = True
+    return c
+
+
+# A small list of commands in the form of `orca agent-context --json`.
+SCHEMA = {"schemaVersion": 1, "commands": [
+    _cmd("status"),
+    _cmd("agent list", ["worktree", "state"]),
+    _cmd("agent read", ["id", "limit"], 1),
+    _cmd("agent send", ["now"], 2),
+    _cmd("search", ["limit", "path"], 1),
+    _cmd("chat rename", ["session", "name"]),
+    _cmd("worktree list", ["limit"]),
+    _cmd("worktree set", ["worktree", "comment", "pr"]),
+    _cmd("worktree rm", ["worktree", "force"]),
+    _cmd("worktree create", ["name", "prompt", "agent"]),
+    _cmd("terminal create", ["title", "command"]),
+    _cmd("terminal rename", ["terminal", "title"]),
+    _cmd("automations create", ["name", "prompt", "schedule"]),
+    _cmd("orchestration send", ["to", "subject", "body", "type", "from", "body-file"]),
+    _cmd("orchestration inbox", ["limit", "terminal", "run", "full"]),
+    _cmd("orchestration check", ["terminal", "ack"]),
+    _cmd("reference add", ["worktree"], 1, True),
+    _cmd("slack post", ["channel", "text"]),
+    _cmd("serve", ["port"]),
+]}
+SCHEMA["commandCount"] = len(SCHEMA["commands"])
 
 
 def install(folder, source: Path | None = None) -> None:
@@ -258,7 +309,62 @@ def _run(argv: list, home: Path) -> int:
         sys.stdout.write(sc["raw_output"])
         return int(sc.get("raw_exit", 0))
 
+    if "--help" in argv:                        # the help of a command: text, no envelope
+        sys.stdout.write("fake orca help for: " + " ".join(a for a in argv if a != "--help") + "\n")
+        return 0
+    if argv == ["status", "--json"]:
+        # what the server reads the version of the running Orca from ("version" in the scenario names another)
+        return _answer({"app": {"running": True}, "runtime": {"state": "ready",
+                                                              "appVersion": sc.get("version", "1.4.305")}})
+    if argv[:1] == ["agent-context"]:           # the list of commands: no envelope either
+        sys.stdout.write(json.dumps(sc.get("schema", SCHEMA)))
+        return 0
+
     bots = sc.get("bots", {})
+    if argv[:3] == ["agent", "list", "--state"] and len(argv) == 5:
+        agents = sc.get("agents", {})
+        if agents.get("mode") == "error":
+            return _fail("runtime_unavailable", "Orca is not running")
+        if agents.get("result") is not None:
+            return _answer(agents["result"])
+        return _answer({"agents": agents.get(argv[3], []), "truncated": bool(agents.get("truncated", False))})
+
+    if argv[:2] == ["agent", "read"] and "--limit" in argv:
+        sid = argv[2].split(":", 1)[-1]
+        chats = sc.get("chats", {})
+        if sid not in chats:
+            return _fail("not_found", f"No agent {argv[2]}")
+        if isinstance(chats[sid], dict):        # a result with another shape, as given
+            return _answer(chats[sid])
+        return _answer({"orcaSessionId": sid, "kind": "chat", "entries": chats[sid], "limited": True})
+
+    if argv[:2] == ["orchestration", "run-create"] or argv[:2] == ["orchestration", "run-use"] \
+            or argv[:2] == ["orchestration", "run-current"]:
+        if not handle:
+            return _fail("invalid_argument", "This command needs an Orca terminal")
+        run = sc.get("run", {})
+        with _OneAtATime(home):
+            box = _read(home / "outbox.json", {"sent": [], "replies": []})
+            runs = box.setdefault("runs", [])
+            bound = box.setdefault("bound", {})
+            if argv[1] == "run-create":
+                if run.get("create") == "error":
+                    return _fail("runtime_error", "could not create a Run")
+                rid = f"run_{len(runs) + 1:012x}"
+                runs.append(rid)
+                bound[handle] = rid
+            elif argv[1] == "run-use":
+                rid = _opt(argv, "--id")
+                if run.get("use") == "error" or rid not in runs:
+                    return _fail("not_found", f"No Run {rid}")
+                for other in [h for h, r in bound.items() if r == rid]:
+                    del bound[other]            # binding a Run takes it away from the terminal that had it
+                bound[handle] = rid
+            else:
+                rid = run["current"] if "current" in run else bound.get(handle)
+            _write(home / "outbox.json", box)
+        return _answer({"runId": rid} if rid is None else {"runId": rid, "objective": "fake"})
+
     if argv[:3] == ["bot", "item", "list"]:
         name = _opt(argv, "--bot")
         if name not in bots:
@@ -271,6 +377,12 @@ def _run(argv: list, home: Path) -> int:
         for i in found:
             counts[i["status"]] = counts.get(i["status"], 0) + 1
         return _answer({"botId": f"bot_{name}", "botName": name, "items": found, "counts": counts})
+
+    if argv[:3] == ["bot", "work", "list"]:   # what a bot started ("work" in the scenario: by bot name)
+        name = _opt(argv, "--bot")
+        if name not in bots:
+            return _fail("invalid_argument", f"No bot named {name}")
+        return _answer(sc.get("work", {}).get(name, {"botName": name, "workspaces": [], "items": []}))
 
     if argv[:3] == ["bot", "item", "show"]:
         if sc.get("show_result") is not None:
@@ -290,14 +402,18 @@ def _run(argv: list, home: Path) -> int:
         with _OneAtATime(home):
             box = _read(home / "outbox.json", {"sent": [], "replies": []})
             qid = f"msg_fake{len(box['sent']) + 1:06d}"
+            run_id = box.get("bound", {}).get(handle)
             box["sent"].append({"id": qid, "to": _opt(argv, "--to"), "type": _opt(argv, "--type"),
+                                "chat": _opt(argv, "--chat"), "item": _opt(argv, "--item"), "run": run_id,
                                 "subject": _opt(argv, "--subject"), "body": _opt(argv, "--body"), "handle": handle})
             if send.get("reply") is not None:       # the bot answers at once
                 said = send["reply"]
                 if send.get("echo"):                # ... and its reply ends with the last line of the question,
                     said += " " + str(_opt(argv, "--body")).splitlines()[-1]       # so replies can be told apart
                 box["replies"].append({
-                    "id": f"msg_rep{len(box['replies']) + 1:07d}", "to_handle": handle, "thread_id": qid,
+                    "id": f"msg_rep{len(box['replies']) + 1:07d}",
+                    # the reply goes to the Run the sending terminal was bound to, when it was bound to one
+                    "to_handle": f"run:{run_id}" if run_id else handle, "thread_id": qid,
                     "subject": "Re: " + str(_opt(argv, "--subject")), "body": said,
                     "payload": json.dumps({"requestId": qid, "botAnswer": {"from": str(_opt(argv, "--to"))[4:]}}),
                     "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -323,6 +439,18 @@ def _run(argv: list, home: Path) -> int:
         messages = [*inbox.get("messages", []), *box["replies"]]
         return _answer({"messages": messages, "count": len(messages)})
 
+    gate = sc.get("gate")
+    if gate is not None:                        # a command the command gate let through
+        mode = gate.get("mode", "ok")
+        if mode == "error":
+            return _fail(gate.get("code", "invalid_argument"), "the fake orca refuses this")
+        if mode == "garbage":
+            sys.stdout.write("not json at all")
+            return 0
+        if mode == "plain":
+            sys.stdout.write("plain text from the fake orca\n")
+            return int(gate.get("exit", 0))
+        return _answer({"echo": argv, "thing": {"id": "made_000001"}})
     return _fail("unknown_command", "the fake orca does not know this command")
 
 

@@ -6,14 +6,16 @@ check passed, 1 when any failed, 2 when the check could not be set up.
 - Uses a temporary folder for the key and log (your real state folder is not touched). The key is never printed.
 - Item titles, questions, events and replies are never printed: only counts, numbers and status words.
 - Uses your bot names from your config (--config, ORCA_DUET_CONFIG or ~/.config/orca-duet-mcp/config.toml).
-- By default it only calls the read tools. With --send it really sends one question to the orchestrator
-  (run it in an Orca terminal tab for that). With --seed MSG_ID@TERM_HANDLE it puts an earlier question
-  into the sent list first, so read_replies / wait_reply can be checked without sending anything new.
+- By default it only calls the read tools (with the command gate on: orca_help, and orca_read with
+  `orca status --json`). With --send it really sends one question to the orchestrator
+  (run it in an Orca terminal tab for that). With --seed MSG_ID@INBOX it puts an earlier question
+  into the sent list first, so read_replies / wait_reply can be checked without sending anything new; INBOX
+  is the terminal handle (term_...) or the Run inbox (run:run_...) the reply arrives in.
 - The door lock of the checked server is set to a fixed, high limit (the checks below present a wrong key and a
   key in the URL on purpose; with a low auth_fail_limit of your own they would lock the door and the check with
   the right key would fail although nothing is wrong). Your other settings are used as they are.
 
-Run: python check_live.py [--config PATH] [--port N] [--send] [--seed MSG_ID@TERM_HANDLE]
+Run: python check_live.py [--config PATH] [--port N] [--send] [--seed MSG_ID@INBOX]
 """
 import argparse
 import asyncio
@@ -34,7 +36,6 @@ sys.path.insert(0, str(HERE))
 import server  # noqa: E402
 
 DEFAULT_PORT = 8792
-TOOLS = ["ask_orchestrator", "list_needs_you", "read_replies", "show_item", "wait_reply"]
 AUTH_FAIL_LIMIT = "1000"    # for the checked server only; see the note at the top
 # What wait_reply may answer when the inbox could be read. "check failed" is not one of them.
 WAIT_OK = ("replied", "not yet", "stopped waiting")
@@ -78,7 +79,10 @@ def http_status(url, headers):
 
 
 def _json(text):
+    """The JSON of a tool result. The result of a read tool starts with the line server.DATA_LINE."""
     try:
+        if isinstance(text, str) and text.startswith(server.DATA_LINE + "\n"):
+            text = text[len(server.DATA_LINE) + 1:]
         return json.loads(text)
     except (json.JSONDecodeError, TypeError):
         return None
@@ -110,15 +114,28 @@ async def _tool_checks(s, cfg, send, seed_ids, rep: Report) -> None:
         return (await s.call_tool(tool, args)).content[0].text
 
     tools = sorted(t.name for t in (await s.list_tools()).tools)
-    rep.add("tools registered", tools == TOOLS, ", ".join(tools))
+    # the tools the settings turn on (server.TOOL_HINTS names the setting of each)
+    want = sorted(name for name, (setting, *_) in server.TOOL_HINTS.items() if setting is None or getattr(cfg, setting))
+    rep.add("tools registered", tools == want, ", ".join(tools))
 
-    listed = _json(await call("list_needs_you", {}))
+    text = await call("list_needs_you", {})
+    listed = _json(text)
     first = None
-    if not isinstance(listed, dict):
-        rep.add("list_needs_you", False, "the result is not a JSON object")
+    if not isinstance(listed, dict) or not isinstance(listed.get("items"), dict):
+        rep.add("list_needs_you", False, "the result is not a JSON object with \"items\"")
     else:
+        rep.add("list_needs_you starts with the line that says it is data", text.startswith(server.DATA_LINE + "\n"))
+        if cfg.enable_cards:
+            cards, other = listed.get("cards"), listed.get("waitingOther")
+            ok = isinstance(cards, list) and isinstance(other, list) and not listed.get("errors")
+            rep.add("list_needs_you, chats that wait for a person", ok,
+                    f"{len(cards)} card(s), {len(other)} other waiting chat(s)" if ok else
+                    "the chats could not be read; details in the server's errors.log")
+        else:
+            rep.add("list_needs_you returns no chats (enable_cards is off)",
+                    "cards" not in listed and "waitingOther" not in listed)
         for n, bot in enumerate(cfg.bot_list, 1):
-            items = listed.get(bot)
+            items = listed["items"].get(bot)
             label = f"list_needs_you, bot {n} of {len(cfg.bot_list)}"
             if isinstance(items, list):
                 words = sorted({str(i.get("status")) for i in items if isinstance(i, dict)})
@@ -144,6 +161,18 @@ async def _tool_checks(s, cfg, send, seed_ids, rep: Report) -> None:
     text = await call("ask_orchestrator", {"subject": "--type handoff", "body": "x"})
     rep.add("ask_orchestrator refuses a bad subject" if send else
             "ask_orchestrator refuses (a read-only run is started without an Orca terminal)", _kind(text) == "refused")
+
+    if "orca_help" in tools:
+        text = await call("orca_help", {"command": "status"})
+        rep.add("orca_help returns a help text", text.startswith(server.DATA_LINE + "\n") and len(text) > len(server.DATA_LINE) + 10)
+    if "orca_read" in tools:
+        text = await call("orca_read", {"args": ["status", "--json"]})
+        rep.add("orca_read runs a read (orca status)", text.startswith(server.DATA_LINE + "\n"), _kind(text)
+                if not text.startswith(server.DATA_LINE) else "")
+        text = await call("orca_read", {"args": ["chat", "rename", "--name=x"]})
+        rep.add("orca_read refuses a write", _kind(text) == "refused")
+        text = await call("orca_read", {"args": ["status", "--from=someone"]})
+        rep.add("orca_read refuses a flag that names the sender", _kind(text) == "refused")
 
     text = await call("read_replies", {})
     read = _json(text)
@@ -190,7 +219,7 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT,
                     help=f"test port on this computer (default {DEFAULT_PORT}); must be free")
     ap.add_argument("--send", action="store_true")
-    ap.add_argument("--seed", metavar="MSG_ID@TERM_HANDLE", action="append",
+    ap.add_argument("--seed", metavar="MSG_ID@INBOX", action="append",
                     help="put an earlier question into the sent list before starting")
     ns = ap.parse_args()
     try:
@@ -219,7 +248,7 @@ def _run(ns, cfg, url: str, state: str) -> int:
         env = {k: v for k, v in env.items() if not k.upper().startswith("ORCA_") or k.startswith("ORCA_DUET_")}
     seeds = [x.split("@", 1) for x in (ns.seed or [])]
     if any(len(x) != 2 for x in seeds):
-        print("--seed needs the form MSG_ID@TERM_HANDLE", file=sys.stderr)
+        print("--seed needs the form MSG_ID@INBOX (INBOX: term_... or run:run_...)", file=sys.stderr)
         return 2
     if seeds:
         (Path(state) / "sent.jsonl").write_text(

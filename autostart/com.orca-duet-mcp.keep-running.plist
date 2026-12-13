@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd agent for macOS: runs keep_running.py when you log in and then every 60 seconds.
+  keep_running.py starts the orca-duet MCP server only when nothing listens on its port.
+
+  THIS FILE HAS NOT BEEN RUN ON A MAC. It was written on Windows from the launchd documentation.
+  Treat it as a starting point and check it on your Mac before you rely on it.
+
+  How to use it (nothing is installed until you do this yourself):
+    1. Replace every /PATH/TO/orca-duet-mcp below with the folder that holds server.py, and
+       /PATH/TO/orca with the full path of the orca command (`which orca` in a terminal inside Orca;
+       launchd does not know your shell's PATH). Set the worktree to one of your Orca worktrees.
+    2. Copy the file to ~/Library/LaunchAgents/com.orca-duet-mcp.keep-running.plist
+    3. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.orca-duet-mcp.keep-running.plist
+  To take it out again:
+       launchctl bootout gui/$(id -u)/com.orca-duet-mcp.keep-running
+       rm ~/Library/LaunchAgents/com.orca-duet-mcp.keep-running.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.orca-duet-mcp.keep-running</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/PATH/TO/orca-duet-mcp/.venv/bin/python</string>
+        <string>/PATH/TO/orca-duet-mcp/autostart/keep_running.py</string>
+        <string>--orca</string>
+        <string>/PATH/TO/orca</string>
+        <string>--worktree</string>
+        <string>path:/PATH/TO/a-worktree-of-yours</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>60</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/tmp/orca-duet-mcp.keep-running.out</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/orca-duet-mcp.keep-running.err</string>
+</dict>
+</plist>
