@@ -10,7 +10,7 @@ your own answer to the bot that asked, and run a limited set of orca commands th
 It is added to claude.ai as a **custom connector**. claude.ai calls it from Anthropic's cloud, so your
 computer needs a way to be reached from the internet. This README uses Tailscale Funnel for that.
 
-> Status: version 0.3.0, not published yet (in the changelog it stands under "Unreleased", without a date).
+> Status: version 0.3.0, an early release. It was published on 2026-12-14 (tag `v0.3.0`).
 > See [What has been tested](#what-has-been-tested) for exactly what was
 > checked and what was not, and [CHANGELOG.md](CHANGELOG.md) for what changed since 0.2.0. The Tailscale steps below were written from its public documentation. For claude.ai,
 > screen names differ between apps and languages; see [Add it to claude.ai](#add-it-to-claudeai-as-a-custom-connector).
@@ -204,7 +204,7 @@ Every message this server sends starts with one line that the code writes. No se
 
   What this rule cannot do: no machine checks that it was you who answered twice. Both answers are calls
   an AI makes. What makes them two looks is that you see and allow each call in claude.ai, which is why
-  `answer_item` stays on "ask every time". In a voice conversation that look was missing the one time it
+  `answer_item` stays on "ask every time". In a voice conversation that look was missing both times it
   was tried: see "Approvals by voice" under
   [`spoken`](#spoken-an-item-in-parts-for-a-conversation-by-voice).
 - For what cannot be undone, a bot can still ask you in the Orca window, mark or no mark. That is the bot's
@@ -257,7 +257,7 @@ Without the new arguments it does what it did in 0.2.0, plus the mark on the fir
 to publish or to delete is meant to pass twice: your first carried answer, then a confirming question from
 the bot, then your answer to that one. Both are calls of `answer_item` that you see and allow. With "Always
 allow" claude.ai makes both calls without showing them to you, and two answers are no longer two looks.
-In a voice conversation the prompt may be missing even with "ask every time" (it was, the one time this was
+In a voice conversation the prompt may be missing even with "ask every time" (it was, both times this was
 tried): "Approvals by voice" under [`spoken`](#spoken-an-item-in-parts-for-a-conversation-by-voice) says
 what is left then.
 
@@ -489,7 +489,13 @@ On top of that the instructions ask Claude to confirm an answer in a way that fi
 
 The owner of the project decided this on 2026-12-13, after the trial below: with the instructions as they
 were then, every answer was said back, and an approval took four questions by voice (the choice, a
-read-back, the bot's second question, a second read-back). **The new way of asking has not been tried.**
+read-back, the bot's second question, a second read-back). **The new way of asking was tried once, in one voice
+conversation on 2026-12-14** (the claude.ai desktop app on Windows, held by the owner of the project, two
+items made for the trial). An answer that starts nothing, given by the name of a choice, was carried at
+once, without a question, and arrived once. For the approval, the first answer was carried without a
+read-back and the bot asked once more; Claude asked one confirmation by voice, which named the operation
+in words of its own and not in the form above; after a clear yes the second answer was carried and arrived
+with the key of the bot's new question. That is one conversation.
 Know what it gives up. An answer that starts nothing and sounded clear goes out as Claude heard it; if it
 was misheard, correct it in the Orca window. The first answer of an approval reaches the bot as Claude heard
 it, too: with a bot that waits for the second answer, a misheard choice comes back to you in the bot's
@@ -501,25 +507,26 @@ of words and misses an approval a bot words differently, so nothing depends on i
 still become an answer.
 
 **By voice, do not count on the permission prompt.** Keep `answer_item` on "ask every time" all the same.
-In the one voice conversation that was tried (2026-12-13, the claude.ai desktop app on Windows, `answer_item`
-set to "ask every time"), `answer_item` was called three times, and no prompt and no button was shown for
-any of the three. Whether the app took the spoken "yes" for that approval, or left the approval out, is
-not known. That is one conversation in one app: the phone apps, claude.ai in a browser and a Mac were not
+In the two voice conversations that were tried (2026-12-13 and 2026-12-14, the claude.ai desktop app on
+Windows; `answer_item` was seen set to "ask every time" on the first day, and the setting was not looked at
+again on the second), `answer_item` was called three times in each, and no prompt and no button was shown for
+any of the six. Whether the app took the spoken "yes" for that approval, or left the approval out, is
+not known. That is two conversations in one app: the phone apps, claude.ai in a browser and a Mac were not
 tried. What you have by voice is this:
 
 | What | Who checks it |
 |---|---|
-| Claude asks before it sends where the instructions say so (a doubtful answer is said back; an approval is confirmed with the operation named, before the second answer) | Nobody. It is a request to Claude. In the trial, with the instructions as they were then, Claude said the answer back before each of the three sends |
-| The permission prompt of claude.ai | Not shown in the trial |
+| Claude asks before it sends where the instructions say so (a doubtful answer is said back; an approval is confirmed with the operation named, before the second answer) | Nobody. It is a request to Claude. In the first trial, with the instructions as they were then, Claude said the answer back before each of the three sends. In the second, with the instructions as they are now, it carried two answers without a question and asked one confirmation before the third |
+| The permission prompt of claude.ai | Not shown in either trial |
 | The mark on the first line and the key of the question | The server writes them; Claude cannot set them |
 | One carried answer per question | The server refuses a second one |
-| Two marked answers, the second one to a new question | The receiving bot compares the keys, if it has the rule. In the trial it did: it held back after the first answer and counted the second only because it came later and carried the key of the new question |
+| Two marked answers, the second one to a new question | The receiving bot compares the keys, if it has the rule. In the first trial it did: it held back after the first answer and counted the second only because it came later and carried the key of the new question |
 
 So an approval by voice to send something out, to delete or to publish stands on the receiving bot asking
 once more. Give a bot that rule ("What the mark does not do", further up) before you answer its approvals
 by voice. Without it the bot acts on the first answer, which is not said back to you: one misheard word is
 enough. What
-was heard in the trial, and the steps to try it yourself, are in
+was heard in the two trials, and the steps to try it yourself, are in
 [docs/voice-trial.md](docs/voice-trial.md).
 
 The server has no second step that confirms a send (a "draft, then confirm" pair of calls was considered
@@ -1610,8 +1617,9 @@ python check_live.py --send           # also sends one real test question (run i
   `read_replies` and `wait_reply` can be checked without sending anything new. When the inbox cannot be read,
   both checks are `FAIL` (`wait_reply` passes only with `replied`, `not yet` or `stopped waiting`).
 - `.github/workflows/tests.yml` runs the unit and end-to-end tests on Windows, macOS and Linux with Python 3.11
-  to 3.14, and checks every pinned package for known vulnerabilities with `pip-audit`. It has not run for
-  0.3.0 (nothing of 0.3.0 was pushed).
+  to 3.14, and checks every pinned package for known vulnerabilities with `pip-audit`. For 0.3.0 it
+  ran on 2026-12-14 and passed; the run before that one failed in tests of `test_autostart.py` on Windows and
+  macOS ("What has been tested" says why).
 
 ### Updating the pinned packages
 
@@ -1625,13 +1633,14 @@ To report a weak point, see [SECURITY.md](SECURITY.md).
 
 ## What has been tested
 
-**Version 0.3.0 is not published. It was made and tried on one Windows computer. It was not run on a Mac
-and not on Linux. It was connected to claude.ai once, for one voice conversation in the desktop app.**
+**Version 0.3.0 was published on 2026-12-14 (tag `v0.3.0`). It was made and tried on one Windows computer. It was not
+run on a Mac or a Linux computer of our own; its tests passed on the Windows, macOS and Ubuntu machines of
+GitHub. It was connected to claude.ai twice, for two voice conversations in the desktop app.**
 
-Checked for version 0.3.0 (Windows 11, Python 3.12, mcp 2.3.0, uvicorn 0.55.0, Orca 1.4.305; 2026-12-12 and 2026-12-13):
+Checked for version 0.3.0 (Windows 11, Python 3.12, mcp 2.3.0, uvicorn 0.55.0, Orca 1.4.305; 2026-12-12 to 2026-12-14):
 
-- The tests: 856 tests pass (720 of the parts in `test_server.py`, `test_parts.py`, `test_gate.py`, `test_autostart.py` and `test_extras.py`, and 136 in `test_e2e.py` that start the real server and talk to it over HTTP, with a stand-in for the `orca` command). The same tests also pass with Python 3.11, 3.13, 3.14 on the same computer (packages from the same pinned lists). These runs are of 2026-12-13, with the final code.
-- Safeguards broken on purpose, one at a time: 39 changes run against the final code (a request that was held and its confirmation, the look at every earlier request of 24 hours, what the records keep of a read that failed, `-Uninstall` of the Windows task script against stand-ins, a relative `state_dir` of an earlier version, the rest of the replies to one question, `catch_up` and `list_needs_you` when items do not fit or the list before cannot be written, `health`, and what the documents say). The tests caught 39. After that, 26 changes to what the instructions ask about confirming an answer, and to what the documents say of it, were run against the final code: the tests caught 26. That last change (2026-12-13) touched only the sentences of the instructions that say how an answer is confirmed; no trial with a real Orca or with claude.ai was made after it. Before these last fixes, 87 changes were run against the code of that time in one round (what `errors.log` and the exceptions keep, the gate after Orca changed, calls that are alike and a confirmation, replies that cannot be followed or marked, results that are too long, the look at an earlier request, `catch_up` and `only_new` when not everything fits, the keeper and a relative `state_dir`, `.gitignore`, the outcome of a carried answer and `my_answers`, `health`, the wait limit, names said aloud and the label of a choice, `-Uninstall` of the Windows task script against stand-ins, and what the documents say). The tests caught 87; 10 of those 87 are among the 39 above (3 as they were, 7 in the form the code of now needs), **and the other 77 were not run again with the final code.** Before that, 169 other changes (the defaults, the key of a question, the reasons of a failure, the record of carried answers, the gate, one server per state folder, the keeper, the Windows task script, what was added later) were made against the code of that time, and the tests caught 169; **those were not run again with the final code either.**
+- The tests: 856 tests pass (720 of the parts in `test_server.py`, `test_parts.py`, `test_gate.py`, `test_autostart.py` and `test_extras.py`, and 136 in `test_e2e.py` that start the real server and talk to it over HTTP, with a stand-in for the `orca` command). The same tests also pass with Python 3.11, 3.13, 3.14 on the same computer (packages from the same pinned lists). These runs are of 2026-12-14, with the code that was published; after 2026-12-13 only tests of `test_autostart.py` and the checks of what the documents say were changed.
+- Safeguards broken on purpose, one at a time: 39 changes run against the final code (a request that was held and its confirmation, the look at every earlier request of 24 hours, what the records keep of a read that failed, `-Uninstall` of the Windows task script against stand-ins, a relative `state_dir` of an earlier version, the rest of the replies to one question, `catch_up` and `list_needs_you` when items do not fit or the list before cannot be written, `health`, and what the documents say). The tests caught 39. After that, 26 changes to what the instructions ask about confirming an answer, and to what the documents say of it, were run against the final code: the tests caught 26. That last change (2026-12-13) touched only the sentences of the instructions that say how an answer is confirmed; after it, one voice conversation with claude.ai was held (2026-12-14, below) and no other trial with a real Orca or with claude.ai was made. Before these last fixes, 87 changes were run against the code of that time in one round (what `errors.log` and the exceptions keep, the gate after Orca changed, calls that are alike and a confirmation, replies that cannot be followed or marked, results that are too long, the look at an earlier request, `catch_up` and `only_new` when not everything fits, the keeper and a relative `state_dir`, `.gitignore`, the outcome of a carried answer and `my_answers`, `health`, the wait limit, names said aloud and the label of a choice, `-Uninstall` of the Windows task script against stand-ins, and what the documents say). The tests caught 87; 10 of those 87 are among the 39 above (3 as they were, 7 in the form the code of now needs), **and the other 77 were not run again with the final code.** Before that, 169 other changes (the defaults, the key of a question, the reasons of a failure, the record of carried answers, the gate, one server per state folder, the keeper, the Windows task script, what was added later) were made against the code of that time, and the tests caught 169; **those were not run again with the final code either.**
 - After the trials listed below, the code was changed twice (2026-12-13: first what `errors.log` keeps, the gate after Orca changed, replies that cannot be followed, results that are too long, `catch_up` with a full list, the keeper, the outcome of a carried answer; then the check before a new request, what the records keep of a read that failed, `-Uninstall`, a relative `state_dir` of an earlier version, and how `catch_up`, `list_needs_you` and `read_replies` go on when a result or a file falls short). "The code as it is now" in the lines below means the code before those changes; those trials were not repeated. Between the two changes, with the code of then and the same real Orca (the server on port 8792, started by the keeper, which handed over the full path of the config file and the address it watches), `health`, `my_answers`, `catch_up(peek=true)`, `read_replies`, `read_replies(only_unheard=true)`, `progress` with a question id and `list_needs_you` answered. Nothing was sent and no write was run. **With the final code, nothing was tried with a real Orca.**
 - A real Orca 1.4.305, the server on port 8792 of the same computer with a key and a state folder of its
   own, our own MCP client (no claude.ai, no Tailscale), with the code as it is now and `orca_help`,
@@ -1710,24 +1719,46 @@ failure, the gate as a list of what was looked at), and **not repeated with the 
   nothing). An item with six choices was read by the names of its choices. **No permission prompt and no
   button was shown for any of the three calls of `answer_item`.** Whether the app took the spoken "yes" for
   that approval, or left the approval out, is not known.
+- A second voice conversation in the same app (2026-12-14, held by the owner of the project, with the code
+  that was published and the instructions on confirming an answer as they are now; two items made for the
+  trial, none of which starts anything; the settings of the tools in claude.ai were not looked at again that
+  day, and nothing says they were changed since 2026-12-13). An answer given by the name of a choice was
+  carried at once, without a question, and arrived once. For the item with an approval, the first answer
+  was carried without a read-back, and the bot asked once more with a new question. Claude asked one
+  confirmation by voice, which named the operation in words of its own and not in the form the instructions
+  give; after a clear yes the second answer was carried and arrived with the key of the new question,
+  another event than the first answer's. `answer_item` was called three times (the record of calls of the
+  server). **No permission prompt and no button was shown for any of the three** (seen on a copy of the
+  owner's screen).
 
 Not checked for version 0.3.0:
 
-- **A Mac.** Nothing of 0.3.0 was run on macOS: not the server, not the tests, not the keeper, not the
-  launchd file, not the Run. That Orca refuses a late reply to a closed terminal on macOS was reported by
+- **A real Mac.** Nothing of 0.3.0 was run on a Mac of our own: not the server, not the keeper, not the
+  launchd file, not the Run. The tests passed on the macOS machines of GitHub (next entry but one); they use
+  a stand-in for the `orca` command and load nothing into launchd. That Orca refuses a late reply to a closed terminal on macOS was reported by
   someone who used an earlier version there with Orca 1.4.299; it was not seen here.
-- **Linux**, and the workflow on GitHub (nothing of 0.3.0 was pushed).
-- **claude.ai and Tailscale.** The tools of 0.3.0 were called from claude.ai in the one voice conversation
+- **A real Linux computer.** The tests passed on the Ubuntu machines of GitHub (next entry), with a stand-in
+  for the `orca` command; nothing else of 0.3.0 was run on Linux.
+- **The workflow on GitHub (`.github/workflows/tests.yml`), beyond its result.** For the commit `a7067fe`,
+  the one the tag `v0.3.0` names, the 12 jobs of tests (`ubuntu-latest`, `windows-latest` and
+  `macos-latest`, each with Python 3.11, 3.12, 3.13 and 3.14) and the job of `pip-audit` passed on
+  2026-12-14. The run before it, for the commit that first held 0.3.0, failed in tests of
+  `test_autostart.py` on Windows and macOS: those tests held the text of a temp folder's path against what a
+  program gave back, and those machines name that folder in two ways. The tests were corrected; no code of
+  the server, the keeper or the task script was. How many tests ran in each job, and whether any was
+  skipped, was not noted. The tests use the stand-in for `orca`, so this checks no real Orca, no Tailscale
+  and no claude.ai on any of these systems.
+- **claude.ai and Tailscale.** The tools of 0.3.0 were called from claude.ai in the two voice conversations
   above and at no other time: not in a typed conversation, not from a phone app and not from a browser. How
   claude.ai shows the three hints of a tool, and whether a typed conversation asks before a tool that is
-  marked as writing, was not seen. How the app reached the server in that conversation was not noted, and
+  marked as writing, was not seen. How the app reached the server in those conversations was not noted, and
   nothing of Tailscale was looked at for 0.3.0.
-- **Voice, beyond that one conversation.** A second conversation; the phone apps, claude.ai in a browser
-  and a Mac; whether the missing permission prompt for `answer_item` is how the app always behaves by
+- **Voice, beyond those two conversations.** The phone apps, claude.ai in a browser
+  and a Mac; a confirmation of an approval in the form the instructions give (Claude used words of its own); whether the missing permission prompt for `answer_item` is how the app always behaves by
   voice, and whether it took the spoken "yes" for the approval; how long an item takes to hear (no times
-  were taken); an answer given by the name of a choice, an answer that cannot be understood, a second
+  were taken); an answer that fits two choices, an answer that cannot be understood, a second
   answer to a question that was answered, "later" (`snooze`), and `ask_orchestrator` by voice.
-  [docs/voice-trial.md](docs/voice-trial.md) has the steps and what the one conversation showed.
+  [docs/voice-trial.md](docs/voice-trial.md) has the steps and what the two conversations showed.
 - Of what was added later, with a real Orca: presets, `check_pending_before_ask`, `catch_up` while an item
   is new, changed or gone (the real list did not change during the trial), a choice with a detail (`effect`),
   an item with several questions, and `only_new`, `limit` and `order` with more than a few items.

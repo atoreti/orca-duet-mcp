@@ -112,9 +112,9 @@ carried answer.
 - **By voice, a misheard word can become a carried answer.** The server does not hear you and cannot check
   that Claude said the answer back before it called `answer_item`; that is asked in the instructions only.
   `careful` in `spoken` is a list of words and misses approvals worded differently. **Do not count on the
-  permission prompt of claude.ai by voice:** in the one voice conversation that was tried (the claude.ai
-  desktop app on Windows, `answer_item` set to "ask every time"), `answer_item` was called three times and
-  no prompt was shown. Whether the app took the spoken "yes" for the approval is not known; the phone apps,
+  permission prompt of claude.ai by voice:** in the two voice conversations that were tried (the claude.ai
+  desktop app on Windows; `answer_item` was seen set to "ask every time" before the first), `answer_item` was
+  called three times in each and no prompt was shown. Whether the app took the spoken "yes" for the approval is not known; the phone apps,
   a browser and a Mac were not tried. What is left by voice: Claude asking before it sends, where the
   instructions say so (asked of Claude, checked by no machine: an answer that starts nothing and was heard
   clearly is carried without a question, and of an approval the first answer is carried as Claude heard it

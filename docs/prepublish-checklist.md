@@ -1,7 +1,7 @@
 # Pre-publish checklist
 
-Run this before every push to a public place. The result of the last run is at the bottom; above it, the run
-for the version before is kept as it was written.
+Run this before every push to a public place. The result of the last run is at the bottom; above it, the runs
+for the versions before are kept as they were written.
 
 ## 1. No personal information
 
@@ -71,17 +71,10 @@ Steps nobody has run are listed under "Not checked yet".
 
 `LICENSE` is MIT. Copyright holder: atoreti.
 
-## Version 0.3.0 (not published): this checklist has not been run for it
-
-0.3.0 stands under "Unreleased" in the changelog, without a date. Nothing of it was pushed. Before it is
-published, run every step above for it and write a new "Last run" table. What was tried for 0.3.0 so far is
-in the README ("Checked for version 0.3.0"): the tests on one Windows computer, a real Orca 1.4.305 on that
-computer, no Mac, no Linux, no claude.ai. No result of the tables below is counted for 0.3.0.
-
 ## Run for version 0.1.1 (2026-12-09)
 
 **This table is the run for 0.1.1, kept as it was written then. None of its results is counted for 0.2.0**,
-which moved the server to the MCP package 2; the run for 0.2.0 is the table under "Last run" below. The
+which moved the server to the MCP package 2; the run for 0.2.0 is the table under "Run for version 0.2.0" below. The
 last row was written before 0.2.0 had its number: "the code after 0.1.1" in it is the code that became
 0.2.0.
 
@@ -113,9 +106,10 @@ workflow (`server.py` is the same). What was run again for them is in the last r
 | Run again for the commit that wrote the result of the workflow, 2026-12-09 | unit and end-to-end tests: 289 passed (Windows 11, Python 3.12, from the working copy); the same 21 words: 0 hits in the added lines; the new checks of the workflow result broken on purpose, 21 variants: every one made them fail. The workflow has not been looked at for this commit |
 | For the code after 0.1.1 (the move to the MCP package 2), 2026-12-09. Only what this row names was run | unit and end-to-end tests: 342 passed, none skipped (Windows 11, Python 3.12; in a virtual environment made from `requirements.txt` and `constraints.txt` alone, and in one that held the packages of 0.1.1 with the pinned packages installed again); `pip-audit` over `constraints.txt`: no known vulnerabilities; a short private word list (10 patterns): 0 hits in the lines added since 0.1.1; the changes broken on purpose, 63 variants: every one made the tests fail. Not run: every other row of this table (the full word list over all files and the history, the search for key-shaped strings, the clean clone, `check_live.py`, the real path from claude.ai, the workflow on GitHub) |
 
-## Last run (2026-12-11, version 0.2.0)
+## Run for version 0.2.0 (2026-12-11)
 
-**This table is the run for 0.2.0**, the version that moved the server to the MCP package 2. A step that was
+**This table is the run for 0.2.0**, the version that moved the server to the MCP package 2. It is kept as
+it was written then, and none of its results is counted for 0.3.0. A step that was
 not run for this version says "not run". No result of the run for 0.1.1 above is counted here. Most rows
 were run on 2026-12-10; the last four rows were run on 2026-12-11, for four commits after the rest, and
 the result of the workflow on GitHub was looked at on 2026-12-11.
@@ -145,3 +139,32 @@ the result of the workflow on GitHub was looked at on 2026-12-11.
 | Run again for the commit after that one, 2026-12-11: three end-to-end tests that looked at the screen of the server one second after the last answer now wait, at most 60 seconds, for the line the server prints for one more request (a call of `wait_reply` without its argument, which the MCP package refuses). A line can reach the screen after the answer to its request, so a fixed pause could miss a value on a slow computer, or fail for a line that was not there yet | unit and end-to-end tests: 369 passed (258 unit, 111 end-to-end), none skipped, in the five virtual environments named above; the tests that read the screen run again and again, 397 times (Python 3.11 to 3.14; 92 of them with 16 other processes keeping the processors busy): none of the 8 failures came from the new wait. They came from limits that were there before: now and then Python's asyncio on Windows prints a traceback (`ConnectionResetError`) when the check that the server is up closes its connection, and one test counts the tracebacks on the screen; with the processors busy, a server that did not start within 60 seconds and a request not answered within 15 seconds. The tests of the commit before, run the same way, failed 3 times in 124 runs, in two of these ways; with a copy of the server that prints everything 3 seconds late, these tests pass, and with a safeguard taken out of that copy they fail (the tests of the commit before failed on the late screen with nothing broken, and missed headers printed after the answer); the way the tests wait broken on purpose, 11 variants: every one made the tests fail; the 10 patterns of private words: 0 hits in the added lines. Not run again: the clean clone, `pip-audit`, the other rows of this table |
 | Run again for the commit after that one, 2026-12-11: the two tests that count the lines the server prints about requests with values of a caller leave out, when they count, the block Python's asyncio on Windows prints now and then about a connection the client has closed (`ConnectionResetError`). It follows a request without a key, as the check that the server is up sends one, about 1 to 3 times in 100. Only that block, whole, is left out; whether a value of a caller is on the screen is still looked for on the whole screen | unit and end-to-end tests: 371 passed (258 unit, 113 end-to-end), none skipped, in the five virtual environments named above; the two tests run again and again, 100 times each: no failure (the tests before this commit, run the same way: 4 failures in 200 runs); requests without a key to a real server, 500 at a time, 10 times with each of Python 3.11 to 3.14: blocks came every time (75 to 169 for each version), and every one was left out with nothing of a traceback left; copies of the server changed on purpose: with the block printed by the server (in the forms of Python 3.12 and 3.13, once or for every request) these tests pass, where the tests before this commit fail, and with a block that ends with another error, one traceback more or one less from the server, or the filter of the values of a caller taken out, they fail; the way the block is left out broken on purpose, 12 variants: 11 made the tests fail, and the twelfth (counting with the blocks again) is the form the copies of the server showed to fail; the 10 patterns of private words: 0 hits in the added lines. Not run again: the clean clone, `pip-audit`, the other rows of this table |
 | Run again for the commit after that one, 2026-12-11: the documents give the result of the workflow on GitHub for the commit of the row before (`dac4d61`) in place of the words that said it had not run. Only the documents and the checks of their wording changed | unit tests: 258 passed, none skipped, in the five virtual environments named above; end-to-end tests: 113 passed, none skipped, in one of them (Python 3.12); the checks of the documents broken on purpose, 50 variants (the old words back, or numbers of tests, "none skipped", a real Orca, another date or commit, or the run of this commit added to what was seen): every one made the tests fail, and so did the four documents as they were before this commit; the 10 patterns of private words: 0 hits in the added lines. Not run again: the clean clone, `pip-audit`, the other rows of this table |
+
+## Last run (2026-12-14, version 0.3.0)
+
+**This table is the run for 0.3.0, and it was made after 0.3.0 was published, not before.** The checklist was
+not run before the push. Every row was run on 2026-12-14 against what was published (the tag `v0.3.0`, commit
+`a7067fe`), unless the row says otherwise. A step that was not run says "not run". No result of the runs for
+0.1.1 and 0.2.0 above is counted here.
+
+| Check | Result |
+|---|---|
+| Private words, counted by a program over every file of the tag (30 files): 11 patterns (user name, computer name, the local part of an e-mail address, three names of private folders, two session ids, absolute user paths of Windows, macOS and Linux) | 0 personal hits. What matched is generic: the example lines of this checklist and `/home/you/` in the sample start screen. Not run: the longer private lists of the runs before, which were not at hand; real bot names |
+| Same 11 patterns over the history of the tag (`git log -p`: 47 commits, messages included) | no hit in a file or in a message but generic lines (the same example lines, and the user folders of the machines of GitHub in one commit message). The lines that name who made a commit are not part of this row |
+| Internal notes (task ids, decision numbers, private document names), ids that look real, `ts.net` names | not run |
+| Real key string in any file | not run: this run was not allowed to read the key file; left to the person who publishes. A search for key-shaped strings (43 or more URL-safe characters) in the files of the tag found test names, ruled lines, two links to headings and one made-up id. Not run: the same search over the history |
+| `.gitignore` covers key / logs / sent list / local config / `.env` / `.venv` (`git check-ignore`) | yes, for the eight names that were asked. `git status --ignored` in the folder of this run lists `.venv/`, `__pycache__/` and `.state/`, a folder of notes of this run that `.gitignore` names |
+| Unit and end-to-end tests (Windows 11, mcp 2.3.0), run from a working copy whose files are those of the tag (`git diff` shows none) | 856 passed (720 unit, 136 end-to-end), none skipped, with Python 3.12, 3.11, 3.13 and 3.14 in four virtual environments on one computer |
+| The checks of the documents of the commit that wrote this table, broken on purpose | 31 variants (the words of before publishing put back, another date or form of the heading, a Mac or more trials claimed, a step that was not run called clean, the run that failed left out, an address written out): every one made the tests fail |
+| Safeguards broken on purpose | not run again for this run: `server.py` is the one the variants listed under "What has been tested" in the README were run against |
+| `pip-audit` over `constraints.txt` | not run here. The job of the workflow on GitHub that runs it passed on 2026-12-14 (the row of the workflow) |
+| Live read-only check against a real Orca (`check_live.py`) | not run for this run. What was tried with a real Orca 1.4.305 before publishing is in the README |
+| The real path with this version (claude.ai, the server on one Windows computer, Orca) | two voice conversations in the claude.ai desktop app, on 2026-12-13 and 2026-12-14, before this run and not repeated by it. They are written in the README and in `docs/voice-trial.md` as they were reported by those who held them; this run read no record of them. How the app reached the server was not noted. Not tried: a typed conversation, a phone app, a browser, a real macOS or Linux computer |
+| Clean clone from the local repository with no Git/GitHub login | not run: the next row was run in its place |
+| Clone from GitHub without login, install as in the README, run the tests | cloned on 2026-12-14 from the address of the repository on GitHub, at the tag `v0.3.0` (commit `a7067fe`), with no Git or GitHub login (an empty Git config, no credential helper, no token); a new virtual environment with Python 3.12 on Windows 11, `requirements.txt` with `constraints.txt`: the packages installed and `python -m unittest` ran 856 tests, all passed, none skipped. Not run: the same on macOS or Linux, and in PowerShell |
+| The repository and its release open without logging in | asked for by a program without a login on 2026-12-14: the page of the repository and the page of the release `v0.3.0` both answered 200. Not looked at in a browser |
+| The workflow on GitHub (`.github/workflows/tests.yml`) | run for the commit `a7067fe` on 2026-12-14: the 12 jobs of tests (`ubuntu-latest`, `windows-latest` and `macos-latest`, each with Python 3.11, 3.12, 3.13 and 3.14) and the job of `pip-audit` all passed. The run before it, for the commit `bd99486` that first held 0.3.0 on the main branch, failed: tests of `test_autostart.py` on the four jobs of Windows and the four of macOS, which held the text of a temp folder's path against what a program gave back. The tests were corrected in the commit `39c3fcf`; no code of the server, the keeper or the task script was changed. The number of tests in each job, and whether any was skipped, was not noted. The tests use the fake orca, so a real Orca, Tailscale and claude.ai on macOS and Linux are still open |
+| README claims | the statements written in the commit of this table (the status line, the first sentence of "What has been tested", the second voice conversation, the entries about a Mac, Linux and the workflow under "Not checked for version 0.3.0") were held against the record of the workflow, the tag as GitHub lists it, and the report of the second voice conversation by those who held it. The other statements were not checked again |
+| `CHANGELOG.md` | entry `0.3.0 (2026-12-14)`; "Changed (look at these when you update)" stands first in it |
+| Private way to report in `SECURITY.md` | the Security page of the repository was asked for by a program without a login on 2026-12-14: it answered 200 and holds the words "Report a vulnerability"; the form behind them sends to the login page. Not looked at in a browser. No report was sent as a trial |
+| Copyright holder in `LICENSE` | atoreti (MIT) |

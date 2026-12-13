@@ -3003,16 +3003,21 @@ class DocsOf03Test(unittest.TestCase):
                 self.assertLess(order[-1], text.index(tail))
 
     def test_every_document_says_that_0_3_0_was_not_run_on_a_mac(self):
-        says = {"README.md": ("**Version 0.3.0 is not published. It was made and tried on one Windows computer. It was not run on a Mac\n"
-                              "and not on Linux. It was connected to claude.ai once, for one voice conversation in the desktop app.**",
-                              "- **A Mac.** Nothing of 0.3.0 was run on macOS", "**It has not been run on a Mac.**",
+        says = {"README.md": ("**Version 0.3.0 was published on 2026-12-14 (tag `v0.3.0`). It was made and tried on one Windows computer. It was not\n"
+                              "run on a Mac or a Linux computer of our own; its tests passed on the Windows, macOS and Ubuntu machines of\n"
+                              "GitHub. It was connected to claude.ai twice, for two voice conversations in the desktop app.**",
+                              "- **A real Mac.** Nothing of 0.3.0 was run on a Mac of our own: not the server, not the keeper, not the\n"
+                              "  launchd file, not the Run.", "load nothing into launchd", "**It has not been run on a Mac.**",
                               "**Whether the registered task starts a server was not seen**"),
-                "README.ja.md": ("**版 0.3.0 は公開していません。作ったのも試したのも、Windows の PC 1台です。Mac でも Linux でも動かしていません。"
-                                 "claude.ai につないだのは1回(デスクトップアプリの音声の会話)だけです。**",
-                                 "- **Mac。** 0.3.0 の物は、macOS では何も動かしていません", "**Mac では動かしていません。**",
+                "README.ja.md": ("**版 0.3.0 は 2026-12-14 に公開しました(版の印は `v0.3.0`)。作ったのも試したのも、Windows の PC 1台です。自分たちの Mac でも "
+                                 "Linux の PC でも動かしていません(試験は、GitHub の Windows・macOS・Ubuntu の機械で通りました)。"
+                                 "claude.ai につないだのは2回(デスクトップアプリの音声の会話)だけです。**",
+                                 "- **Mac の実機。** 0.3.0 の物は、自分たちの Mac では何も動かしていません(サーバー・見張り・launchd のファイル・Run のどれも)。",
+                                 "launchd には何も読み込ませていません", "**Mac では動かしていません。**",
                                  "**登録したタスクがサーバーを起こす所は見ていません。**"),
-                "CHANGELOG.md": ("**not run on a Mac or on Linux, and connected to claude.ai once, for one voice\n"
-                                 "conversation in the desktop app**",
+                "CHANGELOG.md": ("**not run on a Mac or a Linux computer of our own (its tests passed on the\n"
+                                 "machines of GitHub), and connected to claude.ai twice, for two voice\n"
+                                 "conversations in the desktop app**",
                                  "a launchd file for macOS that **has not been run on a Mac**"),
                 "autostart/com.orca-duet-mcp.keep-running.plist": ("THIS FILE HAS NOT BEEN RUN ON A MAC.",)}
         for name, phrases in says.items():

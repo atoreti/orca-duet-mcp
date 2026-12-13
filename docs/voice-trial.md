@@ -7,8 +7,9 @@ phone and your own ears, how the read tools sound in a voice conversation of cla
 `enable_spoken = true` is set, and what happens when you answer by voice.
 
 **None of these steps was run by the author on a phone, and T3, T4, T6, T8, T11 and T12 were run
-nowhere.** One voice conversation was held, in the claude.ai desktop app on Windows; what it showed is under
-[What one trial showed](#what-one-trial-showed-2026-12-13). What the steps call "pass" is what the
+nowhere.** Two voice conversations were held, in the claude.ai desktop app on Windows; what they showed is under
+[What one trial showed](#what-one-trial-showed-2026-12-13) and
+[What a second trial showed](#what-a-second-trial-showed-2026-12-14). What the steps call "pass" is what the
 instructions of the server ask Claude to do. Instructions are a request, and Claude may do otherwise. Write
 down what you hear.
 
@@ -59,11 +60,12 @@ says to look at it.
 T5, T7 and T10 describe the way of confirming that the owner of the project decided on 2026-12-13: an
 answer that starts nothing is carried at once when it was heard clearly (one question to you), and an
 approval takes two questions to you. Before that the instructions asked for a read-back before every send,
-which made four questions of an approval. **T5, T7 and T10 in this form have not been tried.**
+which made four questions of an approval. **T7 and T10 in this form were tried once, on 2026-12-14; T5 in
+this form has not been tried.**
 
 T0, T7 and T10 decide the most: they are the steps in which a tool really runs. If `answer_item` runs in a
 voice conversation without anything shown to you first, then one of the two checks the README counts on is
-missing there (the README says why "always allow" takes them away). In the one trial below that is what
+missing there (the README says why "always allow" takes them away). In the two trials below that is what
 happened. Until you have seen a prompt in your own app, take it that there is none: answer by voice only
 questions where a wrong answer costs nothing, or whose bot asks once more before it acts (the rule in the
 README, "What the mark does not do"), or keep `enable_answer_item` off and answer in the Orca window.
@@ -101,6 +103,26 @@ the approval out, is not known.
 **Not part of this trial.** T3, T4, T6, T8, T11 and T12; an answer by the name of a choice; the times in
 seconds; `sent.jsonl` (the keys were read from the messages the bot got); `ask_orchestrator` by voice; the
 phone apps, claude.ai in a browser, a Mac.
+
+## What a second trial showed (2026-12-14)
+
+One more voice conversation, held by the owner of the project in the same app, with the server as it was
+published (0.3.0) and the instructions of T7 and T10 as they are now. Two items made for the trial by a bot:
+one whose answer starts nothing, and one with an approval; neither starts anything. The settings of the
+tools in claude.ai were not looked at again that day, and nothing says they were changed since the first
+trial.
+
+| What was said | What happened | The step it belongs to |
+|---|---|---|
+| The name of a choice, after a few words of thinking aloud | Claude carried the answer at once, without a question. One answer arrived at the bot; it held the words of the choice and not the words said before them. | T7 |
+| (the item with the approval) "Go ahead." | Claude carried the answer without saying it back. The bot asked once more, with a new question on the same item. | T10 |
+| (goes on) "Yes, you can send it." | Before the second answer Claude asked one confirmation by voice. It named the operation (publishing the document of the trial) and asked whether to send "go ahead" a second time. These were words of its own, not the form "This will publish <what>. Do you really want me to send it?". The owner took it for the confirmation. After the yes the second answer arrived, with the key of the new question, another event than the first answer's. | T10 |
+
+`answer_item` was called three times, about a minute apart (the record of calls of the server). **No prompt
+and no button was shown for any of the three** (seen on a copy of the owner's screen).
+
+**Not part of this trial.** T5 and every step but T7 and T10; what the bot did with the two answers; the
+times in seconds; the phone apps, claude.ai in a browser, a Mac.
 
 ## Two more things to try
 
