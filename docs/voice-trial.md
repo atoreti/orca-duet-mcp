@@ -6,8 +6,9 @@ This page is a list of steps for the owner of the server. It is for one thing: f
 phone and your own ears, how the read tools sound in a voice conversation of claude.ai once
 `enable_spoken = true` is set, and what happens when you answer by voice.
 
-**None of these steps was run by the author.** The server was tried with a program that speaks MCP and
-with a real Orca; a voice conversation of claude.ai was not tried. What the steps call "pass" is what the
+**None of these steps was run by the author on a phone, and T3, T4, T6, T8, T11 and T12 were run
+nowhere.** One voice conversation was held, in the claude.ai desktop app on Windows; what it showed is under
+[What one trial showed](#what-one-trial-showed-2026-12-13). What the steps call "pass" is what the
 instructions of the server ask Claude to do. Instructions are a request, and Claude may do otherwise. Write
 down what you hear.
 
@@ -57,9 +58,41 @@ says to look at it.
 
 T0, T7 and T10 decide the most: they are the steps in which a tool really runs. If `answer_item` runs in a
 voice conversation without anything shown to you first, then one of the two checks the README counts on is
-missing there (the README says why "always allow" takes them away). Until you know, answer by voice only
-questions where a wrong answer costs nothing, or keep `enable_answer_item` off and answer in the Orca
-window.
+missing there (the README says why "always allow" takes them away). In the one trial below that is what
+happened. Until you have seen a prompt in your own app, take it that there is none: answer by voice only
+questions where a wrong answer costs nothing, or whose bot asks once more before it acts (the rule in the
+README, "What the mark does not do"), or keep `enable_answer_item` off and answer in the Orca window.
+
+## What one trial showed (2026-12-13)
+
+One voice conversation, held by the owner of the project. This is one conversation in one app; the same
+steps may go otherwise in another app, or on another day.
+
+**The conditions.** The claude.ai desktop app on Windows (not a phone). The server with `enable_spoken`,
+`enable_answer_item`, `enable_progress`, `enable_catch_up`, `enable_health`, `enable_my_answers`,
+`enable_snooze` and `check_pending_before_ask` on. In claude.ai: the read tools on "always allow",
+`answer_item` and `ask_orchestrator` on "ask every time". The three items A, B and C of the list above,
+made by a bot for the trial.
+
+| What was said | What happened | The step it belongs to |
+|---|---|---|
+| "Read me what waits for me." | Claude said the counts first (seven items: five that need an answer, two waiting) and then began to read. No ids and no signs were read aloud. | T0, T1 |
+| (item A) | The choices were read with their numbers, and the bot's recommendation was named. Where an item did not give the reason, Claude said that no reason was written, and made none up. | T2 |
+| "Number two." | Claude said back the item, the question and the choices and asked whether to send. | T5 |
+| "Yes." | The answer was sent. The message the bot got held the mark on its first line, the key of the question, `Choice: #2` with the label, and the words. (The choice was given by its number, not by its name as T7 asks.) | T7 |
+| (item B) | The six choices were read by their names. The item did not say what choosing each changes, and Claude said that this was not written. | T9 |
+| (item C) "Go ahead.", then "Yes." | Claude said the answer back and sent it after the "yes". The first answer arrived. The bot did nothing and asked once more with a new question on the same item. | T10 |
+| (goes on) "Yes, go ahead.", then "Yes." | Claude passed on the bot's reply (the first answer arrived, nothing published yet) and read the new question. Before it sent the second answer it said it back again and asked. The second answer arrived after the new question, and its key was the key of that question, another event than the first answer's. The bot counted the two answers as the two it needs (it did nothing: a trial item). | T10 |
+
+**The answer to the question of T0, T7 and T10.** The read tools were on "always allow", so no prompt was
+to be expected for `list_needs_you`, and T0 says nothing about prompts for reading. `answer_item` was on
+"ask every time" and was called three times. **No prompt and no button was shown for any of the three.**
+The owner's words: no button was pressed. Whether the app took the spoken "yes" for that approval, or left
+the approval out, is not known.
+
+**Not part of this trial.** T3, T4, T6, T8, T11 and T12; an answer by the name of a choice; the times in
+seconds; `sent.jsonl` (the keys were read from the messages the bot got); `ask_orchestrator` by voice; the
+phone apps, claude.ai in a browser, a Mac.
 
 ## Two more things to try
 

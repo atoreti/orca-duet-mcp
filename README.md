@@ -204,7 +204,9 @@ Every message this server sends starts with one line that the code writes. No se
 
   What this rule cannot do: no machine checks that it was you who answered twice. Both answers are calls
   an AI makes. What makes them two looks is that you see and allow each call in claude.ai, which is why
-  `answer_item` stays on "ask every time".
+  `answer_item` stays on "ask every time". In a voice conversation that look was missing the one time it
+  was tried: see "Approvals by voice" under
+  [`spoken`](#spoken-an-item-in-parts-for-a-conversation-by-voice).
 - For what cannot be undone, a bot can still ask you in the Orca window, mark or no mark. That is the bot's
   rule to have.
 - Letters that only look the same (a Cyrillic "а" for a Latin "a") are not folded together. A reader that
@@ -255,6 +257,9 @@ Without the new arguments it does what it did in 0.2.0, plus the mark on the fir
 to publish or to delete is meant to pass twice: your first carried answer, then a confirming question from
 the bot, then your answer to that one. Both are calls of `answer_item` that you see and allow. With "Always
 allow" claude.ai makes both calls without showing them to you, and two answers are no longer two looks.
+In a voice conversation the prompt may be missing even with "ask every time" (it was, the one time this was
+tried): "Approvals by voice" under [`spoken`](#spoken-an-item-in-parts-for-a-conversation-by-voice) says
+what is left then.
 
 Carries your own words to the bot that asked a question in an item. Turn it on with
 `enable_answer_item = true`, and only after you have read "What the mark does not do" above.
@@ -467,9 +472,28 @@ marked answers ("What the mark does not do", further up). On top of that the ins
 ask Claude to say back what would be done and to what, and to carry the answer only after a clear yes; a
 yes to that read-back is not the second answer. `careful` only makes Claude read more slowly. It is a list
 of words and misses an approval a bot words differently, so nothing depends on it. A misheard word can
-still become an answer: keep `answer_item` on "ask every time", so that the call is shown before it runs.
-Whether the voice mode of claude.ai shows that prompt, and how, was not tried. The steps to try it yourself
-are in [docs/voice-trial.md](docs/voice-trial.md).
+still become an answer.
+
+**By voice, do not count on the permission prompt.** Keep `answer_item` on "ask every time" all the same.
+In the one voice conversation that was tried (2026-12-13, the claude.ai desktop app on Windows, `answer_item`
+set to "ask every time"), `answer_item` was called three times, and no prompt and no button was shown for
+any of the three. Whether the app took the spoken "yes" for that approval, or left the approval out, is
+not known. That is one conversation in one app: the phone apps, claude.ai in a browser and a Mac were not
+tried. What you have by voice is this:
+
+| What | Who checks it |
+|---|---|
+| Claude says back the item, the question and the choice, and sends only after your "yes" | Nobody. It is a request to Claude. In the trial Claude did it before each of the three sends |
+| The permission prompt of claude.ai | Not shown in the trial |
+| The mark on the first line and the key of the question | The server writes them; Claude cannot set them |
+| One carried answer per question | The server refuses a second one |
+| Two marked answers, the second one to a new question | The receiving bot compares the keys, if it has the rule. In the trial it did: it held back after the first answer and counted the second only because it came later and carried the key of the new question |
+
+So an approval by voice to send something out, to delete or to publish stands on the receiving bot asking
+once more. Give a bot that rule ("What the mark does not do", further up) before you answer its approvals
+by voice. Without it, one misheard word, said back and met with a "yes" you did not mean, is enough. What
+was heard in the trial, and the steps to try it yourself, are in
+[docs/voice-trial.md](docs/voice-trial.md).
 
 The server has no second step that confirms a send (a "draft, then confirm" pair of calls was considered
 and left out, by the owner's decision): the read-back is asked of Claude and is not checked by a machine.
@@ -1547,7 +1571,7 @@ To report a weak point, see [SECURITY.md](SECURITY.md).
 ## What has been tested
 
 **Version 0.3.0 is not published. It was made and tried on one Windows computer. It was not run on a Mac
-and not on Linux, and it was not connected to claude.ai.**
+and not on Linux. It was connected to claude.ai once, for one voice conversation in the desktop app.**
 
 Checked for version 0.3.0 (Windows 11, Python 3.12, mcp 2.3.0, uvicorn 0.55.0, Orca 1.4.305; 2026-12-12 and 2026-12-13):
 
@@ -1612,6 +1636,24 @@ failure, the gate as a list of what was looked at), and **not repeated with the 
   answered `null`. This is why the server looks at the binding before and after every send.
 - `autostart/windows-task.ps1` as a dry run printed the plan and registered nothing (the tests run it as a
   dry run with the script as it is now).
+- One voice conversation in the claude.ai desktop app on this computer (2026-12-13, held by the owner of
+  the project, with the server code as it is now and `enable_spoken`, `enable_answer_item`,
+  `enable_progress`, `enable_catch_up`, `enable_health`, `enable_my_answers`, `enable_snooze` and
+  `check_pending_before_ask` on; in claude.ai the read tools on "always allow", `answer_item` and
+  `ask_orchestrator` on "ask every time"; three items made for the trial, none of which starts anything).
+  Asked to read what waits, Claude said the counts first (seven items: five that need an answer, two
+  waiting), read no ids and no signs aloud, read the choices with their numbers and named the bot's
+  recommendation. Where an item gave no reason for the recommendation, or did not say what a choice
+  changes, Claude said that this was not written, and made nothing up. "Number two" was said back with the
+  item, the question and the choices, was sent after a "yes", and arrived at the bot with the mark on the
+  first line, the key of the question, `Choice: #2` with the label, and the words. For the item with
+  "publish" in its question, the first answer arrived, the bot did nothing and asked once more with a new
+  question; Claude passed on what the bot replied (nothing published yet), read the new question, said the
+  second answer back as well and sent it after a "yes". The second answer arrived after the new question
+  and carried its key, and the bot counted the two answers as the two it needs (a trial item: it did
+  nothing). An item with six choices was read by the names of its choices. **No permission prompt and no
+  button was shown for any of the three calls of `answer_item`.** Whether the app took the spoken "yes" for
+  that approval, or left the approval out, is not known.
 
 Not checked for version 0.3.0:
 
@@ -1619,11 +1661,17 @@ Not checked for version 0.3.0:
   launchd file, not the Run. That Orca refuses a late reply to a closed terminal on macOS was reported by
   someone who used an earlier version there with Orca 1.4.299; it was not seen here.
 - **Linux**, and the workflow on GitHub (nothing of 0.3.0 was pushed).
-- **claude.ai and Tailscale.** No tool of 0.3.0 was called from claude.ai. How claude.ai shows the three
-  hints of a tool, and whether it asks before a tool that is marked as writing, was not seen.
-- **Voice.** No voice conversation of claude.ai was held. Whether Claude says an item in the order the
-  instructions ask for, how long that takes, and whether a permission prompt is shown before a tool runs in
-  a voice conversation, is not known. [docs/voice-trial.md](docs/voice-trial.md) lists the steps to find out.
+- **claude.ai and Tailscale.** The tools of 0.3.0 were called from claude.ai in the one voice conversation
+  above and at no other time: not in a typed conversation, not from a phone app and not from a browser. How
+  claude.ai shows the three hints of a tool, and whether a typed conversation asks before a tool that is
+  marked as writing, was not seen. How the app reached the server in that conversation was not noted, and
+  nothing of Tailscale was looked at for 0.3.0.
+- **Voice, beyond that one conversation.** A second conversation; the phone apps, claude.ai in a browser
+  and a Mac; whether the missing permission prompt for `answer_item` is how the app always behaves by
+  voice, and whether it took the spoken "yes" for the approval; how long an item takes to hear (no times
+  were taken); an answer given by the name of a choice, an answer that cannot be understood, a second
+  answer to a question that was answered, "later" (`snooze`), and `ask_orchestrator` by voice.
+  [docs/voice-trial.md](docs/voice-trial.md) has the steps and what the one conversation showed.
 - Of what was added later, with a real Orca: presets, `check_pending_before_ask`, `catch_up` while an item
   is new, changed or gone (the real list did not change during the trial), a choice with a detail (`effect`),
   an item with several questions, and `only_new`, `limit` and `order` with more than a few items.

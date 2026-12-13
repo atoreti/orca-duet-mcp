@@ -3004,14 +3004,15 @@ class DocsOf03Test(unittest.TestCase):
 
     def test_every_document_says_that_0_3_0_was_not_run_on_a_mac(self):
         says = {"README.md": ("**Version 0.3.0 is not published. It was made and tried on one Windows computer. It was not run on a Mac\n"
-                              "and not on Linux, and it was not connected to claude.ai.**",
+                              "and not on Linux. It was connected to claude.ai once, for one voice conversation in the desktop app.**",
                               "- **A Mac.** Nothing of 0.3.0 was run on macOS", "**It has not been run on a Mac.**",
                               "**Whether the registered task starts a server was not seen**"),
-                "README.ja.md": ("**版 0.3.0 は公開していません。作ったのも試したのも、Windows の PC 1台です。Mac でも Linux でも動かしておらず、"
-                                 "claude.ai にもつないでいません。**",
+                "README.ja.md": ("**版 0.3.0 は公開していません。作ったのも試したのも、Windows の PC 1台です。Mac でも Linux でも動かしていません。"
+                                 "claude.ai につないだのは1回(デスクトップアプリの音声の会話)だけです。**",
                                  "- **Mac。** 0.3.0 の物は、macOS では何も動かしていません", "**Mac では動かしていません。**",
                                  "**登録したタスクがサーバーを起こす所は見ていません。**"),
-                "CHANGELOG.md": ("**not run on a Mac or on Linux, and not connected to claude.ai**",
+                "CHANGELOG.md": ("**not run on a Mac or on Linux, and connected to claude.ai once, for one voice\n"
+                                 "conversation in the desktop app**",
                                  "a launchd file for macOS that **has not been run on a Mac**"),
                 "autostart/com.orca-duet-mcp.keep-running.plist": ("THIS FILE HAS NOT BEEN RUN ON A MAC.",)}
         for name, phrases in says.items():

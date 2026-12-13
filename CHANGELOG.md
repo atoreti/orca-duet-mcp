@@ -11,7 +11,8 @@ virtual environment), start the server. Your key, config file and sent list are 
 ## Unreleased
 
 Planned as 0.3.0. Not published: the number is a plan and there is no date yet. Made and tried on one Windows
-computer with Orca 1.4.305; **not run on a Mac or on Linux, and not connected to claude.ai** (the README lists
+computer with Orca 1.4.305; **not run on a Mac or on Linux, and connected to claude.ai once, for one voice
+conversation in the desktop app** (the README lists
 what was tried under "What has been tested").
 
 ### Changed (look at these when you update)
@@ -62,7 +63,11 @@ details under "Added to 0.3.0: by voice, progress, catching up".
   it. The server puts fields together and rewords nothing. Approvals can be carried by voice as well; the
   protection is the one every carried answer has (mark, question key, one answer per question, the bot
   asking once more), and nothing was added that a machine checks. `docs/voice-trial.md` has the steps to
-  try it. **Not tried with the voice mode of claude.ai.**
+  try it. **Tried in one voice conversation, in the claude.ai desktop app on Windows:** the items were read
+  as the instructions ask, and three answers were carried, each after it was said back and met with a
+  "yes". **No permission prompt was shown for `answer_item`, though it was set to "ask every time".** By
+  voice, an approval to send, delete or publish therefore stands on the receiving bot asking once more. The
+  phone apps, claude.ai in a browser and a Mac were not tried.
 - **`progress`** (`enable_progress`): how a sent question or an item stands. **It returns the title and
   status of items in every state**, and the titles of the work a bot started (`orca bot work list`); no
   description, no question text, no event text.

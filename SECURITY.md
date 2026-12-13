@@ -111,9 +111,15 @@ carried answer.
 
 - **By voice, a misheard word can become a carried answer.** The server does not hear you and cannot check
   that Claude said the answer back before it called `answer_item`; that is asked in the instructions only.
-  `careful` in `spoken` is a list of words and misses approvals worded differently. What limits the damage
-  is what limits it for typed answers: "ask every time" in claude.ai, one carried answer per question, and
-  the receiving bot asking once more before it acts.
+  `careful` in `spoken` is a list of words and misses approvals worded differently. **Do not count on the
+  permission prompt of claude.ai by voice:** in the one voice conversation that was tried (the claude.ai
+  desktop app on Windows, `answer_item` set to "ask every time"), `answer_item` was called three times and
+  no prompt was shown. Whether the app took the spoken "yes" for the approval is not known; the phone apps,
+  a browser and a Mac were not tried. What is left by voice: Claude saying the answer back and your "yes"
+  (asked of Claude, checked by no machine), the mark and the key of the question (written by the server),
+  one carried answer per question (the server refuses a second), and the receiving bot asking once more
+  with a new question before it acts (the bot compares the keys). An approval by voice to send something
+  out, to delete or to publish stands on that last rule; a bot without it acts on one answer.
 - **`progress` widens what can be read** (items in every state, titles of workers). It is off by default
   for that reason, and turning it on is your decision.
 

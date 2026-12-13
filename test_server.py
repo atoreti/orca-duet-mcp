@@ -3459,7 +3459,8 @@ class ReleaseDocsTest(unittest.TestCase):
             plan = log[log.index("## Unreleased"):log.index("\n## ", log.index("## Unreleased") + 3)]
             self.assertIn(f"Planned as {server.__version__}. Not published: the number is a plan and there is no date yet.",
                           plan)
-            self.assertIn("**not run on a Mac or on Linux, and not connected to claude.ai**", plan)
+            self.assertIn("**not run on a Mac or on Linux, and connected to claude.ai once, for one voice\n"
+                          "conversation in the desktop app**", plan)
             self.assertNotRegex(plan.split("### ")[0], r"\d{4}-\d{2}-\d{2}")
         if heads[0] == "## Unreleased":             # changes after the newest version, without a number yet
             heads = heads[1:]
