@@ -11,7 +11,7 @@ cryptography==51.0.1
 h11==0.16.0
 httpcore2==2.18.1
 httpx2==2.18.1
-idna==3.21
+idna==3.22
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 mcp==2.3.0
