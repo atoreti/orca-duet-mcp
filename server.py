@@ -2042,11 +2042,21 @@ CARDS_MAX = 30          # chats that are read to see whether they stopped at a q
 CARD_TEXT_MAX = 1500
 CARD_WORKERS = 6        # chats read at the same moment
 # The kinds of the last entry of a chat (`orca agent read --json`) that are a card a person has to answer,
-# when the entry also says "pending": true. Seen with Orca 1.4.305: {"kind": "approval", "text", "pending"}.
-# The other names are not seen but guessed, for a card that asks a question; an entry of another kind, or one
-# that is not pending, makes the chat one of "waitingOther", so nothing is lost when the guess is wrong.
+# when the entry also says "pending": true. Seen with Orca 1.4.305: {"kind": "approval", "text", "pending"};
+# with Orca 1.4.322 on a Mac, for a card that asks a question: "kind": "question" with the same two fields. The
+# choices of the card are not in the entry. The names "ask" and "card" are not seen but guessed; an entry of
+# another kind, or one that is not pending, makes the chat one of "waitingOther", so nothing is lost when the
+# guess is wrong.
 CARD_KINDS = frozenset({"approval", "question", "ask", "card"})
 CARD_WHERE = "Answer it in the Orca window on the owner's computer. It cannot be answered from here."
+# What list_needs_you says when it read no chat ("chatsNotChecked"): without it an empty list looks as if
+# nothing waited, while a chat may have stopped at a card.
+CHATS_NOT_CHECKED = ("The chats were not checked, because enable_cards is off in the settings of this server. A "
+                     "chat may have stopped at a question card without being in this result: when you tell the "
+                     "user that nothing waits, also say that the chats were not checked.")
+CHATS_NOT_CHECKED_ONE_BOT = ("The chats were not checked, because this call read the items of one bot only. A chat "
+                             "may have stopped at a question card without being in this result: when you tell the "
+                             "user that nothing waits, also say that the chats were not checked.")
 
 
 def _waiting_chats() -> tuple[list, bool]:
@@ -2206,10 +2216,11 @@ def _local_now() -> _dt.datetime:
 def do_list_needs_you(bot: str = "", only_new: bool = False, limit: int = 0, order: str = "",
                       offset: int = 0) -> str:
     """Everything that waits for the owner, in one answer: the open items of each bot ("items"), the chats
-    that stopped at a question card ("cards"), the other chats that wait for a person ("waitingOther"), the
-    open tickets of the ticket tool when one is configured ("tickets"), what is new since the list before
-    ("newSince"), when this was read ("asOf"), whether something was cut ("truncated") and what could not be
-    read ("errors"). A part that could not be read is never shown as empty.
+    that stopped at a question card ("cards") and the other chats that wait for a person ("waitingOther"), or
+    why no chat was read ("chatsNotChecked"), the open tickets of the ticket tool when one is configured
+    ("tickets"), what is new since the list before ("newSince"), when this was read ("asOf"), whether something
+    was cut ("truncated") and what could not be read ("errors"). A part that could not be read is never shown
+    as empty.
 
     The arguments only narrow what is returned (without them the answer is the one above): `bot` reads the
     items of one bot and nothing else, `only_new` keeps the items that were not in the list before, `order`
@@ -2261,6 +2272,8 @@ def do_list_needs_you(bot: str = "", only_new: bool = False, limit: int = 0, ord
         except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
             out["cards"] = out["waitingOther"] = {"error": public_error("list_needs_you", e)}
             failed += 1
+    else:
+        out["chatsNotChecked"] = CHATS_NOT_CHECKED_ONE_BOT if CFG.enable_cards else CHATS_NOT_CHECKED
     if CFG.ticket_list_command and not bot:
         try:
             out["tickets"] = list_tickets()
@@ -2313,6 +2326,8 @@ def do_list_needs_you(bot: str = "", only_new: bool = False, limit: int = 0, ord
                 1 for b, found in items.items() if isinstance(found, list)
                 for one in found if f"{b}#{one['number']}" in new_ids),
             "snoozed": sum(len(v) for v in snoozed.values()),
+            # None: not known (the chats were not checked, or their list could not be read), which is not 0.
+            "cards": len(out["cards"]) if isinstance(out.get("cards"), list) else None,
             "couldNotRead": failed}}
     out["truncated"] = cut or False
     out["errors"] = errors
@@ -4979,7 +4994,9 @@ def build_mcp():
     if CFG.enable_spoken:
         voice = (f" When the user talks by voice, or says they cannot look at the screen, tell them what "
                  f"waits from \"spoken\" (the other fields are the record it was made from). Say the counts "
-                 f"first, then one item at a time, in this order: what it is about (\"topic\"); each choice "
+                 f"first (\"cards\" in the counts: how many chats stopped at a question card, which is answered "
+                 f"in the Orca window; null means that this is not known, never that there is none), then one "
+                 f"item at a time, in this order: what it is about (\"topic\"); each choice "
                  f"with its number, its name and what choosing it changes (\"effect\"); then the bot's "
                  f"recommendation with its number, its name and its reason; then ask which one. Keep the "
                  f"names of the choices exactly as given. Say that a recommendation is the bot's; call a "
@@ -5048,6 +5065,9 @@ def build_mcp():
                       f"\"notShown\" says when some are missing."
                       + (" \"questionKey\" names one question as it stands now (answer_item needs it)."
                          if CFG.enable_answer_item else ""))
+    chats_note = (" \"chatsNotChecked\": there when no chat was read, with the reason. A chat may then have "
+                  "stopped at a question card without being in the result: when you tell the user that nothing "
+                  "waits, also say that the chats were not checked.")
     cards_note = ("" if not CFG.enable_cards else
                   f" \"cards\": chats that stopped at a question card (the newest {CARDS_MAX} waiting chats "
                   f"are read); a card can only be answered in the Orca window, so tell the user to go there. "
@@ -5067,9 +5087,10 @@ def build_mcp():
                           f"(needs-you) or are waiting, for these bots: {bots}. A bot whose list could not "
                           f"be read has an \"error\" instead of a list (that is not the same as an empty "
                           f"list). At most the first {LIST_PAGE} open items of each bot are listed; a bot "
-                          f"with more has the rest only in Orca.{cards_note}{tickets_note} \"newSince\": what "
-                          f"was not in the list before this one (null the first time). \"asOf\": when it was "
-                          f"read. \"truncated\": what was cut, or false. \"errors\": what could not be read. "
+                          f"with more has the rest only in Orca.{cards_note}{chats_note}{tickets_note} "
+                          f"\"newSince\": what was not in the list before this one (null the first time). "
+                          f"\"asOf\": when it was read. \"truncated\": what was cut, or false. \"errors\": what could "
+                          f"not be read. "
                           f"Optional arguments narrow the answer: bot (the items of that one bot only; "
                           f"other bots, cards and tickets are then not read), only_new (only items that "
                           f"were not in the list before), order (\"newest\" or \"oldest\" by last activity), "

@@ -1559,10 +1559,36 @@ class CardsTest(_Parts):
         out = self.listed()
         self.assertNotIn("cards", out)
         self.assertNotIn("waitingOther", out)
+        self.assertEqual(out["chatsNotChecked"], server.CHATS_NOT_CHECKED)     # it says so, also with nothing listed
         self.assertEqual([c[0][0][:2] for c in orca.call_args_list], [["bot", "item"]])
         for args in (server.build_agent_list("waiting"), server.build_agent_read(CHAT_1)):
             with self.assertRaises(server.Refused):
                 server.check_allowed(args)
+
+    def test_a_list_says_when_the_chats_were_not_checked(self):
+        """An empty list with a chat stopped at a card must not look as if nothing waited."""
+        self.items = []
+        self.entries[CHAT_1] = [{"kind": "question", "text": "Which?", "pending": True}]
+        out = self.listed()
+        self.assertEqual([c["kind"] for c in out["cards"]], ["question"])
+        self.assertNotIn("chatsNotChecked", out)                    # they were checked
+        out = _loads(server._wrap("list_needs_you", server.do_list_needs_you, ORCH))
+        self.assertEqual((out["items"], out["chatsNotChecked"]), ({ORCH: []}, server.CHATS_NOT_CHECKED_ONE_BOT))
+        self.assertNotIn("cards", out)
+        self.agents["waiting"] = "not a list"                       # tried and failed: an error, not "not checked"
+        out = self.listed()
+        self.assertIn("error", out["cards"])
+        self.assertNotIn("chatsNotChecked", out)
+        server.configure(config(enable_cards=False, bots=[ORCH]))
+        for args in ((), (ORCH,)):
+            out = _loads(server._wrap("list_needs_you", server.do_list_needs_you, *args))
+            self.assertEqual((out["items"], out["chatsNotChecked"]), ({ORCH: []}, server.CHATS_NOT_CHECKED))
+        for text in (server.CHATS_NOT_CHECKED, server.CHATS_NOT_CHECKED_ONE_BOT):
+            self.assertIn("The chats were not checked", text)
+        for on in (False, True):
+            server.configure(config(enable_cards=on, bots=[ORCH]))
+            tools = {t.name: t.description for t in asyncio.run(server.build_mcp().list_tools())}
+            self.assertIn("chatsNotChecked", tools["list_needs_you"])
 
     def test_new_since_names_what_the_list_before_did_not_have(self):
         self.assertIsNone(self.listed()["newSince"])                # the first list: nothing to compare with
@@ -1963,7 +1989,7 @@ class ToolListTest(_Parts):
         self.assertEqual(server.tools_on(), self.TOOLS_OF_020)
         asked = self.orca(lambda args: {"botName": args[4], "items": []})
         got = _loads(server._wrap("list_needs_you", server.do_list_needs_you))
-        self.assertEqual((set(got), got["errors"]), ({"asOf", "items", "newSince", "truncated", "errors"}, []))    # no "cards", no "waitingOther"
+        self.assertEqual((set(got), got["errors"]), ({"asOf", "items", "chatsNotChecked", "newSince", "truncated", "errors"}, []))    # no "cards", no "waitingOther"
         self.assertEqual(sorted({tuple(c[0][0][:3]) for c in asked.call_args_list}), [("bot", "item", "list")])
         for tool, fn, args in (("orca_help", server.do_orca_help, ("status",)),
                                ("orca_read", server.do_orca_read, (["status", "--json"],)),

@@ -19,7 +19,7 @@ from unittest import mock
 
 import extras
 import test_server as base          # its first lines point every setting and the state folder at a temp folder
-from test_parts import QID, _asked, _forget_answers, _lines, _Parts
+from test_parts import CHAT_1, CHAT_2, QID, _asked, _forget_answers, _lines, _Parts
 from test_server import BOT_B, BOT_C, H1, ORCH, _item, _loads, _reply
 
 server = base.server
@@ -324,7 +324,7 @@ class DefaultsTest(_Parts):
     def test_the_list_has_no_added_field(self):
         self.orca({"items": [_asked(decisions=[_decision()])["item"]]})
         d = _loads(_call("list_needs_you", server.do_list_needs_you))
-        self.assertEqual(list(d), ["asOf", "items", "newSince", "truncated", "errors"])
+        self.assertEqual(list(d), ["asOf", "items", "chatsNotChecked", "newSince", "truncated", "errors"])
         self.assertNotIn("spoken", d["items"][ORCH][0])
 
     def test_the_instructions_say_nothing_of_voice(self):
@@ -575,12 +575,42 @@ class SpokenListTest(_Parts):
         _call("snooze", server.do_snooze, ORCH, 8)
         d = _loads(_call("list_needs_you", server.do_list_needs_you))
         self.assertEqual(d["spoken"], {"counts": {"waiting": 2, "needYourAnswer": 1, "new": None, "snoozed": 1,
-                                                  "couldNotRead": 1}})
+                                                  "cards": None, "couldNotRead": 1}})
         self.assertIn("spoken", d["items"][ORCH][0])
         self.assertIn("spoken", d["snoozed"][ORCH][0])
         lists[ORCH].append(_item(10, "waiting"))
         d = _loads(_call("list_needs_you", server.do_list_needs_you))
         self.assertEqual(d["spoken"]["counts"]["new"], 1)
+
+    def test_the_counts_hold_the_cards_and_tell_none_from_not_known(self):
+        chats = {"waiting": [{"orcaSessionId": c, "title": "A chat", "workspace": "ws", "updatedAt": 1}
+                             for c in (CHAT_1, CHAT_2)], "blocked": []}
+        entries = {CHAT_1: [{"kind": "question", "text": "Which?", "pending": True}],
+                   CHAT_2: [{"kind": "message", "text": "done"}]}
+
+        def answer(args):
+            if args[:2] == ["agent", "list"]:
+                return {"agents": chats[args[3]]}
+            if args[:2] == ["agent", "read"]:
+                return {"entries": entries[args[2].split(":")[1]]}
+            return {"items": []}
+
+        def counts(*a):
+            self.orca(answer)
+            return _loads(_call("list_needs_you", server.do_list_needs_you, *a))["spoken"]["counts"]
+
+        server.configure(config(enable_spoken=True, enable_cards=True))
+        got = counts()
+        self.assertEqual((got["cards"], got["waiting"], got["needYourAnswer"]), (1, 0, 0))
+        self.assertIsNone(counts(ORCH)["cards"])                    # one bot only: no chat was read
+        entries[CHAT_1] = []
+        self.assertEqual(counts()["cards"], 0)                      # checked, and there is none
+        chats["waiting"] = "not a list"
+        got = counts()
+        self.assertEqual((got["cards"], got["couldNotRead"]), (None, 1))
+        server.configure(config(enable_spoken=True))
+        self.assertIsNone(counts()["cards"])                        # enable_cards is off
+        self.assertIn("null means that this is not known", server.build_mcp().instructions)
 
     def test_show_item_has_it_too(self):
         server.configure(config(enable_spoken=True))

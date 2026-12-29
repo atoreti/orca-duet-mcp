@@ -223,6 +223,7 @@ One JSON object, after the first line of text. With `enable_answer_item = true`,
 | `items` | Per bot of `bots`: the open items that need you or are waiting (the first 50), or an `error` when that bot's list could not be read |
 | `cards` | Only with `enable_cards = true`. Chats that stopped at a question card, with the text of the card (up to 1500 characters) and the sentence "Answer it in the Orca window on the owner's computer. It cannot be answered from here." Orca has no command that answers a card, so this server has no tool for it. At most the newest 30 waiting chats are read |
 | `waitingOther` | Only with `enable_cards = true`. The other chats that wait for a person (state `waiting` or `blocked`) |
+| `chatsNotChecked` | Only when no chat was read: `enable_cards` is off, or the call named one `bot`. One sentence with the reason. A chat may then have stopped at a question card without being in the result, and Claude is asked to say so when it says that nothing waits |
 | `tickets` | The open tickets of your ticket tool. Only when `ticket_list_command` is set |
 | `newSince` | What was not in the list before this one (`null` the first time). The server keeps the ids of the last list in `seen.json` |
 | `truncated` | What was cut (a bot with 50 or more open items, more than 30 waiting chats), or `false` |
@@ -230,10 +231,11 @@ One JSON object, after the first line of text. With `enable_answer_item = true`,
 
 `cards` and `waitingOther` come from the chats of **every agent on this Orca**, not only of the bots in
 `bots`. That is why they are off by default: without `enable_cards = true` the two keys are not in the
-result and no chat is listed or read. How a question card looks in the record of a chat is a
-guess: on the computer this was written on, the only pending entries seen were permission prompts
-(`"kind": "approval"`), and the code also takes the kinds `question`, `ask` and `card`. A real question card
-was not seen.
+result and no chat is listed or read. `chatsNotChecked` says so instead. In the record of a chat, a
+permission prompt is an entry with `"kind": "approval"` (seen with Orca 1.4.305 on Windows), and a question
+card one with `"kind": "question"` (seen with Orca 1.4.322 on a Mac); both have `text` and `"pending": true`.
+The choices of a question card are not in the entry, so they are not in `cards` either. The code also takes
+the kinds `ask` and `card`, which are guesses.
 
 ### `ask_orchestrator`: other bots, chats and handoffs
 
@@ -446,8 +448,9 @@ With `enable_spoken = true`, every item that `list_needs_you`, `show_item` and `
 | `more`, `cut` | Which texts go on after what `spoken` holds, and which were cut to the lengths above |
 
 `list_needs_you` also returns `spoken.counts`: how many items wait, how many of them need your answer, how
-many are new, how many are put aside, how many bots could not be read. Claude is told to say these numbers
-and not to count.
+many are new, how many are put aside, how many chats stopped at a question card (`cards`; `null` when that is
+not known, because the chats were not checked or could not be listed), how many bots or chats could not be
+read. Claude is told to say these numbers and not to count.
 
 The server does not know whether you talk or type: `spoken` is always there once the setting is on, and
 the instructions tell Claude to use it "when the user talks by voice, or says they cannot look at the
@@ -1762,8 +1765,8 @@ Not checked for version 0.3.0:
 - Of what was added later, with a real Orca: presets, `check_pending_before_ask`, `catch_up` while an item
   is new, changed or gone (the real list did not change during the trial), a choice with a detail (`effect`),
   an item with several questions, and `only_new`, `limit` and `order` with more than a few items.
-- A real question card (`enable_cards` was off in the trial, and the form of a card in a chat record is a
-  guess), and `list_needs_you` with `enable_cards` on against a real Orca with the code as it is now.
+- `list_needs_you` with `enable_cards` on against a real Orca that has a question card open, with the code as it
+  is now.
 - With the code as it is now and a real Orca: what the list above names as not repeated, the lock of the
   state folder with a second real server (the tests start two real server processes with a stand-in for
   orca), and an item that asks several questions at once.
