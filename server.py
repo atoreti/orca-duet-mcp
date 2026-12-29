@@ -245,7 +245,7 @@ class Config:
     # changes). One line; may be empty.
     body_prefix: str = "Request from Duet (claude.ai):"
     # Door lock: after auth_fail_limit failed attempts within auth_fail_window_sec,
-    # refuse every request (even with the right key) for auth_lockout_sec.
+    # refuse every request without the right key for auth_lockout_sec.
     # The same wrong key sent again within the window is one attempt, not several.
     auth_fail_limit: int = 5
     auth_fail_window_sec: int = 60
@@ -709,11 +709,12 @@ class AuthLimiter:
     What counts as an attempt:
     - a wrong key, once per key: the same wrong key sent again within the window is not counted again.
       A connector that still holds an old key repeats that one key (claude.ai retries by itself), and that
-      must not lock out the person who owns the door. Guessing means different keys, and each new one counts.
+      must not lock the door. Guessing means different keys, and each new one counts.
     - a key in the URL, and a key that is not sent as "Bearer": every time.
-    Requests with no key at all get 401 but do not count, so random scanners cannot lock you out.
-    While locked, every request is refused with 429, even one with the right key
-    (otherwise guessing would still work during the lock).
+    Requests with no key at all get 401 but do not count, so random scanners cannot lock the door.
+    While locked, every request is refused with 429, but for one with the right key: whoever knocks with wrong
+    keys must not keep the owner out. Neither kind of request changes when the lock ends. So the lock does not
+    limit guessing (a right guess passes during the lock too). The length of the key does: see KEY_MIN_CHARS.
 
     To tell "the same wrong key" this keeps, for the window only, a keyed digest (HMAC-SHA-256 with a random
     value made when the server starts) of each wrong key that was counted: never the key itself, at most
@@ -831,9 +832,9 @@ class DoorNotices:
     def locked(self, limit: int, window: float, lockout: float) -> None:
         with self._lock:
             self._say(f"LOCKED for {_count(int(lockout), 'second')}, after {_count(limit, 'failed attempt')} "
-                      f"within {_count(int(window), 'second')}. Until then every request gets 429, also one with the right "
-                      f"key. If this was your own connector with an old key: delete it in claude.ai and add it "
-                      f"again. Restarting this server opens the door at once.")
+                      f"within {_count(int(window), 'second')}. Until then only a request with the right key passes, "
+                      f"and every other one gets 429. If this was your own connector with an old key: delete it in "
+                      f"claude.ai and add it again with the new key.")
             self._last = self._clock()
 
     def passed(self) -> None:
@@ -1052,6 +1053,14 @@ class KeyFileError(RuntimeError):
 # and how long a replacement waits for a reader to let go of the old file (Windows).
 KEY_WAIT_SEC = 2.0
 
+# The shortest key the server starts with. The door lock does not limit guessing (see AuthLimiter), so the key
+# must be too long to guess. The keys this server makes have 64 characters. Only the length is looked at: a
+# long key that was written by hand and is easy to guess is not noticed.
+KEY_MIN_CHARS = 32
+KEY_TOO_SHORT = (f"the key in it is shorter than {KEY_MIN_CHARS} characters, and the length of the key is what "
+                 f"protects against guessing (after a new key is made, delete the connector in claude.ai and add it again "
+                 f"with that key)")
+
 
 def _write_new(path: Path, key: str) -> None:
     """Make `path` with the key in it. Fails with FileExistsError when there is such a file already, so two
@@ -1062,14 +1071,14 @@ def _write_new(path: Path, key: str) -> None:
 
 
 def ensure_key(rotate: bool = False) -> str:
-    """The key of this server. Never returns an empty key.
+    """The key of this server. Never returns an empty key or one shorter than KEY_MIN_CHARS.
 
     First start: the file is made in one step that fails when it already exists, so of several starts at the
     same moment only one writes a key and the others read that one.
     rotate (--new-key): the new key is written to a file of its own next to the old one and then put in its
     place in one step, so a reader sees the old key or the new one, never an empty or half-written file.
-    A key file that is there but empty (or cannot be read) is an error, not a reason to write a new key: the
-    one who made it may be about to fill it."""
+    A key file that is there but empty or too short (or cannot be read) is an error, not a reason to write a
+    new key: the one who made it may be about to fill it."""
     kf = CFG.key_file
     kf.parent.mkdir(parents=True, exist_ok=True)
     if rotate:
@@ -1119,8 +1128,10 @@ def ensure_key(rotate: bool = False) -> str:
             raise KeyFileError(f"the key file {kf} is not a text file") from None
         except OSError as e:
             key, why = "", f"it cannot be read ({type(e).__name__})"
-        if key:
+        if len(key) >= KEY_MIN_CHARS:
             return key
+        if key:
+            why = KEY_TOO_SHORT
         if time.monotonic() >= deadline:
             raise KeyFileError(f"the key file {kf} cannot be used: {why}. If no other copy of this server is "
                                f"starting right now, make a new key with `python server.py --new-key`")
@@ -5372,7 +5383,8 @@ _URL_KEY_RE = re.compile(r"(key|token|auth|bearer|secret|password)", re.I)
 
 class BearerGate:
     """ASGI door. HTTP requests without the right Bearer key get 401 and never reach the app.
-    After too many failed attempts, every request gets 429 until the lockout ends (see AuthLimiter).
+    After too many failed attempts, every request without the right key gets 429 until the lockout ends (see
+    AuthLimiter).
     The attempt that reaches the limit still gets 401; 429 starts with the next request."""
 
     def __init__(self, app, key: str, limiter: AuthLimiter | None = None, notices: DoorNotices | None = None):
@@ -5389,13 +5401,13 @@ class BearerGate:
             return await self.app(scope, receive, send)
         method, path = scope.get("method"), scope.get("path")
         wait = self.limiter.retry_after()
-        if wait > 0:
+        reason, presented = self._check(scope)
+        if wait > 0 and reason:
             log_call("(auth)", False, "locked")
             log_access(method, path, 429, "locked")
             self.notices.refused("locked")
             return await self._deny(send, 429, b'{"error":"too_many_failed_attempts"}',
                                     [(b"retry-after", str(int(wait) + 1).encode())])
-        reason, presented = self._check(scope)
         if reason:
             counted = ""
             if reason != "no_key":
@@ -5409,7 +5421,7 @@ class BearerGate:
             else:
                 self.notices.refused(reason)
             return await self._deny(send, 401, b'{"error":"unauthorized"}', [(b"www-authenticate", b"Bearer")])
-        self.limiter.success()
+        self.limiter.success()          # starts the count again; a lock that is on stays on
         self.notices.passed()
         token = _ORIGIN.set(origin_for_log(scope.get("headers"), self._key))
         answered = []
@@ -5579,7 +5591,7 @@ def port_state() -> tuple[str, str]:
 def key_file_state() -> tuple[str, str]:
     """What --check says about the key file, without making or changing it and without showing it:
     ("none", "") only when there is no such file (the normal state before the first start),
-    ("ok", "") for a file with a key in it, ("bad", why) for everything else."""
+    ("ok", "") for a file with a key in it that is long enough, ("bad", why) for everything else."""
     kf = CFG.key_file
     try:
         mode = os.stat(kf).st_mode
@@ -5602,6 +5614,8 @@ def key_file_state() -> tuple[str, str]:
         return "bad", f"it cannot be read ({type(e).__name__})"
     if not text.strip():
         return "bad", "it is empty"
+    if len(text.strip()) < KEY_MIN_CHARS:
+        return "bad", KEY_TOO_SHORT
     return "ok", ""
 
 
@@ -5902,6 +5916,9 @@ def main(argv=None) -> int:
         key = ensure_key()
     except KeyFileError as e:
         print(f"Key file error: {e}", file=sys.stderr)
+        # Also in errors.log: a keeper that starts the server without Orca (--start-in plain) tries again and
+        # again, and nobody sees the screen of such a start.
+        _log_error("(start)", "key-file", str(e))
         return 1
     except OSError as e:
         print(f"Key file error: the key file {CFG.key_file} could not be made ({type(e).__name__})", file=sys.stderr)

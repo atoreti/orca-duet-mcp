@@ -1509,7 +1509,7 @@ class WaitTest(_Base):
 
 class GateTest(unittest.TestCase):
     """The door: no key, wrong key or key in the URL get 401 and never reach the app.
-    Too many wrong keys lock the door (429), even for the right key."""
+    Too many wrong keys lock the door (429) for everything but the right key."""
 
     def setUp(self):
         from starlette.testclient import TestClient
@@ -1557,16 +1557,45 @@ class GateTest(unittest.TestCase):
         """Guessing = different keys. The one that reaches the limit still gets 401; 429 starts with the next."""
         for k in ("guess-1", "guess-2", "guess-3"):
             self.assertEqual(self._wrong(k), 401)
-        r = self._good()
-        self.assertEqual(r.status_code, 429)
+        r = self.client.post("/mcp", headers={"Authorization": "Bearer guess-4"})
+        self.assertEqual((r.status_code, r.content), (429, b'{"error":"too_many_failed_attempts"}'))
         self.assertGreater(int(r.headers["retry-after"]), 0)
-        self.assertEqual(self._wrong("guess-4"), 429)
         self.assertEqual(self.reached, 0)
         self.clock.t += 299
-        self.assertEqual(self._good().status_code, 429)
+        self.assertEqual(self._wrong("guess-5"), 429)
         self.clock.t += 2
+        self.assertEqual(self._wrong("guess-6"), 401)
+        self.assertEqual(self.reached, 0)
+
+    def test_while_locked_only_the_right_key_passes(self):
+        """Someone who knocks with wrong keys must not keep the owner out."""
+        for k in ("guess-1", "guess-2", "guess-3"):
+            self._wrong(k)
         self.assertEqual(self._good().status_code, 200)
         self.assertEqual(self.reached, 1)
+        right = {"Authorization": "Bearer " + self.key}
+        for url, headers in (("/mcp", {}), ("/mcp", {"Authorization": "Bearer " + self.key[:-1]}),
+                             ("/mcp", {"Authorization": "Basic " + self.key}), ("/mcp", {"Authorization": self.key}),
+                             ("/mcp?key=" + self.key, {}), ("/mcp?token=" + self.key, right)):
+            with self.subTest(url=url[:9], headers=[v[:8] for v in headers.values()]):
+                r = self.client.post(url, headers=headers)
+                self.assertEqual((r.status_code, r.content), (429, b'{"error":"too_many_failed_attempts"}'))
+                self.assertEqual(r.headers["retry-after"], "301")
+        self.assertEqual(self.reached, 1)
+
+    def test_neither_the_right_key_nor_a_refused_request_changes_the_time_of_the_lock(self):
+        for k in ("guess-1", "guess-2", "guess-3"):
+            self._wrong(k)
+        for i in range(10):
+            self.clock.t += 20
+            self.assertEqual(self._good().status_code, 200)
+            self.assertEqual(self._wrong(f"guess-{i}"), 429)          # the right key did not open it for others
+            self.assertEqual(self.client.post("/mcp?key=x").status_code, 429)
+            self.assertAlmostEqual(self.limiter.retry_after(), 300 - 20 * (i + 1))
+        self.clock.t += 101
+        self.assertEqual(self._wrong("guess-1"), 401)                 # over at the time that was said
+        self.assertEqual(self._wrong("guess-2"), 401)
+        self.assertEqual(self.limiter.retry_after(), 0)               # and the count began at 0
 
     def test_the_same_wrong_key_again_and_again_does_not_lock(self):
         """A connector that still holds an old key repeats that one key. The owner must still get in."""
@@ -1580,7 +1609,7 @@ class GateTest(unittest.TestCase):
             self.assertEqual(self._wrong(k), 401)
         self.assertEqual(self.limiter.retry_after(), 0)
         self.assertEqual(self._wrong("c"), 401)
-        self.assertEqual(self._good().status_code, 429)
+        self.assertEqual(self._wrong("a"), 429)
 
     def test_same_wrong_key_differs_by_spaces_only_is_the_same_key(self):
         for _ in range(4):
@@ -1591,7 +1620,7 @@ class GateTest(unittest.TestCase):
     def test_not_bearer_counts_every_time_even_with_the_same_value(self):
         for _ in range(3):
             self.assertEqual(self.client.post("/mcp", headers={"Authorization": "Basic same"}).status_code, 401)
-        self.assertEqual(self._good().status_code, 429)
+        self.assertEqual(self.client.post("/mcp", headers={"Authorization": "Basic same"}).status_code, 429)
 
     def test_right_key_starts_the_count_again(self):
         self._wrong("a")
@@ -1609,7 +1638,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self._wrong("b"), 401)
         self.assertEqual(self.limiter.retry_after(), 0)
         self.assertEqual(self._wrong("c"), 401)
-        self.assertEqual(self._good().status_code, 429)
+        self.assertEqual(self._wrong("a"), 429)
 
     # ---- what the screen of the server shows
 
@@ -1646,12 +1675,13 @@ class GateTest(unittest.TestCase):
         self._wrong("c")
         self.assertEqual(len(self.lines), 2)
         self.assertIn("LOCKED for 300 seconds, after 3 failed attempts within 60 seconds", self.lines[1])
-        self.assertIn("also one with the right key", self.lines[1])
-        for _ in range(5):
-            self._good()
+        self.assertIn("only a request with the right key passes", self.lines[1])
+        self.assertIn("every other one gets 429", self.lines[1])
+        for _ in range(6):
+            self._wrong("a")
         self.assertEqual(len(self.lines), 2)
         self.clock.t += 61
-        self._good()
+        self.assertEqual(self._good().status_code, 200)              # passes, and brings the waiting sum
         self.assertEqual(len(self.lines), 3)
         self.assertIn("1 with a wrong key", self.lines[2])           # "b", summed after the first line
         self.assertIn("6 while the door was locked", self.lines[2])
@@ -1877,7 +1907,7 @@ class GateTest(unittest.TestCase):
     def test_key_in_url_counts_as_failure(self):
         for _ in range(3):
             self.client.post("/mcp?token=guess")
-        self.assertEqual(self._good().status_code, 429)
+        self.assertEqual(self.client.post("/mcp?token=guess").status_code, 429)
 
 
 class BotPrefixTest(unittest.TestCase):
@@ -2636,6 +2666,7 @@ class CheckCommandTest(_Base):
                 ("empty", lambda: key.write_bytes(b""), "it is empty"),
                 ("blank", lambda: key.write_bytes(b" \n\n"), "it is empty"),
                 ("not text", lambda: key.write_bytes(b"\xff\xfeSECRET-key-marker"), "it is not a text file"),
+                ("too short", lambda: key.write_bytes(b"SECRET-key-marker\n"), server.KEY_TOO_SHORT),
                 ("a folder", lambda: key.mkdir(), "it is not a file (a folder or something else is in its place)")):
             make()
             with self.subTest(name):
@@ -2651,7 +2682,8 @@ class CheckCommandTest(_Base):
                 self.assertEqual(list(key.iterdir()), [])
                 key.rmdir()
             else:
-                self.assertIn(key.read_bytes(), (b"", b" \n\n", b"\xff\xfeSECRET-key-marker"))   # as it was
+                self.assertIn(key.read_bytes(), (b"", b" \n\n", b"\xff\xfeSECRET-key-marker",
+                                                 b"SECRET-key-marker\n"))                      # as it was
                 key.unlink()
 
     def test_key_file_that_may_not_be_read_or_looked_at_is_a_failure_not_none_yet(self):
@@ -3146,10 +3178,15 @@ class DoorDocsTest(unittest.TestCase):
                           "may be claude.ai retrying one key by itself",
                           "The lines do not say which key was sent or who sent it",
                           "Key file error: ... it is empty", "never starts with an empty key",
+                          "A request with the right key still passes", "**The lock therefore does not limit guessing**",
+                          "does not start with one shorter than 32 characters", "It looks at the length only",
                           "which is one of five things", "at most 80 characters"),
             "README.ja.md": ("既定の設定で、正しくない鍵がその古い鍵1本だけなら", "`auth_fail_limit` を 1 にしている時は",
                              "自分で試し直した可能性があります", "どの鍵が送られたか・誰が送ったかは残らない",
                              "Key file error: ... it is empty", "空の鍵のままサーバーが起動することはありません",
+                             "正しい鍵の要求は、締め出しの間も通ります",
+                             "**ですから、締め出しは当てずっぽうの回数を抑えません。**",
+                             "32文字より短い鍵では起動しません", "見るのは長さだけ",
                              "値は5つのどれか", "80文字まで")}
 
     def test_readmes_say_what_the_code_does(self):
@@ -3160,8 +3197,14 @@ class DoorDocsTest(unittest.TestCase):
                 with self.subTest(doc=name, phrase=ph):
                     self.assertIn(ph, text)
             # the old, too certain wordings are gone
-            for gone in ("are claude.ai retrying one key by itself", "試し直した印で", "replaced by `?`", "`?` に置き換え"):
+            for gone in ("are claude.ai retrying one key by itself", "試し直した印で", "replaced by `?`",
+                         "`?` に置き換え", "even with the right key", "even the new key is", "正しい鍵でも全部 429",
+                         "新しい鍵も断られる", "本人も締め出され続ける"):
                 self.assertNotIn(gone, text)
+        for name in ("server.py", "config.example.toml", "SECURITY.md"):
+            self.assertNotIn("even with the right key", (self.HERE / name).read_text(encoding="utf-8"), name)
+        self.assertIn("**The door lock does not limit guessing.**",
+                      (self.HERE / "SECURITY.md").read_text(encoding="utf-8"))
         log = (self.HERE / "CHANGELOG.md").read_text(encoding="utf-8")
         for ph in (f"`{server.ORIGIN_OTHER}`", "Invalid Content-Type header (value not shown)",
                    "A key file that is there but empty now stops the start"):
@@ -4139,8 +4182,8 @@ class OriginOfFilesTest(_Base):
         foreign = "a line of another program\n"
         for f in (server.CFG.log_file, server.CFG.error_file, server.CFG.sent_file):
             f.write_text(foreign, encoding="utf-8", newline="\n")
-        server.CFG.key_file.write_text("a-key-that-was-here-before\n", encoding="utf-8", newline="\n")
-        self.assertEqual(server.ensure_key(), "a-key-that-was-here-before")
+        server.CFG.key_file.write_text("a-key-that-was-here-before-this-server\n", encoding="utf-8", newline="\n")
+        self.assertEqual(server.ensure_key(), "a-key-that-was-here-before-this-server")
         server.log_call("list_needs_you", True)
         server._log_error("show_item", "e1", "detail")
         server._remember_sent("msg_aaaaaa111", H1)
@@ -4728,11 +4771,11 @@ class KeyFileTest(_Base):
 
         def fill():
             time.sleep(0.3)
-            self.kf.write_text("the-key-of-the-other-start", encoding="utf-8", newline="\n")
+            self.kf.write_text("the-key-of-the-other-start-" + "k" * 32, encoding="utf-8", newline="\n")
         t = threading.Thread(target=fill)
         t.start()
         try:
-            self.assertEqual(server.ensure_key(), "the-key-of-the-other-start")
+            self.assertEqual(server.ensure_key(), "the-key-of-the-other-start-" + "k" * 32)
         finally:
             t.join()
 
@@ -4750,6 +4793,33 @@ class KeyFileTest(_Base):
         new = server.ensure_key(rotate=True)
         self.assertRegex(new, r"\A[A-Za-z0-9_-]{64}\Z")
         self.assertEqual(server.ensure_key(), new)
+
+    def test_a_short_key_is_an_error_without_the_key_and_is_not_overwritten(self):
+        self.kf.parent.mkdir(parents=True)
+        short = "SECRET-marker-".ljust(server.KEY_MIN_CHARS - 1, "k")
+        for content in (short, f"  {short} \n\n", "x"):                  # spaces around a key do not make it longer
+            self.kf.write_text(content, encoding="utf-8", newline="\n")
+            with self.subTest(content=content), mock.patch.object(server, "KEY_WAIT_SEC", 0.2):
+                with self.assertRaises(server.KeyFileError) as cm:
+                    server.ensure_key()
+                said = str(cm.exception)
+                self.assertIn("shorter than 32 characters", said)
+                self.assertIn("`python server.py --new-key`", said)
+                self.assertIn("delete the connector in claude.ai and add it again", said)
+                self.assertNotIn("marker", said)
+                self.assertEqual(server.key_file_state(), ("bad", server.KEY_TOO_SHORT))     # --check says the same
+                self.assertIn(server.KEY_TOO_SHORT, said)
+                self.assertEqual(self.kf.read_text(encoding="utf-8"), content)               # left as it was
+        new = server.ensure_key(rotate=True)                                                 # the way out
+        self.assertEqual((server.ensure_key(), server.key_file_state()), (new, ("ok", "")))
+
+    def test_a_key_of_32_characters_or_more_is_taken(self):
+        self.kf.parent.mkdir(parents=True)
+        for key in ("k" * server.KEY_MIN_CHARS, server.secrets.token_hex(16), server.secrets.token_hex(32),
+                    server.secrets.token_urlsafe(48)):
+            self.kf.write_text(key + "\n", encoding="utf-8", newline="\n")
+            with self.subTest(length=len(key)):
+                self.assertEqual((server.ensure_key(), server.key_file_state()), (key, ("ok", "")))
 
     def test_a_key_file_that_cannot_be_read_is_an_error_without_its_contents(self):
         self.kf.parent.mkdir(parents=True)
@@ -4769,9 +4839,9 @@ class KeyFileTest(_Base):
         --check says it will; --new-key puts a real file in the place of the link."""
         self.kf.parent.mkdir(parents=True)
         target = self.kf.parent / "elsewhere-key"
-        self.kf.write_bytes(b"a-key-behind-a-link\n")
+        self.kf.write_bytes(b"a-key-behind-a-link-long-enough-to-use\n")
         with mock.patch.object(server.os.path, "islink", lambda p: Path(p) == self.kf):
-            self.assertEqual(server.ensure_key(), "a-key-behind-a-link")    # a link to a real key is used as before
+            self.assertEqual(server.ensure_key(), "a-key-behind-a-link-long-enough-to-use")    # a link to a real key is used as before
         self.kf.unlink()
         with mock.patch.object(server.os.path, "islink", lambda p: Path(p) == self.kf), \
                 mock.patch.object(server, "_write_new") as write:
@@ -4789,17 +4859,22 @@ class KeyFileTest(_Base):
             server.ensure_key()
         self.assertFalse(target.exists())                               # nothing was written where the link points
         self.assertEqual(server.key_file_state(), ("bad", "it is a link to a file that is not there"))
-        target.write_bytes(b"a-key-behind-a-link\n")
-        self.assertEqual(server.ensure_key(), "a-key-behind-a-link")    # a real link to a real key: as before
+        target.write_bytes(b"a-key-behind-a-link-long-enough-to-use\n")
+        self.assertEqual(server.ensure_key(), "a-key-behind-a-link-long-enough-to-use")    # a real link to a real key: as before
         target.unlink()
         new = server.ensure_key(rotate=True)
         self.assertFalse(os.path.islink(self.kf) or target.exists())
         self.assertEqual((server.ensure_key(), server.key_file_state()), (new, ("ok", "")))
 
     def test_the_start_stops_with_one_line_when_the_key_file_cannot_be_used(self):
-        import io
         self.kf.parent.mkdir(parents=True)
-        self.kf.write_text("", encoding="utf-8")
+        for content, why in (("", "it is empty"), ("SECRET-marker", server.KEY_TOO_SHORT)):
+            self.kf.write_text(content, encoding="utf-8")
+            with self.subTest(why):
+                self._start_that_stops(content, why)
+
+    def _start_that_stops(self, content, why):
+        import io
         err, env = io.StringIO(), {"ORCA_DUET_STATE_DIR": str(self.kf.parent), "ORCA_DUET_ORCHESTRATOR": ORCH,
                                    "ORCA_DUET_ORCA_EXE": sys.executable, "ORCA_DUET_CONFIG": ""}
         keep = {k: v for k, v in os.environ.items() if not k.startswith(("ORCA_DUET_", "ORCA_AGENT_"))}
@@ -4810,8 +4885,14 @@ class KeyFileTest(_Base):
         serve.assert_not_called()
         build.assert_not_called()
         self.assertIn("Key file error: the key file", err.getvalue())
-        self.assertIn("it is empty", err.getvalue())
-        self.assertEqual(self.kf.read_text(encoding="utf-8"), "")
+        self.assertIn(why, err.getvalue())
+        self.assertEqual(self.kf.read_text(encoding="utf-8"), content)
+        # Also in errors.log: a server that a keeper starts without Orca has no screen anyone sees.
+        text = server.CFG.error_file.read_text(encoding="utf-8")
+        last = _loads(text.splitlines()[-1])
+        self.assertEqual((last["tool"], last["id"]), ("(start)", "key-file"))
+        self.assertIn(why, last["detail"])
+        self.assertNotIn("SECRET-marker", text + err.getvalue())
 
     def test_a_new_key_takes_the_place_of_the_old_one_in_one_step(self):
         old = server.ensure_key()

@@ -449,17 +449,18 @@ class DoorTest(_Live):
 
 class DoorLockTest(_Live):
     """The lock of the real server: one wrong key repeated does not lock, different wrong keys do,
-    and the screen of the server says so without showing a key."""
+    the right key passes all the same, and the screen of the server says so without showing a key."""
     auth_fail_limit = 3
-    config = "auth_fail_window_sec = 60\nauth_lockout_sec = 1\n"
+    config = "auth_fail_window_sec = 60\nauth_lockout_sec = 3\n"
 
     def _status(self, key):
         return http_status(self.srv.url, {"authorization": "Bearer " + key})
 
     def _open_again(self):
         deadline = time.monotonic() + 10
-        while self._status(self.srv.key) == 429 and time.monotonic() < deadline:
+        while http_status(self.srv.url) == 429 and time.monotonic() < deadline:     # (no key: never counted)
             time.sleep(0.2)
+        self.assertEqual(http_status(self.srv.url), 401)
         self.assertEqual(self._status(self.srv.key), 200)
 
     def test_one_wrong_key_repeated_does_not_lock_the_owner_out(self):
@@ -473,12 +474,14 @@ class DoorLockTest(_Live):
         self._open_again()
         for i in range(3):
             self.assertEqual(self._status(f"a-guess-number-{i}"), 401)   # the third one still gets 401
-        self.assertEqual(self._status(self.srv.key), 429)                # and now even the right key is refused
         self.assertEqual(self._status("a-guess-number-9"), 429)
-        self._open_again()                                               # auth_lockout_sec = 1
+        self.assertEqual(self._status(self.srv.key), 200)                # the right key passes all the same,
+        self.assertEqual(http_status(self.srv.url + "?key=" + self.srv.key), 429)      # but not in the URL
+        self.assertEqual(self._status("a-guess-number-9"), 429)          # and the door stays locked for others
+        self._open_again()                                               # auth_lockout_sec = 3
         printed = self.srv.output()
         self.assertRegex(printed, r"\[\d\d:\d\d:\d\d\] door: refused 1 request \(1 with")
-        self.assertIn("door: LOCKED for 1 second, after 3 failed attempts within 60 seconds", printed)
+        self.assertIn("door: LOCKED for 3 seconds, after 3 failed attempts within 60 seconds", printed)
         for hidden in (self.srv.key, "a-guess-number", "the-old-key", "Bearer ", "authorization"):
             self.assertNotIn(hidden, printed)
         notes = [c.get("note") for c in self.srv.call_lines() if c["tool"] == "(auth)"]
@@ -489,7 +492,7 @@ class DoorLockTest(_Live):
         self._open_again()
         for _ in range(3):
             self.assertEqual(http_status(self.srv.url + "?token=the-same-value"), 401)
-        self.assertEqual(self._status(self.srv.key), 429)
+        self.assertEqual(http_status(self.srv.url), 429)
         self._open_again()
 
 
@@ -1492,22 +1495,31 @@ class CheckCommandTest(unittest.TestCase):
             ls.stop()
 
     def test_empty_key_file_fails_the_check_and_stops_the_start(self):
+        self._key_file_that_stops_the_start(b"", "it is empty.")
+
+    def test_short_key_fails_the_check_and_stops_the_start(self):
+        self._key_file_that_stops_the_start(b"my-SECRET-key\n", "the key in it is shorter than 32 characters")
+
+    def _key_file_that_stops_the_start(self, content, why):
         ls = LiveServer()
         try:
             sc = base_scenario()
             sc["bots"][GHOST] = []
             ls.set_scenario(sc)
             ls.state.mkdir(parents=True)
-            (ls.state / "key").write_bytes(b"")
+            (ls.state / "key").write_bytes(content)
             code, out, err = self._check(ls)
             self.assertEqual(code, 1, out + err)
-            self.assertIn("cannot be used: it is empty.", out)
+            self.assertIn(f"cannot be used: {why}", out)
             p = subprocess.run([sys.executable, str(HERE / "server.py")], env=ls.env, cwd=ls.fake,
                                capture_output=True, encoding="utf-8", errors="replace", timeout=60)
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
             self.assertIn("Key file error: the key file", p.stderr)
+            self.assertIn(why, p.stderr)
             self.assertNotIn("listening", p.stdout + p.stderr)
-            self.assertEqual((ls.state / "key").read_bytes(), b"")
+            self.assertIn(why, ls.lines("errors.log")[-1]["detail"])     # for a start whose screen nobody sees
+            self.assertNotIn("SECRET", out + err + p.stdout + p.stderr + ls.log_text())
+            self.assertEqual((ls.state / "key").read_bytes(), content)
         finally:
             ls.stop()
 
