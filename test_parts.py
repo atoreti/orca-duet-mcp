@@ -1851,9 +1851,10 @@ class RecordsTest(_Parts):
         limiter = server.AuthLimiter(1, 60, 300)
         c = TestClient(server.BearerGate(lambda *a: None, self.KEY, limiter, server.DoorNotices(emit=lambda x: None)))
         c.post("/mcp", headers={"Authorization": "Bearer wrong-1"})
-        c.post("/mcp", headers={"Authorization": "Bearer " + self.KEY})
+        c.post("/mcp", headers={"Authorization": "Bearer wrong-2"})
         self.assertEqual([(x["status"], x["door"]) for x in _lines(server.CFG.access_file)],
                          [(401, "wrong_key"), (429, "locked")])
+        self.assertEqual(_lines(server.CFG.log_file)[-1]["note"], "locked")
 
     def test_writes_log_has_names_and_never_values(self):
         server.log_write("orca_write", ["chat", "rename"], ["--chat", "--title"], "done", ["chat_1", "SECRET id; x"])

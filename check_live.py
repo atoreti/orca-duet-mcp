@@ -12,8 +12,8 @@ check passed, 1 when any failed, 2 when the check could not be set up.
   into the sent list first, so read_replies / wait_reply can be checked without sending anything new; INBOX
   is the terminal handle (term_...) or the Run inbox (run:run_...) the reply arrives in.
 - The door lock of the checked server is set to a fixed, high limit (the checks below present a wrong key and a
-  key in the URL on purpose; with a low auth_fail_limit of your own they would lock the door and the check with
-  the right key would fail although nothing is wrong). Your other settings are used as they are.
+  key in the URL on purpose; with an auth_fail_limit of 1 of your own the first would lock the door and the
+  check with the key in the URL would fail although nothing is wrong). Your other settings are used as they are.
 
 Run: python check_live.py [--config PATH] [--port N] [--send] [--seed MSG_ID@INBOX]
 """

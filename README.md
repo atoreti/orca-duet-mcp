@@ -853,7 +853,7 @@ python server.py --check
    | `packages` | Whether the Python that runs the check has the MCP package in the major version the server is written for (`mcp` 2.x). Another major version, such as the 1.x that 0.1.1 used, is a `FAIL` with the command that installs the pinned packages again: the server will not start with it. A Python without the package is a `note`: the check does not need the package, the server does |
    | `orca command` | Whether the orca CLI is found |
    | `bot "<name>"` | Whether the list of that bot can be read, with the number of open items. Nothing of the items is printed. A wrong bot name shows here |
-   | `key file` | Whether a key exists. The check does not make one and does not show it. No key file yet is the normal state before the first start (`note`). A key file that is empty, is not text, cannot be read, has a folder in its place, or is a link to a file that is gone is a `FAIL`: the server will not start with it |
+   | `key file` | Whether a key exists. The check does not make one and does not show it. No key file yet is the normal state before the first start (`note`). A key file that is empty, is not text, cannot be read, has a folder in its place, or is a link to a file that is gone is a `FAIL`: the server will not start with it. The same holds for a key shorter than 32 characters |
    | `sending` | Whether `ask_orchestrator` could send if the server were started in this terminal |
    | `tools` | The tools that would be listed with these settings |
    | `gate` | Only when a gate tool is on: whether the gate can be made from `policy.toml` and the commands of the installed Orca, how many commands fall into each kind, and whether the table and the installed Orca have the same version. Nothing is saved |
@@ -964,7 +964,9 @@ orca-duet MCP 0.3.0: listening on http://127.0.0.1:8791/mcp (Ctrl+C to stop).
   `Could not start: port ... could not be opened`, and the exit code is 1.
 - The first start creates the key file in `state_dir` (`Key file: ...` shows where). If a start stops with
   `Key file error: ... it is empty` (a start that was cut off while it made the file), make a key with
-  `python server.py --new-key`; the server never starts with an empty key.
+  `python server.py --new-key`; the server never starts with an empty key. It also does not start with a key
+  shorter than 32 characters (`Key file error: ... shorter than 32 characters`): make a new key the same way,
+  then delete the connector in claude.ai and add it again with that key. The keys the server makes have 64.
 
 Only one program can listen on a port. If another copy of this server (or anything else) already uses `port`,
 stop it first or choose another `port`. `python server.py --check` says which of the two holds the port.
@@ -1026,7 +1028,8 @@ something answers, it ends. When nothing answers, it asks Orca for one new termi
 (`orca terminal create`, so that the server can send), and ends. It uses only what comes with Python, stops
 nothing, changes no setting and reads no key. After a start it tries no other start for 180 seconds.
 `--dry-run` says what it would do and writes nothing. `--start-in plain` starts the server without Orca
-(reading works, sending is off).
+(reading works, sending is off). Nobody sees the screen of a server started that way. When it does not come
+up, `python server.py --check` says why; a key file it cannot use also leaves a line in `errors.log` at each start.
 
 **The keeper and the server look at one port.** The keeper reads the address from the settings the server
 itself reads: the config file (`--config`, `ORCA_DUET_CONFIG` or the default place) and the `ORCA_DUET_*`
@@ -1285,9 +1288,9 @@ with the old key in between:
 again with the new key. With the default settings, and when that one old key is the only wrong key, it does
 not lock the door: the same wrong key counts once, however often it is repeated (in 0.1.0 a single request
 from such a connector did lock it). With `auth_fail_limit = 1`, one wrong key is enough to lock. If the lines
-say `locked`, the failed attempts reached the limit, and while the door is locked even the new key is
-refused: wait `auth_lockout_sec` (default 300 seconds, 5 minutes), or stop and start the server (the lock
-is kept in memory only).
+say `locked`, the failed attempts reached the limit. You do not have to wait until the lock ends: the key the
+server started with passes also while the door is locked, so a connector that gets `locked` does not send that
+key. Delete it and add it again with the new key.
 
 ### If claude.ai cannot connect
 
@@ -1300,7 +1303,7 @@ For each request, look at the last lines of `calls.log` in `state_dir`:
 |---|---|---|
 | `"tool": "(auth)"` with `"note": "wrong_key"` | The key reached the server but is not the right one | Copy the key again and paste it at once (see the clipboard note above) |
 | `"tool": "(auth)"` with `"note": "no_key"` | A request came without any key | If every try gives `no_key`, check that the key was entered as an API key for this connector (single `no_key` lines can also come from other requests, such as scanners) |
-| `"tool": "(auth)"` with `"note": "locked"` | The door is locked after failed attempts (the screen of the server shows `door: LOCKED` with the time it began) | Wait `auth_lockout_sec` seconds (default 300), or restart the server, then try again. Several `wrong_key` lines within a few seconds may be claude.ai retrying one key by itself; the same key counts as one attempt. The lines do not say which key was sent or who sent it, so this cannot be told from the log alone |
+| `"tool": "(auth)"` with `"note": "locked"` | The door is locked after failed attempts (the screen of the server shows `door: LOCKED` with the time it began) | The right key passes also while the door is locked, so the request in that line did not carry it: copy the key again, as for `wrong_key`. You do not have to wait. Several `wrong_key` lines within a few seconds may be claude.ai retrying one key by itself; the same key counts as one attempt. The lines do not say which key was sent or who sent it, so this cannot be told from the log alone |
 | No new line at the time you tried | The request did not reach the server | Check that the server is running, Funnel is on, and the URL ends in `/mcp` |
 
 All `note` values are listed under "What it stores" in the Security section.
@@ -1374,16 +1377,24 @@ before use, and use the server at your own responsibility (see also the no-warra
 - **One key protects everything.** It is 48 random bytes, compared in constant time, accepted only in the
   `Authorization: Bearer` header. Requests with a key-like word in the URL are refused.
 - **Repeated failed attempts lock the door.** After `auth_fail_limit` failed attempts within
-  `auth_fail_window_sec`, every request, even with the right key, gets HTTP 429 for `auth_lockout_sec`. (The
-  attempt that reaches the limit still gets 401; 429 starts with the next request.) What counts as an attempt:
+  `auth_fail_window_sec`, every request without the right key gets HTTP 429 for `auth_lockout_sec`. (The
+  attempt that reaches the limit still gets 401; 429 starts with the next request.)
+  A request with the right key still passes, and it neither ends the lock nor makes it longer. What counts as
+  an attempt:
 
   | Request | Counted |
   |---|---|
   | A wrong key | Once per key. The same wrong key sent again within the window is not counted again; a different wrong key is |
   | A key-like word in the URL, or an `Authorization` header that is not `Bearer` | Every time |
-  | No key at all | Never (401 only), so random scanners cannot lock you out |
+  | No key at all | Never (401 only), so random scanners cannot lock the door |
 
-  Someone who keeps guessing *can* keep you locked out; if that happens, change the Funnel URL or stop Funnel.
+  Someone who keeps guessing cannot keep you out, because the right key passes. If it does not stop, change the
+  Funnel URL or stop Funnel.
+
+  **The lock therefore does not limit guessing**: a right guess would pass during the lock too. What protects you
+  is the length of the key. The keys the server makes have 64 random characters, and the server
+  does not start with one shorter than 32 characters. It looks at the length only and does not notice a long key
+  that is easy to guess, so do not write a key yourself: let `python server.py --new-key` make it.
 
   **Why the same wrong key counts once.** claude.ai retries a refused key by itself: in testing with 0.1.0 it
   sent the same wrong key 5 times within about 5 seconds (seen twice), exactly the default `auth_fail_limit`.
@@ -1615,7 +1626,7 @@ python check_live.py --send           # also sends one real test question (run i
   It reads your config the same way the server does (`--config <path>` or `ORCA_DUET_CONFIG`); `--port <n>`
   chooses another test port. One setting is not taken from your config: the door lock of the checked server is
   set to a high limit, because the check presents a wrong key on purpose and a strict `auth_fail_limit` of your
-  own would lock the door before the check with the right key.
+  own (1) would lock the door before the check with the key in the URL.
 - `check_live.py --seed <msg_id>@<inbox>` (the inbox is `term_...` or `run:run_...`) puts an earlier question into the sent list first, so
   `read_replies` and `wait_reply` can be checked without sending anything new. When the inbox cannot be read,
   both checks are `FAIL` (`wait_reply` passes only with `replied`, `not yet` or `stopped waiting`).

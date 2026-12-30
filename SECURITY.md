@@ -30,7 +30,7 @@ This is a small project without a team behind it: there is no promised response 
 
 ## What counts
 
-- Getting past the key (`Authorization: Bearer`) or the lockout.
+- Getting past the key (`Authorization: Bearer`), or past the lockout without the right key.
 - Making the server run an orca command that is neither one of its fixed shapes nor let through by the
   command gate (`gate.py`, `policy.toml`), or run anything else. A command the table lets through although it
   should not counts too.
@@ -122,6 +122,10 @@ carried answer.
   one carried answer per question (the server refuses a second), and the receiving bot asking once more
   with a new question before it acts (the bot compares the keys). An approval by voice to send something
   out, to delete or to publish stands on that last rule; a bot without it acts on one answer.
+- **The door lock does not limit guessing.** While the door is locked, a request with the right key still
+  passes, so that someone who sends wrong keys cannot keep the owner out. A right guess would pass too. What
+  protects is the length of the key: `--new-key` makes 64 random characters, and the server does not start
+  with a key shorter than 32. It looks at the length only: a long key that is easy to guess is not noticed.
 - **`progress` widens what can be read** (items in every state, titles of workers). It is off by default
   for that reason, and turning it on is your decision.
 
