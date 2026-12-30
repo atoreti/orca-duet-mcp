@@ -610,7 +610,9 @@ class SpokenListTest(_Parts):
         self.assertEqual((got["cards"], got["couldNotRead"]), (None, 1))
         server.configure(config(enable_spoken=True))
         self.assertIsNone(counts()["cards"])                        # enable_cards is off
-        self.assertIn("null means that this is not known", server.build_mcp().instructions)
+        self.assertIn("null means that this is not known, never that there is none: leave it out of the counts you "
+                      "say, and say that the chats were not checked only when nothing waits",
+                      server.build_mcp().instructions)
 
     def test_show_item_has_it_too(self):
         server.configure(config(enable_spoken=True))
