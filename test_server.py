@@ -568,7 +568,7 @@ class DataNotInstructionsTest(_Base):
         """The fields of an item and of an event are the ones of 0.2.0; the items of each bot are under "items"."""
         with mock.patch.object(server, "run_orca", return_value={"items": [_item(1, "waiting")]}):
             out = _loads(server.do_list_needs_you())
-        self.assertEqual(sorted(out), ["asOf", "errors", "items", "newSince", "truncated"])
+        self.assertEqual(sorted(out), ["asOf", "chatsNotChecked", "errors", "items", "newSince", "truncated"])
         self.assertEqual(sorted(out["items"]), sorted(server.CFG.bot_list))
         self.assertEqual(sorted(out["items"][ORCH][0]), sorted(["number", "bot", "title", "status", "doneMeans",
                                                                 "question", "wait", "lastActivityAt"]))

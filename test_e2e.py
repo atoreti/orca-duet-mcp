@@ -1053,7 +1053,7 @@ class ToolsTest(_Live):
 
     def test_list_needs_you(self):
         whole = _loads(self.srv.call("list_needs_you"))
-        self.assertEqual(sorted(whole), ["asOf", "errors", "items", "newSince", "truncated"])   # no cards: turned off
+        self.assertEqual(sorted(whole), ["asOf", "chatsNotChecked", "errors", "items", "newSince", "truncated"])   # no cards: turned off
         out = whole["items"]
         self.assertEqual(sorted(out), sorted([LEAD, HELPER, GHOST]))
         self.assertEqual([(i["number"], i["status"], i["bot"]) for i in out[LEAD]],
