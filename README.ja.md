@@ -145,13 +145,13 @@ Orca の答えがこの版の知らない形だった時(Orca の更新の後な
 | `items` | `bots` の BOT ごとの、判断待ちと待ちの項目(先頭の50件)。その BOT の一覧を読めなかった時は `error` |
 | `cards` | `enable_cards = true` の時だけ。質問カードで止まった chat。カードの文(1500文字まで)と、「Answer it in the Orca window on the owner's computer. It cannot be answered from here.」の1文が付く。Orca にはカードに答える命令が無いので、このサーバーにも答える道具はありません。読むのは、待っている chat の新しい30本まで |
 | `waitingOther` | `enable_cards = true` の時だけ。人を待っている、ほかの chat(状態が `waiting` か `blocked`) |
-| `chatsNotChecked` | chat を読まなかった時だけ。`enable_cards` が切の時と、`bot` を1つ指定した時です。その理由の1文が入ります。質問カードで止まった chat があっても結果に出ないので、Claude には、待っている物が無いと言う時にその事も言うよう頼んであります |
+| `chatsNotChecked` | chat を読まなかった時だけ。`enable_cards` が切の時と、`bot` を1つ指定した時です。その理由の1文が入ります。質問カードで止まった chat があっても結果に出ないので、Claude には、「待っている物は無い」と言う時に、chat を確かめていない事も言うよう頼んであります |
 | `tickets` | 自分の質問票の道具の、開いている票。`ticket_list_command` を設定した時だけ |
 | `newSince` | 前の一覧に無かった物(初回は `null`)。サーバーは前の一覧の id を `seen.json` に控えます |
 | `truncated` | 切った物(開いた項目が50件以上の BOT、30本を超える待ちの chat)。無ければ `false` |
 | `errors` | 読めなかった物。読めなかった部分を、空として見せる事はありません |
 
-`cards` と `waitingOther` は、`bots` に書いた BOT だけでなく、**この Orca の全部の agent の chat** から拾います。既定で切ってあるのはそのためです。`enable_cards = true` にしない限り、この2つの欄は結果に出ず、chat の一覧も記録も読みません。その時は `chatsNotChecked` がそう言います。chat の記録では、許可の問いは `"kind": "approval"`(Windows の Orca 1.4.305 で見た形)、質問カードは `"kind": "question"`(Mac の Orca 1.4.322 で見た形)で、どちらにも `text` と `"pending": true` があります。質問カードの選択肢は記録のその欄に無いので、`cards` にも出ません。コードは `ask` と `card` という種類も拾いますが、この2つは推測です。
+`cards` と `waitingOther` は、`bots` に書いた BOT だけでなく、**この Orca の全部の agent の chat** から拾います。既定で切ってあるのはそのためです。`enable_cards = true` にしない限り、この2つの欄は結果に出ず、chat の一覧も記録も読みません。その時は、代わりに `chatsNotChecked` が付きます。chat の記録では、許可の問いは `"kind": "approval"`(Windows の Orca 1.4.305 で見た形)、質問カードは `"kind": "question"`(Mac の Orca 1.4.322 で見た形)で、どちらにも `text` と `"pending": true` があります。質問カードの選択肢はこの記録に入っていないので、`cards` にも出ません。コードは `ask` と `card` という種類も拾いますが、この2つは推測です。
 
 ### `ask_orchestrator` の送り先・chat・引き継ぎ
 
@@ -260,7 +260,7 @@ ticket_text_via = "stdin"            # "arg" にした時は、ticket_answer_com
 | `answerWith` | ここから答えを運べる時は `answer_item`、そうでなければ `orca_window` |
 | `more`・`cut` | `spoken` に入れた分より先がある文と、上の長さで切った文 |
 
-`list_needs_you` は `spoken.counts` も返します(待っている項目の数、そのうち答えが要る数、新しい物の数、後でに置いた数、質問カードで止まった chat の数 `cards`、読めなかった BOT と chat の数。`cards` は、chat を読まなかった時や一覧を読めなかった時は、分からないという意味の `null`)。Claude には、この数をそのまま言い、自分で数えないよう頼んであります。
+`list_needs_you` は `spoken.counts` も返します(待っている項目の数、そのうち答えが要る数、新しい物の数、後でに置いた数、質問カードで止まった chat の数 `cards`、読めなかった BOT と chat の数)。`cards` が `null` の時は、chat を読まなかったか、chat の一覧を読めなかったので、数が分からないという意味です。Claude には、この数をそのまま言い、自分で数えないよう頼んであります。
 
 サーバーには、声で話しているのか、打っているのかが分かりません。設定を入れると `spoken` はいつも付き、instructions が Claude に「持ち主が声で話している時か、画面を見られないと言った時」に使うよう頼みます。頼んである順は、件数、それから1件ずつ: 何の話か、選択肢それぞれの番号・名前・選ぶと変わる事、BOT の推奨と理由、問い。一度に読む選択肢は4つまで。答えが分からなかった時は、1回目は短く聞き直す、2回目は答え方を言う(番号か、選択肢の名前)、3回目はその件を残して次へ進む。選択肢を推測で選ばない。instructions はクライアントへの頼みで、守られたかをサーバーは見られません。
 
